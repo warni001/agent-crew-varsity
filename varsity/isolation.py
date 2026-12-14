@@ -56,7 +56,7 @@ SANDBOX_ENV_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
-_SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "CONNECTION_STRING")
+SANDBOX_SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "CONNECTION_STRING")
 
 
 class BoundaryViolation(Exception):
@@ -86,7 +86,7 @@ def builder_env(source: Mapping[str, str]) -> dict[str, str]:
     for name, value in source.items():
         if name in SANDBOX_ENV_ALLOWLIST:
             env[name] = value
-        elif any(marker in name for marker in _SECRET_MARKERS):
+        elif any(marker in name for marker in SANDBOX_SECRET_MARKERS):
             raise BoundaryViolation(f"refusing to pass {name} to the builder sandbox")
     return env
 

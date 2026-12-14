@@ -16,8 +16,6 @@ dependencies = [
 [project.scripts]
 varsity-refresh-prices = "varsity.catalog:main"
 varsity-sandbox-worker = "varsity.sandbox_worker:main"
-varsity-receiver = "varsity.entrypoints:receiver_main"
-varsity-task = "varsity.entrypoints:task_main"
 varsity-sandbox = "varsity.entrypoints:sandbox_main"
 
 [dependency-groups]

@@ -43,6 +43,16 @@ SANDBOX_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "GIT_COMMITTER_EMAIL",
         # Admission correlation for logs; carries no authority.
         "VARSITY_ADMISSION_ID",
+        # Mailbox coordinates: single-blob, direction-scoped,
+        # short-TTL SAS URLs (request read-only, response write-only,
+        # checkout read-only). Builder-readable by construction --
+        # their scope is the protection, not secrecy. They are not
+        # GitHub/Azure authority and grant nothing beyond this
+        # execution's own mailbox. The worker strips them from shell
+        # env (varsity/sandbox_worker.py).
+        "VARSITY_MAILBOX_REQUEST_URL",
+        "VARSITY_MAILBOX_RESPONSE_URL",
+        "VARSITY_CHECKOUT_URL",
     }
 )
 

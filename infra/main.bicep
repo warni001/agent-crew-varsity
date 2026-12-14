@@ -19,9 +19,18 @@
 //   Storage account (LRS) with the VarsitySpend table for the
 //     spend counters ($3 admission cap, $190 stop line — enforced
 //     in code, counters durable here).
-//   Key Vault (RBAC, purge protection) for the GitHub token and
-//     the webhook secret. No secret values in this template;
-//     deploy.sh stores them. The receiver wires both secrets by
+//   Separate mailbox storage account (LRS) with one private blob
+//     container for the sandbox RPC mailbox. Separate from the
+//     spend account, as in agent-crew: user-delegation SAS
+//     minting needs account-scope blob rights, and that grant
+//     must not reach the spend counters. This template creates
+//     the account and container — no manual step in deploy.sh.
+//   Key Vault (RBAC, purge protection) for the GitHub App
+//     private key (PEM) and the webhook secret. No secret values
+//     in this template; deploy.sh stores them. Receiver and task
+//     wire the PEM by Key Vault reference and mint short-lived
+//     installation tokens in code (wave 2) — there is no static
+//     GitHub token anywhere. The receiver wires both secrets by
 //     Key Vault reference, so they must exist before a deployment
 //     can fully succeed: first bootstrap creates the vault, the
 //     deployment fails on the missing references, deploy.sh then
@@ -65,6 +74,12 @@ param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-hellowo
 @description('Container image for the builder sandbox job. Placeholder until Phase 2; kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
 param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('GitHub App ID for agent-crew-varsity (docs/github-app-setup.md). Owner-supplied via VARSITY_GITHUB_APP_ID; empty until the owner creates the App, in which case the entrypoints fail loud rather than run unconfigured. Not a secret.')
+param githubAppId string = ''
+
+@description('GitHub App installation ID on warni001/agent-crew-varsity. Owner-supplied via VARSITY_GITHUB_INSTALLATION_ID; empty until the owner installs the App. Not a secret.')
+param githubInstallationId string = ''
+
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
@@ -94,11 +109,14 @@ var taskJobName = 'ca-${baseName}-task'
 var sandboxJobName = 'ca-${baseName}-sandbox'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
-var githubTokenSecretName = 'github-token'
+var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
+var mailboxContainerName = 'sandbox-mailbox'
+var githubAppPemSecretName = 'github-app-private-key'
 var webhookSecretName = 'github-webhook-secret'
 
 // Built-in role definition IDs.
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
+var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
 var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c' // Contributor (job start/stop is not a narrower built-in role)
@@ -138,7 +156,7 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
 
 // RBAC authorization, purge protection on. No secrets are created
 // by this template; deploy.sh stores the webhook secret and the
-// GitHub token (never printed, -o none on every secret command).
+// GitHub App PEM (never printed, -o none on every secret command).
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: vaultName
   location: location
@@ -161,9 +179,9 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
 // not exist yet and the assignments (and the receiver's secret
 // references) fail; deploy.sh ensures the secrets post-deploy and
 // a re-run lands them.
-resource githubTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+resource githubAppPemSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
   parent: vault
-  name: githubTokenSecretName
+  name: githubAppPemSecretName
 }
 
 resource webhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
@@ -207,6 +225,44 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
 
 resource spendTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
   name: '${storage.name}/default/${spendTableName}'
+}
+
+// --- Storage: sandbox mailbox --------------------------------------
+
+// Separate account from the spend counters, following the proven
+// agent-crew pattern. Reason is scope, not tidiness: minting
+// user-delegation SAS for the sandbox worker requires blob data
+// rights at account scope (the delegation-key operation lives on
+// the account, above any container), so a container-scoped grant
+// alone cannot mint. Account scope on the spend account would
+// hand the task identity blob rights over the money path's
+// account; account scope here reaches only this mailbox. The
+// account holds nothing else — no ledger, no secrets. Shared-key
+// access off: the task identity reaches it via Entra ID and the
+// sandbox worker only ever sees single-blob, direction-scoped,
+// short-TTL SAS URLs minted by the task (slice D). Declared
+// here so the owner's deploy.sh run creates it; no manual step.
+resource mailboxStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: mailboxStorageAccountName
+  location: location
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource mailboxContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${mailboxStorage.name}/default/${mailboxContainerName}'
+  properties: {
+    publicAccess: 'None'
+  }
 }
 
 // --- Foundry + models ----------------------------------------------
@@ -347,6 +403,20 @@ var sharedEnv = [
     value: spendTableUrl
   }
   {
+    // Sandbox mailbox location (not secret). Wave 2 builds
+    // BlobServiceClient(VARSITY_MAILBOX_BLOB_URL, task-identity
+    // credential) and passes VARSITY_MAILBOX_CONTAINER to
+    // BlobMailbox.create. Names only: the receiver carries them
+    // but has no mailbox role assignment — admission never
+    // touches the mailbox; only the task identity does.
+    name: 'VARSITY_MAILBOX_BLOB_URL'
+    value: mailboxStorage.properties.primaryEndpoints.blob
+  }
+  {
+    name: 'VARSITY_MAILBOX_CONTAINER'
+    value: mailboxContainerName
+  }
+  {
     name: 'FOUNDRY_ENDPOINT'
     value: foundry.properties.endpoint
   }
@@ -374,11 +444,20 @@ var sharedEnv = [
     name: 'APPLICATIONINSIGHTS_CONNECTION_STRING'
     secretRef: 'appinsights'
   }
+  {
+    // GitHub App identity (not secret): wave-2 code mints
+    // installation tokens from these plus the PEM secretRef.
+    name: 'VARSITY_GITHUB_APP_ID'
+    value: githubAppId
+  }
+  {
+    name: 'VARSITY_GITHUB_INSTALLATION_ID'
+    value: githubInstallationId
+  }
 ]
 
 // Receiver: webhook ingress, scales to zero, wakes on delivery.
-// Listens on 8080 (non-root container cannot bind 80). No args
-// yet — Phase 2 sets the entrypoint argv with the real image.
+// Listens on 8080 (non-root container cannot bind 80).
 resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: receiverAppName
   location: location
@@ -399,8 +478,8 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
       }
       secrets: [
         {
-          name: 'githubtoken'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubTokenSecretName}'
+          name: 'githubapppem'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
           identity: receiverIdentity.id
         }
         {
@@ -419,18 +498,25 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
         {
           name: 'receiver'
           image: containerImage
+          // Explicit role argv: receiver and task share the crew
+          // image; the template, not the image default, picks
+          // the entrypoint. On the placeholder image this fails
+          // loud instead of looking alive.
+          command: [
+            'python'
+            '-m'
+            'varsity.receiver'
+          ]
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
           }
           env: concat(sharedEnv, [
             {
-              name: 'GITHUB_TOKEN'
-              secretRef: 'githubtoken'
-            }
-            {
-              name: 'GH_TOKEN'
-              secretRef: 'githubtoken'
+              // App private key; minting happens in code. No
+              // static GITHUB_TOKEN/GH_TOKEN is wired anywhere.
+              name: 'VARSITY_GITHUB_APP_PRIVATE_KEY'
+              secretRef: 'githubapppem'
             }
             {
               name: 'VARSITY_WEBHOOK_SECRET'
@@ -493,8 +579,8 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
       replicaTimeout: 86400
       secrets: [
         {
-          name: 'githubtoken'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubTokenSecretName}'
+          name: 'githubapppem'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
           identity: taskIdentity.id
         }
         {
@@ -508,18 +594,21 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
         {
           name: 'task'
           image: containerImage
+          command: [
+            'python'
+            '-m'
+            'varsity.task'
+          ]
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
           }
           env: concat(sharedEnv, [
             {
-              name: 'GITHUB_TOKEN'
-              secretRef: 'githubtoken'
-            }
-            {
-              name: 'GH_TOKEN'
-              secretRef: 'githubtoken'
+              // App private key; minting happens in code. No
+              // static GITHUB_TOKEN/GH_TOKEN is wired anywhere.
+              name: 'VARSITY_GITHUB_APP_PRIVATE_KEY'
+              secretRef: 'githubapppem'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -555,8 +644,13 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
         {
           name: 'sandbox'
           image: sandboxImage
-          // Placeholder must not do work if started by hand
-          // before Phase 2 wires the real sandbox entrypoint.
+          // Template default must not do work if started by
+          // hand. Wave-2 pipeline code starts executions with an
+          // explicit per-execution command override, validated
+          // by varsity.isolation.validate_sandbox_spec (digest-
+          // pinned image, allowlisted env, no identity/secrets).
+          // No identity, secrets, or env are declared here and
+          // none may be added (spike #3).
           command: [
             'false'
           ]
@@ -583,9 +677,9 @@ resource receiverWebhookSecretAccess 'Microsoft.Authorization/roleAssignments@20
   }
 }
 
-resource receiverGithubTokenAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(githubTokenSecret.id, receiverIdentity.id, keyVaultSecretsUserRoleId)
-  scope: githubTokenSecret
+resource receiverGithubAppPemAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(githubAppPemSecret.id, receiverIdentity.id, keyVaultSecretsUserRoleId)
+  scope: githubAppPemSecret
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
     principalId: receiverIdentity.properties.principalId
@@ -613,12 +707,14 @@ resource receiverTaskJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-
   }
 }
 
-// Task job: GitHub token secret, spend table, models, starting
-// the sandbox job, and starting itself (next-task handoff).
-// Deliberately no webhook secret.
-resource taskGithubTokenAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(githubTokenSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
-  scope: githubTokenSecret
+// Task job: GitHub App PEM secret, spend table, sandbox mailbox,
+// models, starting the sandbox job, and starting itself
+// (next-task handoff). Deliberately no webhook secret. The
+// receiver gets no mailbox grant: BlobMailbox.create runs as the
+// task identity only, and admission never touches the mailbox.
+resource taskGithubAppPemAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(githubAppPemSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
+  scope: githubAppPemSecret
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
     principalId: taskIdentity.properties.principalId
@@ -631,6 +727,22 @@ resource taskSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-0
   scope: spendTable
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Account scope, not container scope: user-delegation SAS
+// minting (get_user_delegation_key in slice D) is an account-
+// level operation, so a container-scoped grant cannot mint.
+// Narrow in effect because this account contains only the
+// mailbox container — no spend table, nothing else to reach.
+// Same shape agent-crew proved live.
+resource taskMailboxAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(mailboxStorage.id, taskIdentity.id, storageBlobDataContributorRoleId)
+  scope: mailboxStorage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -682,10 +794,14 @@ output sandboxJobName string = sandboxJob.name
 output storageAccountName string = storage.name
 output spendTableName string = spendTableName
 output spendTableUrl string = spendTableUrl
+output mailboxStorageAccountName string = mailboxStorage.name
+output mailboxContainerName string = mailboxContainerName
+output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
 output solDeploymentName string = deployModels && deploySol ? 'gpt-6-2-sol' : ''
 output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-2-astra' : ''
+output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name
 output taskIdentityName string = taskIdentity.name

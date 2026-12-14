@@ -1,0 +1,176 @@
+# GitHub App setup — owner steps
+
+The varsity crew's GitHub identity is a GitHub App, not a static
+token. Receiver and task mint short-lived installation tokens in
+code from three things: the App ID, the installation ID, and the
+App private key (PEM). This doc is the exact owner path from
+"no App" to "ready to run `infra/deploy.sh`". Creating and
+installing the App requires the account owner in a browser;
+everything after that is `deploy.sh`.
+
+Do not paste the PEM into chat, a commit, an issue, or an env
+var. It goes from GitHub's download straight into Key Vault via
+`deploy.sh`, which uploads it with `--file` and `-o none` and
+never prints it.
+
+## 1. Create the App
+
+Go to <https://github.com/settings/apps/new> while signed in as
+**warni001** and fill in exactly:
+
+| Field | Value |
+|---|---|
+| GitHub App name | `agent-crew-varsity` |
+| Homepage URL | `https://github.com/warni001/agent-crew-varsity` |
+| Description | optional; e.g. `Autonomous coding crew (varsity)` |
+| Callback URL | leave blank |
+| Setup URL | leave blank |
+| Webhook → Active | **uncheck it** |
+| Webhook URL / Secret | leave blank |
+
+The App's own webhook stays off on purpose: `deploy.sh`
+registers a separate **repo** webhook (issues events only)
+pointing at the receiver. Two webhook paths would double-deliver.
+
+Repository permissions — set exactly these, everything else
+**No access**:
+
+| Permission | Access | Why |
+|---|---|---|
+| Contents | Read and write | branches, commits, pushes |
+| Pull requests | Read and write | open/update PRs, reviews, auto-merge |
+| Issues | Read and write | admission labels, comments, settlement |
+| Metadata | Read-only | mandatory for every App |
+
+No organization permissions. No account permissions.
+
+"Where can this GitHub App be installed?" →
+**Only on this account**. Then **Create GitHub App**.
+
+App names are globally unique. If `agent-crew-varsity` is
+taken, stop and say so — do not invent a variant name, because
+the name is the crew's public attribution on every PR it opens.
+
+## 2. Record the App ID
+
+On the App's settings page (Settings → Developer settings →
+GitHub Apps → `agent-crew-varsity`), the **App ID** is shown
+near the top. It is a number, not a secret. You will export it
+as `VARSITY_GITHUB_APP_ID` in step 5.
+
+## 3. Generate and download the private key
+
+Same settings page, **Private keys** section →
+**Generate a private key**. GitHub downloads a `.pem` file
+(named like `agent-crew-varsity.<date>.private-key.pem`). This
+is the only copy GitHub will ever give you.
+
+Move it somewhere private and lock it down:
+
+```bash
+mkdir -p "$HOME/.config/agent-crew-varsity"
+mv "$HOME/Downloads/"agent-crew-varsity.*.private-key.pem \
+  "$HOME/.config/agent-crew-varsity/github-app-private-key.pem"
+chmod 600 "$HOME/.config/agent-crew-varsity/github-app-private-key.pem"
+```
+
+Adjust the source name if the download landed elsewhere. Never
+commit this file; `.gitignore`/`.dockerignore` exclude `*.pem`,
+but the rule is yours, not the tooling's.
+
+## 4. Install the App on the repo
+
+App settings page → **Install App** (left sidebar) →
+**Install** next to `warni001`. Choose
+**Only select repositories**, select
+**`warni001/agent-crew-varsity`** and nothing else, then
+**Install**.
+
+After installing, the browser lands on the installation
+settings page. The **installation ID** is the number in that
+URL:
+
+```text
+https://github.com/settings/installations/<installation-id>
+```
+
+It is a number, not a secret. You will export it as
+`VARSITY_GITHUB_INSTALLATION_ID` in step 5. (If you lose it:
+Settings → Applications → Installed GitHub Apps →
+`agent-crew-varsity` → Configure; the ID is in that URL too.)
+
+## 5. Export the values and run deploy.sh
+
+Prerequisites before this step: the Phase 2 code is merged to
+`main`, the images workflow has published GHCR images for that
+main SHA, and both GHCR packages
+(`agent-crew-varsity`, `agent-crew-varsity-sandbox`) are set to
+**public** (package → Package settings → Change visibility).
+No registry credentials are wired in bicep, by design, so a
+private package means the apps cannot pull their image.
+
+From your checkout of `warni001/agent-crew-varsity`, with
+`az login` done and the intended subscription selected:
+
+```bash
+export VARSITY_GITHUB_APP_ID='<app-id-from-step-2>'
+export VARSITY_GITHUB_INSTALLATION_ID='<installation-id-from-step-4>'
+export VARSITY_GITHUB_APP_PEM_FILE="$HOME/.config/agent-crew-varsity/github-app-private-key.pem"
+export VARSITY_IMAGE='ghcr.io/warni001/agent-crew-varsity:<main-sha>'
+export VARSITY_SANDBOX_IMAGE='ghcr.io/warni001/agent-crew-varsity-sandbox:<main-sha>'
+./infra/deploy.sh
+```
+
+`<main-sha>` is the full commit SHA the images workflow built;
+the workflow run summary prints both image values ready to copy.
+Never deploy `:latest` — an unchanged image string mints no new
+Container Apps revision.
+
+What `deploy.sh` does with these:
+
+- `VARSITY_GITHUB_APP_PEM_FILE` → stored in Key Vault as the
+  secret **`github-app-private-key`** (uploaded with `--file`,
+  `-o none`, value never printed and never in argv/env). If the
+  vault already exists — it does, from the Dec 14 bootstrap —
+  this happens **before** the deployment, so the receiver/task
+  secret references resolve and infra lands in one run.
+- `VARSITY_GITHUB_APP_ID` / `VARSITY_GITHUB_INSTALLATION_ID` →
+  passed through `infra/main.bicepparam` into plain env
+  `VARSITY_GITHUB_APP_ID` / `VARSITY_GITHUB_INSTALLATION_ID` on
+  receiver and task. Keep exporting them on every run; a run
+  without them redeploys empty IDs and the entrypoints fail
+  loud unconfigured.
+- The PEM reaches receiver and task only, as the Key Vault
+  secretRef env `VARSITY_GITHUB_APP_PRIVATE_KEY`. The sandbox
+  job gets no identity, no secrets, and no env (spike #3).
+- The repo webhook (issues events only) is registered/updated
+  against the receiver FQDN, reusing the vault webhook secret.
+
+If the PEM file is absent and the secret is not yet in the
+vault, the deployment still runs but the receiver/task apps
+fail to provision on the unresolvable secret reference;
+`deploy.sh` warns, ensures what it can, and exits non-zero.
+Supply the file and re-run — that two-run shape is the designed
+bootstrap, not an error in the template.
+
+## 6. Verify
+
+- `deploy.sh` exits 0 and prints outputs including
+  `keyVaultName`, `receiverUrl`, and
+  `githubAppPemSecretName: github-app-private-key`.
+- The repo webhook exists and is active:
+  repo → Settings → Webhooks → the `azurecontainerapps.io`
+  hook, issues events only.
+- Nothing in the output contains the PEM or the webhook secret.
+  If it ever does, treat the key as compromised (step 7).
+
+## 7. Rotate or revoke the key
+
+Rotation: generate a new private key (step 3), re-run
+`deploy.sh` with `VARSITY_GITHUB_APP_PEM_FILE` pointing at the
+new file — an explicitly supplied file always updates the vault
+secret — then delete the old key on the App settings page.
+
+Compromise: delete the key on the App settings page **first**
+(that immediately stops it minting tokens), then generate a
+replacement and re-run `deploy.sh` as above.

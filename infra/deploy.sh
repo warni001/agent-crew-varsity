@@ -36,10 +36,14 @@
 #      Zero quota fails the model deployments, not the rest;
 #      re-run with DEPLOY_MODELS=false to land infra first.
 #   3. Ensures the webhook secret (github-webhook-secret) and,
-#      when VARSITY_GITHUB_TOKEN is exported, the GitHub token
-#      (github-token) exist in the Key Vault — BEFORE deploying,
-#      because the template wires both into the receiver by Key
-#      Vault reference and fails on an unresolvable reference.
+#      when VARSITY_GITHUB_APP_PEM_FILE points at the downloaded
+#      App private key, the GitHub App PEM
+#      (github-app-private-key) exist in the Key Vault — BEFORE
+#      deploying, because the template wires both by Key Vault
+#      reference and fails on an unresolvable reference. There
+#      is no static GitHub token: receiver/task mint short-lived
+#      installation tokens from the PEM + App/installation IDs
+#      (docs/github-app-setup.md).
 #      On a true first bootstrap the vault does not exist yet:
 #      this step warns, the deployment creates the vault but
 #      fails on the missing secrets, step 5 then ensures them,
@@ -55,10 +59,12 @@
 #      and fails loudly at the end if any operation failed for a
 #      reason other than RequestConflict.
 #   5. Ensures the webhook secret again (idempotent) and stores
-#      the GitHub token from VARSITY_GITHUB_TOKEN when exported
-#      (warns and skips otherwise; the crew cannot reach GitHub
-#      until it is stored). Secret values are never printed;
-#      every secret-touching command runs with -o none.
+#      the GitHub App PEM from VARSITY_GITHUB_APP_PEM_FILE when
+#      set (warns and skips otherwise; the crew cannot mint
+#      installation tokens until it is stored). Secret values
+#      are never printed; every secret-touching command runs
+#      with -o none, and the PEM is uploaded with --file so its
+#      value never appears in argv or the environment.
 #   6. Registers/updates the repo webhook (issues events only)
 #      pointing at the receiver's ingress FQDN, reusing the
 #      ensured secret. Best-effort: without gh or an FQDN it
@@ -68,7 +74,8 @@
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
 #   VARSITY_ASTRA_CAPACITY, VARSITY_DAILY_CAP_GB,
-#   VARSITY_GITHUB_TOKEN. Owner numbers (region, capacities,
+#   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
+#   VARSITY_GITHUB_APP_PEM_FILE. Owner numbers (region, capacities,
 #   daily ingestion cap, image) need his explicit word before
 #   they go live — the defaults in main.bicepparam are proposals.
 #
@@ -90,7 +97,7 @@ LOCATION="${LOCATION:-westus3}"
 BASE_NAME="${BASE_NAME:-varsity}"
 GITHUB_REPO="warni001/agent-crew-varsity"
 WEBHOOK_SECRET_NAME="github-webhook-secret"
-GITHUB_TOKEN_SECRET_NAME="github-token"
+GITHUB_APP_PEM_SECRET_NAME="github-app-private-key"
 export VARSITY_LOCATION="$LOCATION"
 
 cd "$(dirname "$0")"
@@ -98,9 +105,22 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB; do
+for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
+
+# GitHub App IDs are owner-supplied (docs/github-app-setup.md),
+# not secrets. Reject non-numeric values before any side effect;
+# warn when absent — infra can land, but the entrypoints fail
+# loud unconfigured and no installation token can be minted.
+for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
+  _value="$(printenv "$_var" 2>/dev/null || true)"
+  case "$_value" in
+    '') echo "warning: $_var not set; export it after creating/installing the GitHub App (docs/github-app-setup.md)." >&2 ;;
+    *[!0-9]*) echo "error: $_var must be a numeric GitHub ID." >&2; exit 1 ;;
+  esac
+done
+unset _var _value
 
 command -v az >/dev/null || { echo "error: Azure CLI not found. Install: brew install azure-cli" >&2; exit 1; }
 az account show >/dev/null 2>&1 || { echo "error: not signed in. Run: az login" >&2; exit 1; }
@@ -193,25 +213,41 @@ ensure_webhook_secret() {
   fi
 }
 
-# Store the GitHub token from the environment when supplied;
-# skip when already stored; warn when neither. Never printed.
-ensure_github_token() {
+# Store the GitHub App PEM from VARSITY_GITHUB_APP_PEM_FILE (the
+# .pem GitHub downloads when the owner generates a private key;
+# docs/github-app-setup.md). An explicitly supplied file always
+# stores/updates — that is also the key-rotation path — and is
+# consumed (unset) so the post-deploy ensure does not store a
+# second version. Without a file, an existing secret is reused
+# and a missing one warns. The PEM is uploaded with --file: its
+# value never enters argv, the environment, or this script's
+# output, and the command runs with -o none.
+ensure_github_app_pem() {
   local vault_name="$1" status=0
-  vault_secret_exists "$vault_name" "$GITHUB_TOKEN_SECRET_NAME" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "$GITHUB_TOKEN_SECRET_NAME already in Key Vault $vault_name; skipping."
-  elif [ "$status" -eq 2 ]; then
-    echo "error: could not read $GITHUB_TOKEN_SECRET_NAME from Key Vault $vault_name; refusing to overwrite a value that may already exist." >&2
-    exit 1
-  elif [ -n "${VARSITY_GITHUB_TOKEN:-}" ]; then
+  if [ -n "${VARSITY_GITHUB_APP_PEM_FILE:-}" ]; then
+    if [ ! -f "$VARSITY_GITHUB_APP_PEM_FILE" ] || [ ! -r "$VARSITY_GITHUB_APP_PEM_FILE" ]; then
+      echo "error: VARSITY_GITHUB_APP_PEM_FILE does not name a readable file; nothing was stored." >&2
+      exit 1
+    fi
+    if ! grep -q "PRIVATE KEY-----" "$VARSITY_GITHUB_APP_PEM_FILE"; then
+      echo "error: VARSITY_GITHUB_APP_PEM_FILE does not look like a PEM private key; nothing was stored." >&2
+      exit 1
+    fi
     ensure_deployer_vault_access "$vault_name"
-    az keyvault secret set --vault-name "$vault_name" --name "$GITHUB_TOKEN_SECRET_NAME" --value "$VARSITY_GITHUB_TOKEN" -o none
-    unset VARSITY_GITHUB_TOKEN
-    echo "Stored $GITHUB_TOKEN_SECRET_NAME in Key Vault $vault_name."
+    az keyvault secret set --vault-name "$vault_name" --name "$GITHUB_APP_PEM_SECRET_NAME" --file "$VARSITY_GITHUB_APP_PEM_FILE" --encoding utf-8 -o none
+    unset VARSITY_GITHUB_APP_PEM_FILE
+    echo "Stored $GITHUB_APP_PEM_SECRET_NAME in Key Vault $vault_name."
+    return 0
+  fi
+  vault_secret_exists "$vault_name" "$GITHUB_APP_PEM_SECRET_NAME" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$GITHUB_APP_PEM_SECRET_NAME already in Key Vault $vault_name; skipping."
+  elif [ "$status" -eq 2 ]; then
+    echo "error: could not read $GITHUB_APP_PEM_SECRET_NAME from Key Vault $vault_name; refusing to overwrite a value that may already exist." >&2
+    exit 1
   else
-    echo "warning: VARSITY_GITHUB_TOKEN not set and $GITHUB_TOKEN_SECRET_NAME is not in the vault; the crew cannot reach GitHub until it is stored." >&2
-    echo "  Export VARSITY_GITHUB_TOKEN and re-run, or store it by hand:" >&2
-    echo "    az keyvault secret set --vault-name $vault_name --name $GITHUB_TOKEN_SECRET_NAME --value \"\$TOKEN\" -o none" >&2
+    echo "warning: VARSITY_GITHUB_APP_PEM_FILE not set and $GITHUB_APP_PEM_SECRET_NAME is not in the vault; the crew cannot mint GitHub installation tokens until it is stored." >&2
+    echo "  Create/install the App (docs/github-app-setup.md), then export VARSITY_GITHUB_APP_PEM_FILE, VARSITY_GITHUB_APP_ID and VARSITY_GITHUB_INSTALLATION_ID and re-run." >&2
   fi
 }
 
@@ -222,7 +258,7 @@ ensure_github_token() {
 PRE_DEPLOY_VAULT="$(az keyvault list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv 2>/dev/null || true)"
 if [ -n "$PRE_DEPLOY_VAULT" ]; then
   ensure_webhook_secret "$PRE_DEPLOY_VAULT"
-  ensure_github_token "$PRE_DEPLOY_VAULT"
+  ensure_github_app_pem "$PRE_DEPLOY_VAULT"
 else
   echo "warning: no Key Vault in $RESOURCE_GROUP yet — first bootstrap. The deployment below creates the vault but will fail on the missing secret references; this script then ensures the secrets, and a re-run of deploy.sh lands clean." >&2
 fi
@@ -262,7 +298,7 @@ fi
 # Post-deployment ensure (idempotent; this is what unblocks the
 # re-run after first bootstrap).
 ensure_webhook_secret "$KEY_VAULT_NAME"
-ensure_github_token "$KEY_VAULT_NAME"
+ensure_github_app_pem "$KEY_VAULT_NAME"
 
 # Register/update the webhook (issues events only) against the
 # receiver FQDN. Best-effort: warn + manual steps, never fail
@@ -312,12 +348,20 @@ echo "  2. If a model deployment failed on quota, request TPM quota"
 echo "     in the portal (Foundry -> Quotas) for that model in"
 echo "     $LOCATION, then re-run. DEPLOY_MODELS=false lands infra"
 echo "     without models in the meantime."
-echo "  3. The apps run the placeholder image until Phase 2 ships"
-echo "     the real public GHCR image; then export VARSITY_IMAGE"
-echo "     (and VARSITY_SANDBOX_IMAGE) on every run — a re-run"
-echo "     without them restores the placeholder. Never deploy"
+echo "  3. Export the GHCR images on every run (the images"
+echo "     workflow prints the exact values for a main SHA):"
+echo "       VARSITY_IMAGE=ghcr.io/warni001/agent-crew-varsity:<sha>"
+echo "       VARSITY_SANDBOX_IMAGE=ghcr.io/warni001/agent-crew-varsity-sandbox:<sha>"
+echo "     A re-run without them restores the placeholder image,"
+echo "     whose entrypoint command fails loud. Never deploy"
 echo "     :latest: an unchanged string mints no new revision."
-echo "  4. Teardown is manual and enumerated, on the owner's word"
+echo "     The GHCR packages must be public — no registry"
+echo "     credentials are wired, by design."
+echo "  4. GitHub identity is the App, not a static token: keep"
+echo "     VARSITY_GITHUB_APP_ID / VARSITY_GITHUB_INSTALLATION_ID"
+echo "     exported on every run (docs/github-app-setup.md); the"
+echo "     PEM lives in Key Vault as $GITHUB_APP_PEM_SECRET_NAME."
+echo "  5. Teardown is manual and enumerated, on the owner's word"
 echo "     only — this script never deletes anything."
 
 if [ "$DEPLOY_FAILED" = true ]; then

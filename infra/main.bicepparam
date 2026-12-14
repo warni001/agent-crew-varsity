@@ -39,3 +39,12 @@ param deployAstra = true
 // int() around string defaults.
 param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '500'))
 param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500'))
+
+// GitHub App identity (docs/github-app-setup.md). Owner-supplied
+// after creating/installing the App; not secrets. Empty until
+// then — receiver/task entrypoints fail loud unconfigured rather
+// than run without a GitHub identity. The PEM itself never goes
+// through this file: deploy.sh stores it in Key Vault from
+// VARSITY_GITHUB_APP_PEM_FILE.
+param githubAppId = readEnvironmentVariable('VARSITY_GITHUB_APP_ID', '')
+param githubInstallationId = readEnvironmentVariable('VARSITY_GITHUB_INSTALLATION_ID', '')

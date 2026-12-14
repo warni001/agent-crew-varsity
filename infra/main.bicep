@@ -1,0 +1,691 @@
+// Agent Crew Varsity — Azure infrastructure (Phase 2, authored ahead).
+//
+// OWNER-RUN ONLY: deploy.sh is run by the owner from his Mac. The
+// assistant never runs deploy.sh and never mutates Azure.
+//
+// New resource group, new everything — nothing here touches the
+// agent-crew resources. Same bicep+script technique as agent-crew,
+// slimmed to what varsity needs:
+//   Log Analytics + workspace-based Application Insights. The
+//     workspace daily cap is the ingestion-cost knob (see
+//     dailyIngestionCapGb): OpenTelemetry traces land here, and
+//     stall debugging is ex post facto, so the cap trades cost
+//     against trace fidelity when it trips.
+//   Container Apps environment; receiver container app
+//     (minReplicas 0, wakes on a webhook delivery); task job and
+//     builder sandbox job (Container Apps Jobs, manual trigger).
+//     All three start on a public placeholder image (GHCR public
+//     later, so no registry credentials / AcrPull anywhere).
+//   Storage account (LRS) with the VarsitySpend table for the
+//     spend counters ($3 admission cap, $190 stop line — enforced
+//     in code, counters durable here).
+//   Key Vault (RBAC, purge protection) for the GitHub token and
+//     the webhook secret. No secret values in this template;
+//     deploy.sh stores them. The receiver wires both secrets by
+//     Key Vault reference, so they must exist before a deployment
+//     can fully succeed: first bootstrap creates the vault, the
+//     deployment fails on the missing references, deploy.sh then
+//     ensures the secrets, and a re-run lands clean (same
+//     two-run bootstrap as agent-crew).
+//   User-assigned managed identities for the receiver and the
+//     task job (created before the apps, so their role
+//     assignments exist before any revision starts). The sandbox
+//     job gets NO identity, NO secrets, NO vault/model access —
+//     builder isolation is the point of the separate job.
+//   Foundry AIServices account + gpt-6-2-sol and gpt-6-2-astra
+//     deployments, GlobalStandard, per-model toggles. Model
+//     name/version/SKU mirror the agent-crew template, where they
+//     were verified live (westus3 catalog, Dec 2026). Quota on
+//     this new account is NOT verified — deploy.sh pre-checks
+//     warn-only, and deployModels=false deploys infra first.
+//
+// Teardown is NOT automated: no resource-group auto-delete, no
+// kill switch in infra. Teardown is enumerated and deleted
+// individually by hand on the owner's word (soft-deleted
+// Cognitive Services hold names 48h — purge per-location; a
+// purge-protected Key Vault must be recovered, not purged).
+//
+// Owner numbers (his word before this goes live): location,
+// sol/astra capacities, dailyIngestionCapGb, container image.
+
+targetScope = 'resourceGroup'
+
+@description('Base name for resources; a unique suffix is appended where global uniqueness is required. Kept short: Key Vault names cap at 24 chars.')
+param baseName string = 'varsity'
+
+@description('Azure region. OWNER NUMBER: default westus3 mirrors agent-crew, where the model catalog/quota were verified; confirm before first deploy.')
+param location string = resourceGroup().location
+
+@description('Log Analytics workspace daily ingestion cap in GB/day, as a string because bicep has no float type (converted with json()). OWNER NUMBER: this is the telemetry spend knob — when the cap trips, ingestion stops until the daily reset, including the traces stall debugging needs. Default 0.1 is deliberately conservative; -1 means unlimited.')
+param dailyIngestionCapGb string = '0.1'
+
+@description('Container image for the receiver app and task job. Placeholder until Phase 2 ships a real (public GHCR) image. OWNER NUMBER.')
+param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('Container image for the builder sandbox job. Placeholder until Phase 2; kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
+param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
+param deployModels bool = true
+
+@description('Set false to skip the gpt-6-2-sol deployment only. deployModels still gates both models.')
+param deploySol bool = true
+
+@description('Set false to skip the gpt-6-2-astra deployment only. deployModels still gates both models.')
+param deployAstra bool = true
+
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. OWNER NUMBER: default 10 is a conservative floor, not the agent-crew live value (500); raise on his word once quota on the new account is known.')
+param solCapacity int = 10
+
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-astra. OWNER NUMBER: default 10, same reasoning as solCapacity.')
+param astraCapacity int = 10
+
+var suffix = uniqueString(resourceGroup().id)
+var vaultName = 'kv-${baseName}-${take(suffix, 8)}'
+var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
+var foundryAccountName = 'foundry-${baseName}-${take(suffix, 8)}'
+var foundryProjectName = 'varsity'
+var foundryProjectEndpoint = 'https://${foundryAccountName}.services.ai.azure.com/api/projects/${foundryProjectName}'
+var logAnalyticsName = 'log-${baseName}'
+var appInsightsName = 'appi-${baseName}'
+var containerEnvName = 'cae-${baseName}'
+var receiverAppName = 'ca-${baseName}-receiver'
+var taskJobName = 'ca-${baseName}-task'
+var sandboxJobName = 'ca-${baseName}-sandbox'
+var spendTableName = 'VarsitySpend'
+var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
+var githubTokenSecretName = 'github-token'
+var webhookSecretName = 'github-webhook-secret'
+
+// Built-in role definition IDs.
+var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
+var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
+var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
+var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c' // Contributor (job start/stop is not a narrower built-in role)
+
+// --- Observability -------------------------------------------------
+
+// Workspace-based App Insights: traces and container logs share
+// this workspace, so the one daily cap bounds all ingestion cost.
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: logAnalyticsName
+  location: location
+  properties: {
+    sku: {
+      name: 'PerGB2018'
+    }
+    retentionInDays: 30
+    workspaceCapping: {
+      dailyQuotaGb: json(dailyIngestionCapGb)
+    }
+  }
+}
+
+resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
+  name: appInsightsName
+  location: location
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+    WorkspaceResourceId: logAnalytics.id
+    IngestionMode: 'LogAnalytics'
+    publicNetworkAccessForIngestion: 'Enabled'
+    publicNetworkAccessForQuery: 'Enabled'
+  }
+}
+
+// --- Key Vault -----------------------------------------------------
+
+// RBAC authorization, purge protection on. No secrets are created
+// by this template; deploy.sh stores the webhook secret and the
+// GitHub token (never printed, -o none on every secret command).
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: vaultName
+  location: location
+  properties: {
+    tenantId: subscription().tenantId
+    sku: {
+      family: 'A'
+      name: 'standard'
+    }
+    enableRbacAuthorization: true
+    enablePurgeProtection: true
+    enabledForDeployment: false
+    enabledForTemplateDeployment: false
+    enabledForDiskEncryption: false
+  }
+}
+
+// The two secrets as existing resources so role assignments scope
+// to the secret, not the whole vault. On first bootstrap these do
+// not exist yet and the assignments (and the receiver's secret
+// references) fail; deploy.sh ensures the secrets post-deploy and
+// a re-run lands them.
+resource githubTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+  parent: vault
+  name: githubTokenSecretName
+}
+
+resource webhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+  parent: vault
+  name: webhookSecretName
+}
+
+// --- Identities ----------------------------------------------------
+
+// User-assigned, so grants exist before the app/job revisions
+// that reference vault secrets start. Sandbox gets none.
+resource receiverIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-${baseName}-receiver'
+  location: location
+}
+
+resource taskIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-${baseName}-task'
+  location: location
+}
+
+// --- Storage: spend counters ---------------------------------------
+
+// LRS, Hot: kilobytes of counters, nothing to pay more for.
+// Shared-key access off — identities reach the table via Entra ID.
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: storageAccountName
+  location: location
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource spendTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
+  name: '${storage.name}/default/${spendTableName}'
+}
+
+// --- Foundry + models ----------------------------------------------
+
+resource foundry 'Microsoft.CognitiveServices/accounts@2025-10-01-preview' = {
+  name: foundryAccountName
+  location: location
+  kind: 'AIServices'
+  sku: {
+    name: 'S0'
+  }
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    customSubDomainName: foundryAccountName
+    allowProjectManagement: true
+    publicNetworkAccess: 'Enabled'
+    disableLocalAuth: false
+  }
+}
+
+// Foundry request logs to the workspace: 429s consume no tokens
+// and never appear in usage, so this is the only per-attempt
+// record of them. Metrics off (already a platform metric).
+resource foundryDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'foundry-to-loganalytics'
+  scope: foundry
+  properties: {
+    workspaceId: logAnalytics.id
+    logs: [
+      {
+        category: 'Audit'
+        enabled: true
+      }
+      {
+        category: 'RequestResponse'
+        enabled: true
+      }
+      {
+        category: 'AzureOpenAIRequestUsage'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: false
+      }
+    ]
+  }
+}
+
+resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-01-preview' = {
+  parent: foundry
+  name: foundryProjectName
+  location: location
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {}
+}
+
+// gpt-6.2-sol, GlobalStandard, version 2026-11-17 (mirrors the
+// agent-crew template, verified in the westus3 catalog Dec 2026).
+resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deploySol) {
+  parent: foundry
+  name: 'gpt-6-2-sol'
+  sku: {
+    name: 'GlobalStandard'
+    capacity: solCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-6.2-sol'
+      version: '2026-11-17'
+    }
+    versionUpgradeOption: 'OnceCurrentVersionExpired'
+  }
+  dependsOn: [
+    foundryProject
+  ]
+}
+
+// gpt-6.2-astra, GlobalStandard, version 2026-11-17. Chained
+// after Sol, not parallel: the Cognitive Services RP takes one
+// write at a time per account and parallel PUTs race into
+// RequestConflict (the failure deploy.sh tolerates as a safety
+// net). Note the chain means deploySol=false + deployAstra=true
+// still orders Astra after the (skipped) Sol deployment.
+resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployAstra) {
+  parent: foundry
+  name: 'gpt-6-2-astra'
+  sku: {
+    name: 'GlobalStandard'
+    capacity: astraCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-6.2-astra'
+      version: '2026-11-17'
+    }
+    versionUpgradeOption: 'OnceCurrentVersionExpired'
+  }
+  dependsOn: [
+    solDeployment
+  ]
+}
+
+// --- Container Apps ------------------------------------------------
+
+resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: containerEnvName
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logAnalytics.properties.customerId
+        sharedKey: logAnalytics.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+// Shared non-secret env for receiver and task job. The App
+// Insights connection string rides as a config secret (below),
+// not a plain env value, and is never an output.
+var sharedEnv = [
+  {
+    name: 'KEY_VAULT_URL'
+    value: vault.properties.vaultUri
+  }
+  {
+    name: 'VARSITY_SPEND_TABLE_URL'
+    value: spendTableUrl
+  }
+  {
+    name: 'FOUNDRY_ENDPOINT'
+    value: foundry.properties.endpoint
+  }
+  {
+    name: 'FOUNDRY_PROJECT_ENDPOINT'
+    value: foundryProjectEndpoint
+  }
+  {
+    name: 'VARSITY_TASK_JOB_NAME'
+    value: taskJobName
+  }
+  {
+    name: 'VARSITY_SANDBOX_JOB_NAME'
+    value: sandboxJobName
+  }
+  {
+    name: 'VARSITY_AZURE_SUBSCRIPTION_ID'
+    value: subscription().subscriptionId
+  }
+  {
+    name: 'VARSITY_AZURE_RESOURCE_GROUP'
+    value: resourceGroup().name
+  }
+  {
+    name: 'APPLICATIONINSIGHTS_CONNECTION_STRING'
+    secretRef: 'appinsights'
+  }
+]
+
+// Receiver: webhook ingress, scales to zero, wakes on delivery.
+// Listens on 8080 (non-root container cannot bind 80). No args
+// yet — Phase 2 sets the entrypoint argv with the real image.
+resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
+  name: receiverAppName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${receiverIdentity.id}': {}
+    }
+  }
+  properties: {
+    managedEnvironmentId: containerEnv.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: true
+        targetPort: 8080
+        transport: 'auto'
+      }
+      secrets: [
+        {
+          name: 'githubtoken'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubTokenSecretName}'
+          identity: receiverIdentity.id
+        }
+        {
+          name: 'webhooksecret'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${webhookSecretName}'
+          identity: receiverIdentity.id
+        }
+        {
+          name: 'appinsights'
+          value: appInsights.properties.ConnectionString
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'receiver'
+          image: containerImage
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: concat(sharedEnv, [
+            {
+              name: 'GITHUB_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'GH_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'VARSITY_WEBHOOK_SECRET'
+              secretRef: 'webhooksecret'
+            }
+            {
+              name: 'VARSITY_RECEIVER_PORT'
+              value: '8080'
+            }
+            {
+              // Managed-identity client ID for DefaultAzureCredential.
+              name: 'AZURE_CLIENT_ID'
+              value: receiverIdentity.properties.clientId
+            }
+          ])
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 1
+        rules: [
+          {
+            name: 'http-scale'
+            http: {
+              metadata: {
+                concurrentRequests: '100'
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+
+// Task job: one execution per admitted task, started by the
+// receiver via the ARM Jobs API. Manual trigger, no retries —
+// a failed execution is a settlement fact, not something Azure
+// silently re-runs against the spend counters.
+resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: taskJobName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${taskIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaRetryLimit: 0
+      // Platform maximum, not a tuned limit: the per-task caps
+      // in code are the real bound and must trip first.
+      replicaTimeout: 86400
+      secrets: [
+        {
+          name: 'githubtoken'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubTokenSecretName}'
+          identity: taskIdentity.id
+        }
+        {
+          name: 'appinsights'
+          value: appInsights.properties.ConnectionString
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'task'
+          image: containerImage
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: concat(sharedEnv, [
+            {
+              name: 'GITHUB_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'GH_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'AZURE_CLIENT_ID'
+              value: taskIdentity.properties.clientId
+            }
+          ])
+        }
+      ]
+    }
+  }
+}
+
+// Builder sandbox job: manual only, NO identity, NO secrets, NO
+// env. The task job supplies a pinned image and per-execution
+// inputs at start time; nothing here can reach the vault, the
+// models, or the spend table.
+resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: sandboxJobName
+  location: location
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaRetryLimit: 0
+      replicaTimeout: 3600
+    }
+    template: {
+      containers: [
+        {
+          name: 'sandbox'
+          image: sandboxImage
+          // Placeholder must not do work if started by hand
+          // before Phase 2 wires the real sandbox entrypoint.
+          command: [
+            'false'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+        }
+      ]
+    }
+  }
+}
+
+// --- Role assignments ----------------------------------------------
+// Receiver: its two vault secrets, the spend table, and starting
+// the task job. No model access — admission never calls a model.
+resource receiverWebhookSecretAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(webhookSecret.id, receiverIdentity.id, keyVaultSecretsUserRoleId)
+  scope: webhookSecret
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: receiverIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource receiverGithubTokenAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(githubTokenSecret.id, receiverIdentity.id, keyVaultSecretsUserRoleId)
+  scope: githubTokenSecret
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: receiverIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource receiverSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(spendTable.id, receiverIdentity.id, tableContributorRoleId)
+  scope: spendTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: receiverIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource receiverTaskJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(taskJob.id, receiverIdentity.id, contributorRoleId)
+  scope: taskJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: receiverIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Task job: GitHub token secret, spend table, models, starting
+// the sandbox job, and starting itself (next-task handoff).
+// Deliberately no webhook secret.
+resource taskGithubTokenAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(githubTokenSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
+  scope: githubTokenSecret
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource taskSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(spendTable.id, taskIdentity.id, tableContributorRoleId)
+  scope: spendTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource taskFoundryAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(foundry.id, taskIdentity.id, cognitiveServicesUserRoleId)
+  scope: foundry
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource taskSandboxJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(sandboxJob.id, taskIdentity.id, contributorRoleId)
+  scope: sandboxJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource taskSelfAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(taskJob.id, taskIdentity.id, contributorRoleId)
+  scope: taskJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// --- Outputs (names/URLs only, no secrets) --------------------------
+
+output resourceGroupName string = resourceGroup().name
+output location string = location
+output keyVaultName string = vault.name
+output keyVaultUrl string = vault.properties.vaultUri
+output logAnalyticsName string = logAnalytics.name
+output appInsightsName string = appInsights.name
+output containerEnvName string = containerEnv.name
+output receiverAppName string = receiverApp.name
+output receiverUrl string = 'https://${receiverApp.properties.configuration.ingress.fqdn}'
+output taskJobName string = taskJob.name
+output sandboxJobName string = sandboxJob.name
+output storageAccountName string = storage.name
+output spendTableName string = spendTableName
+output spendTableUrl string = spendTableUrl
+output foundryAccountName string = foundry.name
+output foundryEndpoint string = foundry.properties.endpoint
+output foundryProjectEndpoint string = foundryProjectEndpoint
+output solDeploymentName string = deployModels && deploySol ? 'gpt-6-2-sol' : ''
+output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-2-astra' : ''
+output receiverIdentityName string = receiverIdentity.name
+output taskIdentityName string = taskIdentity.name

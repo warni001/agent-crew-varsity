@@ -44,6 +44,11 @@ Repository permissions — set exactly these, everything else
 
 No organization permissions. No account permissions.
 
+**Workflows stays No access** — deliberate, same as the
+agent-crew App. Consequence: the crew cannot push changes to
+`.github/workflows/*` through the App token; workflow edits are
+owner hand work. Do not grant it to make a failing push pass.
+
 "Where can this GitHub App be installed?" →
 **Only on this account**. Then **Create GitHub App**.
 

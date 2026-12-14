@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, cast
 
 from pydantic import BaseModel, Field
 
@@ -179,10 +179,13 @@ class AzureTableSpendLedger:
     @classmethod
     def from_table_url(cls, table_url: str) -> "AzureTableSpendLedger":
         from azure.data.tables.aio import TableClient
-        from azure.identity.aio import DefaultAzureCredential  # type: ignore[import-untyped]  # no py.typed
+        from azure.identity.aio import DefaultAzureCredential
 
-        client = TableClient.from_table_url(table_url, credential=DefaultAzureCredential())
-        return cls(client)  # type: ignore[arg-type]  # SDK client vs narrow protocol
+        # SDK typing for credential/client is narrower than runtime;
+        # cast at this boundary only.
+        credential: Any = DefaultAzureCredential()
+        client = TableClient.from_table_url(table_url, credential=credential)
+        return cls(cast(LedgerTableClientLike, client))
 
     async def append(self, event: SpendEvent) -> None:
         # Single producer per process; monotonic even across clock steps.

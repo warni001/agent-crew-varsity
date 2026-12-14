@@ -16,7 +16,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
 from pydantic_ai_harness.spend_limits import BatchSpendStore, InMemorySpendStore, SpendEntry, Spent
@@ -56,10 +56,13 @@ class AzureTableSpendStore:
     @classmethod
     def from_table_url(cls, table_url: str) -> "AzureTableSpendStore":
         from azure.data.tables.aio import TableClient
-        from azure.identity.aio import DefaultAzureCredential  # type: ignore[import-untyped]  # no py.typed
+        from azure.identity.aio import DefaultAzureCredential
 
-        client = TableClient.from_table_url(table_url, credential=DefaultAzureCredential())
-        return cls(client)  # type: ignore[arg-type]  # SDK client vs narrow protocol
+        # SDK typing for credential/client is narrower than runtime;
+        # cast at this boundary only.
+        credential: Any = DefaultAzureCredential()
+        client = TableClient.from_table_url(table_url, credential=credential)
+        return cls(cast(TableClientLike, client))
 
     async def _read(self, key: str) -> tuple[Spent, str | None]:
         from azure.core.exceptions import ResourceNotFoundError

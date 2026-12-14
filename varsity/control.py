@@ -21,14 +21,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Protocol, cast
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
     "AdmissionRecord",
@@ -43,11 +42,11 @@ __all__ = [
     "InMemoryControlStore",
     "IssueState",
     "JournalConflictError",
-    "OutcomeStatus",
     "SettlementRecord",
     "SettlementStatus",
     "StoredRow",
-    "TaskOutcome",
+    "desired_effects",
+    "validate_outcome_payload",
 ]
 
 PARTITION_KEY = "control"
@@ -82,33 +81,6 @@ ACTIVE_ADMISSION_STATUSES = frozenset(
 )
 
 
-class OutcomeStatus(StrEnum):
-    SUCCEEDED = "succeeded"
-    MERGED = "merged"
-    STALLED = "stalled"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-    @property
-    def success(self) -> bool:
-        return self in (OutcomeStatus.SUCCEEDED, OutcomeStatus.MERGED)
-
-
-_STATUS_ALIASES = {
-    "success": OutcomeStatus.SUCCEEDED,
-    "completed": OutcomeStatus.SUCCEEDED,
-    "complete": OutcomeStatus.SUCCEEDED,
-    "done": OutcomeStatus.SUCCEEDED,
-    "ok": OutcomeStatus.SUCCEEDED,
-    "stall": OutcomeStatus.STALLED,
-    "blocked": OutcomeStatus.STALLED,
-    "failure": OutcomeStatus.FAILED,
-    "error": OutcomeStatus.FAILED,
-    "canceled": OutcomeStatus.CANCELLED,
-    "killed": OutcomeStatus.CANCELLED,
-}
-
-
 class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -125,8 +97,10 @@ class AdmissionRecord(_Model):
     status: AdmissionStatus = AdmissionStatus.PENDING_FENCE
     start_attempt: str | None = None
     execution_id: str | None = None
-    mailbox_prefix: str | None = None
-    sandbox_execution_id: str | None = None
+    # Task-execution claim (CAS): exactly one execution runs the
+    # pipeline for an admission; see run_admission.
+    claim_id: str | None = None
+    claimed_at: datetime | None = None
     refusal_reason: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -157,86 +131,58 @@ class IssueState(_Model):
     version: int = 0
 
 
-class TaskOutcome(_Model):
-    """What one attempt returned. Settlement consumes exactly this.
+# The pipeline outcome is varsity.models.TaskOutcome (slice B). It is
+# journaled as its exact JSON payload -- no consumer-side copy, no
+# alias adapter. Pre-merge this branch cannot import that class, so
+# the journal boundary validates the payload shape exactly; at
+# integration the typed import replaces this check's reason to exist
+# and settlement consumes the model directly.
+TASK_OUTCOME_FIELDS = frozenset(
+    {
+        "status",
+        "admission_id",
+        "repo",
+        "issue_number",
+        "task_branch",
+        "pr_number",
+        "pr_url",
+        "head_sha",
+        "tree_sha",
+        "tested_tree_sha",
+        "cost_by_role",
+        "total_cost_usd",
+        "findings",
+        "stall_reason",
+        "prescription",
+        "fence_state",
+    }
+)
+TASK_OUTCOME_STATUSES = frozenset(
+    {"armed", "merged", "already_merged", "closed_unmerged", "stalled", "refused"}
+)
 
-    Slice B (pipeline) defines its own outcome in parallel; this is
-    the consumer-side shape stated in the wave-2 brief (status,
-    issue, PR, head SHA, cost by role, findings, stall reason).
-    ``normalize`` adapts mappings/objects with alias field names so
-    the seam is one adapter, not a rewrite, when the slices meet.
-    """
 
-    admission_id: str
-    repo: str
-    issue_number: int
-    status: OutcomeStatus
-    pr_number: int | None = None
-    head_sha: str | None = None
-    cost_by_role: dict[str, Decimal] = Field(default_factory=dict)
-    findings: list[str] = Field(default_factory=list)
-    stall_reason: str | None = None
-    summary: str | None = None
-
-    @field_validator("status", mode="before")
-    @classmethod
-    def _status_alias(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            return _STATUS_ALIASES.get(value.strip().lower(), value.strip().lower())
-        return value
-
-    @classmethod
-    def normalize(
-        cls,
-        raw: Any,
-        *,
-        admission_id: str,
-        repo: str,
-        issue_number: int,
-    ) -> "TaskOutcome":
-        """Adapt a pipeline return value to the settlement shape."""
-        if isinstance(raw, TaskOutcome):
-            return raw
-        data: dict[str, Any]
-        if isinstance(raw, Mapping):
-            data = dict(raw)
-        elif hasattr(raw, "model_dump"):
-            data = dict(raw.model_dump())
-        else:
-            data = {
-                name: getattr(raw, name)
-                for name in (
-                    "status",
-                    "pr_number",
-                    "pr",
-                    "head_sha",
-                    "cost_by_role",
-                    "cost",
-                    "findings",
-                    "stall_reason",
-                    "summary",
-                    "admission_id",
-                    "repo",
-                    "issue_number",
-                    "issue",
-                )
-                if hasattr(raw, name)
-            }
-        data.setdefault("admission_id", admission_id)
-        data.setdefault("repo", repo)
-        if "issue_number" not in data:
-            data["issue_number"] = data.pop("issue", issue_number)
-        if "pr_number" not in data and "pr" in data:
-            pr = data.pop("pr")
-            data["pr_number"] = getattr(pr, "number", pr)
-        if "cost_by_role" not in data and "cost" in data:
-            data["cost_by_role"] = data.pop("cost")
-        # The journaled admission identity wins over whatever the
-        # pipeline echoed back: settlement settles this admission.
-        data["admission_id"] = admission_id
-        data["repo"] = repo
-        data["issue_number"] = issue_number
-        return cls.model_validate(data)
+def validate_outcome_payload(outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact models.TaskOutcome payload, or fail loud. No aliases."""
+    keys = set(outcome)
+    if keys != TASK_OUTCOME_FIELDS:
+        raise ValueError(
+            "outcome payload fields differ from models.TaskOutcome: "
+            f"missing={sorted(TASK_OUTCOME_FIELDS - keys)} "
+            f"extra={sorted(keys - TASK_OUTCOME_FIELDS)}"
+        )
+    if outcome["status"] not in TASK_OUTCOME_STATUSES:
+        raise ValueError(f"unknown task outcome status {outcome['status']!r}")
+    for name in ("admission_id", "repo", "task_branch"):
+        if not isinstance(outcome[name], str) or not outcome[name]:
+            raise ValueError(f"outcome {name} must be a non-empty string")
+    if not isinstance(outcome["issue_number"], int) or outcome["issue_number"] <= 0:
+        raise ValueError("outcome issue_number must be a positive int")
+    if not isinstance(outcome["cost_by_role"], Mapping):
+        raise ValueError("outcome cost_by_role must be a mapping")
+    if not isinstance(outcome["findings"], list):
+        raise ValueError("outcome findings must be a list")
+    return dict(outcome)
 
 
 class SettlementStatus(StrEnum):
@@ -248,7 +194,7 @@ class SettlementRecord(_Model):
     """Outcome row + settlement completion, kept distinct on purpose."""
 
     admission_id: str
-    outcome: TaskOutcome
+    outcome: dict[str, Any]  # exact models.TaskOutcome JSON payload
     status: SettlementStatus = SettlementStatus.PENDING
     recorded_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     settled_at: datetime | None = None
@@ -285,15 +231,21 @@ def effect_marker(admission_id: str, kind: EffectKind) -> str:
     return f"<!-- varsity-settlement:{admission_id}:{kind.value} -->"
 
 
-def desired_effects(outcome: TaskOutcome) -> list[EffectKind]:
+def desired_effects(outcome: Mapping[str, Any]) -> list[EffectKind]:
     """The deterministic effect set for an outcome, in apply order.
 
-    Success: done-note, clear any stall tag, close. Anything else:
-    summary note and the stalled hold tag; the issue stays open for
+    Merged (or already merged in the kill race): done-note, clear
+    any stall tag, close. Armed: done-note and clear the tag, but
+    the issue stays open -- armed is not merged, and closing here
+    would bury a PR that has not landed. Anything else: summary
+    note and the stalled hold tag; the issue stays open for
     explicit re-admission by body edit.
     """
-    if outcome.status.success:
+    status = outcome["status"]
+    if status in ("merged", "already_merged"):
         return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED, EffectKind.CLOSE_ISSUE]
+    if status == "armed":
+        return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED]
     return [EffectKind.COMMENT, EffectKind.ADD_STALLED]
 
 
@@ -621,6 +573,29 @@ class ControlJournal:
                 continue
         raise JournalConflictError(f"admission {admission_id} kept moving")
 
+    async def transition_admission(
+        self,
+        admission_id: str,
+        condition: Callable[[AdmissionRecord], bool],
+        **changes: Any,
+    ) -> AdmissionRecord | None:
+        """CAS transition guarded by a condition on the fresh row.
+
+        Returns None when the condition does not hold (another
+        execution already claimed/started/settled it); retries only
+        on version conflicts, re-checking the condition each time.
+        This is the claim primitive: check and write cannot split.
+        """
+        for _ in range(5):
+            current = await self.get_admission(admission_id)
+            if current is None or not condition(current):
+                return None
+            try:
+                return await self.update_admission(current, **changes)
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"admission {admission_id} kept moving")
+
     # outcomes / effects
 
     async def get_outcome(self, admission_id: str) -> SettlementRecord | None:
@@ -631,51 +606,58 @@ class ControlJournal:
         rows = await self._store.list_rows("outcome:")
         return [_hydrate(SettlementRecord, row) for row in rows]
 
-    async def record_outcome(self, outcome: TaskOutcome) -> SettlementRecord:
+    async def record_outcome(
+        self, outcome: Mapping[str, Any]
+    ) -> SettlementRecord:
         """Write the outcome row once. A replay returns the stored row.
 
         The outcome is the settlement input; a second, different
         outcome for the same admission is a bug and fails loud
         rather than silently replacing what settlement already read.
         """
-        existing = await self.get_outcome(outcome.admission_id)
+        payload = validate_outcome_payload(outcome)
+        admission_id = str(payload["admission_id"])
+        existing = await self.get_outcome(admission_id)
         if existing is not None:
-            if existing.outcome != outcome:
+            if existing.outcome != payload:
                 raise JournalConflictError(
-                    f"outcome for {outcome.admission_id} already recorded differently"
+                    f"outcome for {admission_id} already recorded differently"
                 )
             return existing
-        record = SettlementRecord(admission_id=outcome.admission_id, outcome=outcome)
+        record = SettlementRecord(admission_id=admission_id, outcome=payload)
         try:
             stored = await self._store.transact(
-                [RowOperation(key=_outcome_key(outcome.admission_id), payload=_dump(record))]
+                [RowOperation(key=_outcome_key(admission_id), payload=_dump(record))]
             )
         except JournalConflictError:
-            raced = await self.get_outcome(outcome.admission_id)
-            if raced is not None and raced.outcome == outcome:
+            raced = await self.get_outcome(admission_id)
+            if raced is not None and raced.outcome == payload:
                 return raced
             raise
         record = record.model_copy(update={"version": stored[0].version})
-        admission = await self.get_admission(outcome.admission_id)
+        admission = await self.get_admission(admission_id)
         if admission is not None and admission.status is not AdmissionStatus.SETTLED:
             await self.update_admission_retry(
-                outcome.admission_id, status=AdmissionStatus.OUTCOME_RECORDED
+                admission_id, status=AdmissionStatus.OUTCOME_RECORDED
             )
         return record
 
-    async def ensure_effects(self, outcome: TaskOutcome) -> list[EffectRecord]:
+    async def ensure_effects(
+        self, outcome: Mapping[str, Any]
+    ) -> list[EffectRecord]:
         """Create any missing effect rows for the outcome's effect set."""
+        admission_id = str(outcome["admission_id"])
         effects: list[EffectRecord] = []
         for kind in desired_effects(outcome):
-            key = _effect_key(outcome.admission_id, kind)
+            key = _effect_key(admission_id, kind)
             row = await self._store.get_row(key)
             if row is not None:
                 effects.append(_hydrate(EffectRecord, row))
                 continue
             effect = EffectRecord(
-                admission_id=outcome.admission_id,
+                admission_id=admission_id,
                 kind=kind,
-                marker=effect_marker(outcome.admission_id, kind),
+                marker=effect_marker(admission_id, kind),
             )
             try:
                 stored = await self._store.transact(
@@ -709,6 +691,26 @@ class ControlJournal:
             ]
         )
         return updated.model_copy(update={"version": stored[0].version})
+
+    async def get_effect(
+        self, admission_id: str, kind: EffectKind
+    ) -> EffectRecord | None:
+        row = await self._store.get_row(_effect_key(admission_id, kind))
+        return _hydrate(EffectRecord, row) if row else None
+
+    async def update_effect_retry(
+        self, admission_id: str, kind: EffectKind, **changes: Any
+    ) -> EffectRecord:
+        """update_effect with CAS retry against the fresh row."""
+        for _ in range(5):
+            current = await self.get_effect(admission_id, kind)
+            if current is None:
+                raise JournalConflictError(f"unknown effect {admission_id}:{kind}")
+            try:
+                return await self.update_effect(current, **changes)
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"effect {admission_id}:{kind} kept moving")
 
     async def mark_settled(self, record: SettlementRecord) -> SettlementRecord:
         """Settlement complete: outcome, admission, and issue agree."""

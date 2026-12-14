@@ -48,6 +48,13 @@ files = ["varsity", "tests"]
 module = ["azure.identity.*"]
 ignore_missing_imports = true
 
+# Integration seam: varsity.agents / varsity.pipeline land with the
+# pipeline branch; entrypoints imports them typed and direct.
+# Delete this override when that branch merges.
+[[tool.mypy.overrides]]
+module = ["varsity.agents", "varsity.pipeline"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

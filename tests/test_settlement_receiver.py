@@ -1,12 +1,12 @@
 """Receiver admission + recoverable settlement: fake-only proof tests."""
 
+import asyncio
 import hashlib
 import hmac
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any
 
@@ -25,7 +25,6 @@ from varsity.control import (
     EffectKind,
     EffectStatus,
     InMemoryControlStore,
-    TaskOutcome,
 )
 from varsity.fence import (
     FenceRecord,
@@ -272,18 +271,26 @@ async def test_start_failure_journaled_and_reconcile_retries() -> None:
     assert len(rig.starter.starts) == 1
 
 
-def _outcome(status: str = "merged") -> TaskOutcome:
-    return TaskOutcome(
-        admission_id="adm-1",
-        repo=REPO,
-        issue_number=7,
-        status=status,
-        pr_number=42,
-        head_sha="abc123",
-        cost_by_role={"planner": Decimal("0.4226"), "builder": Decimal("0.5569")},
-        findings=["one finding"],
-        stall_reason="reviewer fault" if status == "stalled" else None,
-    )
+def _outcome(status: str = "merged") -> dict[str, Any]:
+    """Exact varsity.models.TaskOutcome JSON payload (slice B shape)."""
+    return {
+        "status": status,
+        "admission_id": "adm-1",
+        "repo": REPO,
+        "issue_number": 7,
+        "task_branch": "crew/task-7",
+        "pr_number": 42,
+        "pr_url": f"https://github.com/{REPO}/pull/42",
+        "head_sha": "abc123",
+        "tree_sha": "tree123",
+        "tested_tree_sha": "tree123",
+        "cost_by_role": {"planner": "0.4226", "builder": "0.5569"},
+        "total_cost_usd": "0.9795",
+        "findings": ["one finding"],
+        "stall_reason": "reviewer fault" if status == "stalled" else None,
+        "prescription": None,
+        "fence_state": "armed" if status == "armed" else None,
+    }
 
 
 async def _seed_admission(rig: Rig) -> None:
@@ -375,9 +382,7 @@ async def test_reconcile_disarms_late_arm() -> None:
     )
     rig.github.pr_armed = True  # arm landed after the cancel terminalized
     fence = KillFence(store, rig.github)
-    reconciler = Reconciler(
-        rig.journal, fence, rig.settlement, rig.receiver
-    )
+    reconciler = Reconciler(fence, rig.settlement, rig.receiver)
     summary = await reconciler.reconcile_once(pull=False)
     assert summary.fence_outcomes == 1
     assert not rig.github.pr_armed
@@ -386,59 +391,230 @@ async def test_reconcile_disarms_late_arm() -> None:
 async def test_run_admission_settles_and_cleans_up() -> None:
     rig = _rig()
     await _seed_admission(rig)
-    admission = await rig.journal.get_admission("adm-1")
-    assert admission is not None
     admission = await rig.journal.update_admission_retry(
         "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
     )
-    cleaned: list[str] = []
+    stopped: list[tuple[str, str]] = []
 
-    class Cleaner:
-        async def delete_prefix(self, prefix: str) -> int:
-            cleaned.append(prefix)
-            return 3
+    class FakeArm:
+        async def stop_execution(self, job_name: str, execution_id: str) -> None:
+            stopped.append((job_name, execution_id))
 
-    async def pipeline(context: AdmissionContext) -> dict[str, Any]:
-        await context.register_mailbox("mb-prefix")
-        await context.register_sandbox("sandbox-exec")
-        context.register_cleanup(_mark(cleaned))
-        return {
-            "status": "success",
-            "pr": 42,
-            "head_sha": "abc123",
-            "cost": {"builder": "1.25"},
-        }
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        assert record.admission_id == "adm-1"
+        return _outcome()
 
     context = AdmissionContext(
         admission=admission,
         journal=rig.journal,
-        fence=rig.fence,
         github=rig.github,
         settlement=rig.settlement,
-        arm=None,
-        env={},
+        arm=FakeArm(),  # type: ignore[arg-type]
+        sandbox_executions=["sandbox-exec"],
     )
     result = await run_admission(
         context,
         pipeline,
         start_attempt="attempt-1",
         execution_id="exec-1",
-        mailbox_cleaner=Cleaner(),
+        sandbox_job_name="ca-varsity-sandbox",
     )
     assert result.code == 0
     assert result.disposition == "settled"
-    assert cleaned == ["registered", "mb-prefix"]
+    assert stopped == [("ca-varsity-sandbox", "sandbox-exec")]
     assert rig.github.revoked
     settled = await rig.journal.get_admission("adm-1")
     assert settled is not None
     assert settled.status is AdmissionStatus.SETTLED
+    assert settled.claim_id is not None
 
 
-def _mark(cleaned: list[str]) -> Any:
-    async def cleanup() -> None:
-        cleaned.append("registered")
+async def test_every_pipeline_status_settles_by_its_own_effects() -> None:
+    """Seam test: each models.TaskOutcome status, exact payload."""
+    expectations = {
+        # status: (issue state after, stalled label present)
+        "armed": ("open", False),  # armed is not merged: no close
+        "merged": ("closed", False),
+        "already_merged": ("closed", False),
+        "closed_unmerged": ("open", True),
+        "stalled": ("open", True),
+        "refused": ("open", True),
+    }
+    for status, (state, stalled) in expectations.items():
+        rig = _rig(FakeGitHub(labels=["crew-task", "stalled"]))
+        await _seed_admission(rig)
+        result = await rig.settlement.record_and_settle(_outcome(status))
+        assert result.settled, status
+        assert rig.github.state == state, status
+        assert ("stalled" in rig.github.labels) is stalled, status
+        assert len(rig.github.comments) == 1, status
 
-    return cleanup
+
+async def test_outcome_alias_shape_rejected_loud() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    try:
+        await rig.settlement.record_and_settle(
+            {"status": "success", "pr": 42, "cost": {"builder": "1.25"}}
+        )
+    except ValueError as exc:
+        assert "models.TaskOutcome" in str(exc)
+    else:
+        raise AssertionError("alias outcome shape must not settle")
+
+
+async def test_duplicate_execution_same_attempt_runs_pipeline_once() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+    calls = 0
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return _outcome()
+
+    def context() -> AdmissionContext:
+        return AdmissionContext(
+            admission=admission,
+            journal=rig.journal,
+            github=rig.github,
+            settlement=rig.settlement,
+            arm=None,
+        )
+
+    first, second = await asyncio.gather(
+        run_admission(
+            context(), pipeline, start_attempt="attempt-1", execution_id="exec-1"
+        ),
+        run_admission(
+            context(), pipeline, start_attempt="attempt-1", execution_id="exec-2"
+        ),
+    )
+    assert calls == 1  # one claim, one spend
+    assert sorted([first.disposition, second.disposition]) == [
+        "duplicate_execution",
+        "settled",
+    ]
+
+
+async def test_fresh_starting_not_redriven_stale_starting_retried() -> None:
+    rig = _rig()
+    # Journal an admission stuck in fresh STARTING (ARM in flight).
+    await rig.journal.claim_admission(
+        AdmissionRecord(
+            admission_id="adm-starting",
+            repo=REPO,
+            issue_number=7,
+            delivery_id="d-starting",
+            generation="gen",
+            status=AdmissionStatus.STARTING,
+            start_attempt="attempt-x",
+        ),
+        DeliveryRecord(
+            delivery_id="d-starting",
+            repo=REPO,
+            issue_number=7,
+            generation="gen",
+            disposition="admitted",
+            admission_id="adm-starting",
+        ),
+        expected_issue=None,
+    )
+    assert await rig.receiver.reconcile_pending() == []  # fresh: hands off
+    assert rig.starter.starts == []
+    # Age it past the stale window: liveness may claim a new attempt.
+    admission = await rig.journal.get_admission("adm-starting")
+    assert admission is not None
+    await rig.journal.update_admission(
+        admission,
+        updated_at=datetime.now(UTC) - timedelta(minutes=10),
+    )
+    # update_admission stamps updated_at itself; drive via a clock
+    # ten minutes ahead instead.
+    later = ReceiverService(
+        rig.journal,
+        rig.fence,
+        rig.github,
+        rig.starter,
+        repo=REPO,
+        webhook_secret=SECRET,
+        now=lambda: datetime.now(UTC) + timedelta(minutes=10),
+    )
+    assert await later.reconcile_pending() == ["started"]
+    assert rig.starter.starts == ["adm-starting"]
+
+
+async def test_reconciler_stage_failure_does_not_block_admissions() -> None:
+    rig = _rig()
+
+    class ExplodingSettlement:
+        async def reconcile_all(self) -> list[Any]:
+            raise RuntimeError("poisoned settlement")
+
+    reconciler = Reconciler(
+        rig.fence,
+        ExplodingSettlement(),  # type: ignore[arg-type]
+        rig.receiver,
+    )
+    body, signature, delivery = _delivery()
+    await rig.receiver.handle_delivery(
+        body, signature=signature, event="issues", delivery_id=delivery
+    )
+    summary = await reconciler.reconcile_once(pull=False)
+    assert summary.settlements_pending == 0
+    assert summary.admissions_driven == 0  # already started; stage ran
+
+
+async def test_settlement_reports_actual_effect_statuses() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    record = await rig.journal.record_outcome(_outcome())
+    # Record claims settled while effects are still pending: the
+    # report must show pending, and settle must drive them.
+    record = await rig.journal.mark_settled(record)
+    rig.github.state = "open"
+    result = await rig.settlement.settle(record)
+    assert result.settled
+    assert set(result.verified) == {
+        EffectKind.COMMENT,
+        EffectKind.REMOVE_STALLED,
+        EffectKind.CLOSE_ISSUE,
+    }
+    assert rig.github.state == "closed"
+
+
+async def test_failed_effect_backs_off_instead_of_retrying_every_pass() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    outcome = _outcome()
+    outcome["cost_by_role"] = {}
+    outcome["total_cost_usd"] = "0"
+    record = await rig.journal.record_outcome(outcome)
+    effects = await rig.journal.ensure_effects(record.outcome)
+    comment = next(e for e in effects if e.kind is EffectKind.COMMENT)
+    await rig.journal.update_effect(
+        comment, status=EffectStatus.FAILED, attempts=1, last_error="boom"
+    )
+    result = await rig.settlement.settle(record)
+    assert not result.settled
+    assert EffectKind.COMMENT in result.pending
+    assert rig.github.comments == []  # backed off, not retried
+
+
+async def test_unknown_cost_stated_in_comment() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    outcome = _outcome("stalled")
+    outcome["cost_by_role"] = {}
+    outcome["total_cost_usd"] = "0"
+    outcome["findings"] = ["cost report unavailable"]
+    result = await rig.settlement.record_and_settle(outcome)
+    assert result.settled
+    assert "Cost: unknown" in rig.github.comments[0].body
 
 
 async def test_arm_start_task_merges_env_preserving_secret_refs() -> None:

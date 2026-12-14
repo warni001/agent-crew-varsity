@@ -173,16 +173,22 @@ class GitHubAppConfig:
             raise GitHubConfigError(
                 "missing GitHub App identity env: " + ", ".join(missing)
             )
-        try:
-            installation_id = int(installation_raw)
-        except ValueError:
+        # Single identity validator (entrypoints consume this):
+        # both IDs positive numeric, never zero or a placeholder.
+        if not app_id.isdigit() or int(app_id) <= 0:
             raise GitHubConfigError(
-                "VARSITY_GITHUB_INSTALLATION_ID is not an integer"
-            ) from None
+                "VARSITY_GITHUB_APP_ID must be a positive numeric ID"
+            )
+        if not installation_raw.isdigit() or int(installation_raw) <= 0:
+            raise GitHubConfigError(
+                "VARSITY_GITHUB_INSTALLATION_ID is not an integer "
+                "positive numeric ID"
+            )
+        installation_id = int(installation_raw)
         # Secret stores often carry the PEM with escaped newlines.
         if "\\n" in pem and "\n" not in pem.strip():
             pem = pem.replace("\\n", "\n")
-        if "PRIVATE KEY" not in pem:
+        if "PRIVATE KEY-----" not in pem:
             raise GitHubConfigError(
                 "VARSITY_GITHUB_APP_PRIVATE_KEY does not look like a PEM private key"
             )
@@ -661,6 +667,14 @@ class GitHubClient:
     async def __aexit__(self, *exc: object) -> None:
         await self.revoke_token()
 
+    async def installation_token(self) -> str:
+        """Current installation token for pipeline git operations.
+
+        Pipeline-only: never pass this to the builder sandbox
+        (spike #3 boundary). Revoke via revoke_token() at batch end.
+        """
+        return await self._auth.token()
+
     async def revoke_token(self) -> None:
         """Revoke the installation token. Call at batch end."""
         await self._auth.revoke()
@@ -746,6 +760,8 @@ class GitHubClient:
         self, repo: str, *, label: str, state: str = "open"
     ) -> list[Issue]:
         """Issues carrying ``label`` (receiver startup-pull / liveness)."""
+        # shortcut: first 100 only, pagination not followed; upgrade
+        # to paginated listing if open crew-task issues pass 100.
         _split_repo(repo)
         query = urllib.parse.urlencode(
             {"labels": label, "state": state, "per_page": 100}
@@ -761,6 +777,10 @@ class GitHubClient:
 
     async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
         """Issue comments, oldest first (settlement marker check)."""
+        # shortcut: first 100 comments only; a settlement marker
+        # past page one would be missed and the comment duplicated.
+        # Upgrade to paginated listing if crew issues pass 100
+        # comments.
         _split_repo(repo)
         response = await self._request(
             "GET",

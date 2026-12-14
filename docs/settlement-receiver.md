@@ -25,11 +25,16 @@ admission `start_failed` for liveness, never a rejection.
 
 The receiver timer (and signed `POST /reconcile`) runs one liveness
 pass per minute: fence reconcile, settlement retry sweep, pending
-admission driving, startup-pull of open `crew-task` issues (lost
-deliveries still admit), and settled-admission cleanup. Mailbox
-deletion needs the task identity's blob role, so a receiver-side
-pass reports orphan candidates; task-mode reconcile
-(`VARSITY_TASK_MODE=reconcile`) deletes recorded mailbox prefixes.
+admission driving, and startup-pull of open `crew-task` issues
+(lost deliveries still admit). Stages are isolated -- one raising
+stage is logged and later stages still run. A fresh `STARTING`
+admission is never re-driven (its ARM start is in flight; driving
+it mints a second execution); only a stale one is retried.
+shortcut: mailbox blobs orphaned by a hard task death are not
+swept (the pipeline deletes its mailbox on every finally path; SAS
+expiry bounds access to orphans); upgrade to a prefix sweep if
+orphan storage ever matters. Webhook bodies are capped at 1 MiB
+and read with a socket timeout before HMAC verification.
 
 ## Settlement
 
@@ -42,37 +47,68 @@ marker; check-before-post by marker means a lost response or a
 crash-resume never duplicates it. The close waits for the comment.
 "Done" means every effect verified, not attempted.
 
-Success settles as comment + clear `stalled` + close. Stall/failure
-settles as summary comment + `stalled` tag, issue left open for
+Effects are keyed on the pipeline outcome status. Merged and
+already-merged settle as comment + clear `stalled` + close.
+Armed settles as comment + clear `stalled` and the issue stays
+open -- armed is not merged. Closed-unmerged, stalled, and refused
+settle as summary comment + `stalled` tag, issue left open for
 body-edit re-admission. Cost by role in the comment is exact and
-unrounded.
+unrounded; unknown cost is stated as unknown, never omitted or
+shown as $0. Failed effects retry on a capped backoff
+(shortcut: no dead-letter; upgrade to an operator alert past an
+attempt threshold). Reported verified/pending are the journaled
+effect statuses, never assumed.
 
 ## Task execution seam (slice B)
 
-`varsity.pipeline.run_task(context)` is imported by task main; until
-slice B lands, task main fails loud naming the missing pipeline
-rather than faking a run. `AdmissionContext` carries the admission
-record, journal, fence, GitHub client, settlement service, ARM
-client, and env. The pipeline registers cleanup it owns and
-journals its mailbox prefix / sandbox execution id
-(`register_mailbox` / `register_sandbox`) so reconcile can find
-orphans after a hard death. Task main claims the admission (start
-attempt must match; duplicate executions exit), runs the pipeline,
-journals + settles the outcome (a pipeline exception becomes a
-stalled outcome, never a silent vanish), then cleans up in finally:
-registered cleanups, sandbox stop, mailbox delete, installation
-token revoke last.
+Task main constructs the pipeline exactly as slice B's
+`run_task(admission, pipeline)` expects: `Admission` from the
+journaled record, `Pipeline` with the GitHub client, spend gate
+(Table store + ledger + price table), kill fence, role agents
+(`AgentConfig.from_env`), local workspace factory (installation
+token provider), and remote sandbox factory (blob service,
+mailbox container, digest-pinned `VARSITY_SANDBOX_IMAGE`, ARM
+starter). The starter wrapper records every sandbox execution id
+so cleanup stops them; `ArmJobClient.start_sandbox` accepts only
+a validated `SandboxSpec`. Imports are typed and direct -- no
+dynamic import, no cast.
 
-`TaskOutcome` is the consumer-side shape from the wave-2 brief
-(status, issue, PR, head SHA, cost by role, findings, stall
-reason). `TaskOutcome.normalize` adapts mappings/objects with alias
-fields (`pr`, `cost`, `success`, ...) so the slice B seam is one
-adapter at integration, not a rewrite.
+Integration seam, stated plainly: `varsity.agents`,
+`varsity.pipeline`, and `varsity.models.Admission`/`TaskOutcome`
+land with the pipeline branch, which this branch cannot import
+yet. pyproject carries a temporary mypy `ignore_missing_imports`
+override for the two absent modules, and `Admission` is imported
+from `varsity.pipeline` until integration moves it to
+`varsity.models` and deletes the override. Infra must supply
+`VARSITY_SANDBOX_IMAGE` (digest-pinned) in the task job env; it
+is in `TASK_REQUIRED_ENV`, so an unconfigured task fails loud
+naming it. Until the pipeline branch merges, task main fails loud
+naming the missing pipeline rather than faking a run.
+
+The outcome is `varsity.models.TaskOutcome` -- one definition, in
+slice B. Settlement journals its exact JSON payload; there is no
+consumer-side copy and no alias adapter (`success`/`pr`/`cost`
+shapes are rejected loud at the journal boundary). Statuses are
+`armed`, `merged`, `already_merged`, `closed_unmerged`,
+`stalled`, `refused`, each settled by its own effect set (above).
+
+Task main claims the admission by CAS transition on the journal
+row (start attempt must match; a second execution sharing the
+attempt cannot also run the pipeline or spend; a claim older than
+the task limit may be reclaimed), runs the pipeline, journals +
+settles the outcome (a pipeline exception or identity mismatch
+becomes a stalled outcome in the exact payload shape, never a
+silent vanish), then cleans up in finally: sandbox executions
+stopped, installation token revoked last. Receiver/task services
+also revoke their minted token on close.
 
 ## ARM start
 
 `ArmJobClient.start_task` copies the live task template container
 and merges admission env into it, so the start override cannot drop
-the PEM secretRef or shared env. `start_sandbox` accepts only a
-validated `SandboxSpec` (spike #3 boundary). Stop/status follow the
-old crew's ARM shape, API version 2024-03-01.
+the PEM secretRef or shared env. The start attempt is claimed by
+CAS before the ARM call, and only that attempt may mark itself
+failed or fill the execution name. `start_sandbox` accepts only a
+validated `SandboxSpec` (spike #3 boundary) and is wired as the
+pipeline sandbox factory's starter. Stop follows the old crew's
+ARM shape, API version 2024-03-01.

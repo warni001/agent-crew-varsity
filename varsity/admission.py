@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import inspect
 import json
 import logging
 import urllib.error
@@ -28,6 +27,7 @@ import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Protocol
 
@@ -40,8 +40,8 @@ from varsity.control import (
     ControlJournal,
     DeliveryRecord,
     JournalConflictError,
-    TaskOutcome,
     generation_digest,
+    validate_outcome_payload,
 )
 from varsity.fence import AdmissionRefusedError, KillFence
 from varsity.github import Issue
@@ -51,8 +51,6 @@ from varsity.settlement import SettlementService
 __all__ = [
     "AdmissionContext",
     "ArmJobClient",
-    "BlobMailboxCleaner",
-    "MailboxCleaner",
     "ReceiverService",
     "ReconcileSummary",
     "Reconciler",
@@ -67,6 +65,15 @@ _LOG = logging.getLogger(__name__)
 _ARM_API_VERSION = "2024-03-01"
 _ARM_SCOPE = "https://management.azure.com/.default"
 _ADMISSION_ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
+# shortcut: a STARTING admission younger than this is assumed to have
+# an ARM start in flight and is never re-driven; older than this the
+# start is presumed lost and liveness may claim a fresh attempt.
+# Upgrade to ARM execution lookup if starts routinely run longer.
+_STARTING_STALE_AFTER = timedelta(minutes=5)
+# shortcut: a task claim older than the 59-minute task limit plus
+# margin may be reclaimed by a retry execution; upgrade to a lease
+# heartbeat if task limits grow.
+_CLAIM_STALE_AFTER = timedelta(minutes=65)
 
 
 def verify_signature(secret: str, body: bytes, signature: str) -> bool:
@@ -146,6 +153,7 @@ class ReceiverService:
         repo: str,
         webhook_secret: str,
         id_factory: Callable[[], str] | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self._journal = journal
         self._fence = fence
@@ -154,6 +162,7 @@ class ReceiverService:
         self._repo = repo
         self._secret = webhook_secret
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
+        self._now = now or (lambda: datetime.now(UTC))
 
     async def handle_delivery(
         self, body: bytes, *, signature: str, event: str, delivery_id: str
@@ -298,6 +307,32 @@ class ReceiverService:
             admission_id=admission.admission_id,
         )
 
+    def _starting_is_fresh(self, admission: AdmissionRecord) -> bool:
+        return (
+            admission.status is AdmissionStatus.STARTING
+            and self._now() - admission.updated_at < _STARTING_STALE_AFTER
+        )
+
+    async def _refuse(self, admission_id: str, reason: str) -> None:
+        # Only a not-yet-started admission can be refused; a row that
+        # moved to STARTING/RUNNING under us is left alone.
+        now = self._now()
+        await self._journal.transition_admission(
+            admission_id,
+            lambda current: current.status
+            in (
+                AdmissionStatus.PENDING_FENCE,
+                AdmissionStatus.ADMITTED,
+                AdmissionStatus.START_FAILED,
+            )
+            or (
+                current.status is AdmissionStatus.STARTING
+                and now - current.updated_at >= _STARTING_STALE_AFTER
+            ),
+            status=AdmissionStatus.REFUSED,
+            refusal_reason=reason,
+        )
+
     async def drive_admission(self, admission: AdmissionRecord) -> str:
         """Fence-check and start one journaled admission. Idempotent."""
         current = await self._journal.get_admission(admission.admission_id)
@@ -311,6 +346,10 @@ class ReceiverService:
             AdmissionStatus.REFUSED,
         ):
             return admission.status.value
+        if self._starting_is_fresh(admission):
+            # An ARM start is in flight; re-driving here is how a
+            # second execution (and second spend) gets minted.
+            return "starting"
         # Hold semantics are re-checked live: a stall tag landing
         # after the webhook still blocks; an edited-trigger admission
         # is the explicit resume and clears the tag itself.
@@ -320,19 +359,14 @@ class ReceiverService:
             _LOG.exception("admission %s hold check failed", admission.admission_id)
             return "pending_verify"
         if issue.state != "open" or "crew-task" not in issue.labels:
-            await self._journal.update_admission_retry(
+            await self._refuse(
                 admission.admission_id,
-                status=AdmissionStatus.REFUSED,
-                refusal_reason="issue closed or crew-task label removed",
+                "issue closed or crew-task label removed",
             )
             return "refused"
         if "stalled" in issue.labels:
             if admission.trigger != "edited":
-                await self._journal.update_admission_retry(
-                    admission.admission_id,
-                    status=AdmissionStatus.REFUSED,
-                    refusal_reason="stalled label blocks admission",
-                )
+                await self._refuse(admission.admission_id, "stalled label blocks admission")
                 return "blocked_stalled"
             try:
                 await self._github.remove_label(
@@ -350,59 +384,94 @@ class ReceiverService:
             try:
                 await self._fence.admit(admission.admission_id)
             except AdmissionRefusedError as exc:
-                await self._journal.update_admission_retry(
-                    admission.admission_id,
-                    status=AdmissionStatus.REFUSED,
-                    refusal_reason=str(exc),
-                )
+                await self._refuse(admission.admission_id, str(exc))
                 return "refused"
             except Exception:
                 _LOG.exception("admission %s fence check failed", admission.admission_id)
                 return "pending_fence"
-            admission = await self._journal.update_admission_retry(
-                admission.admission_id, status=AdmissionStatus.ADMITTED
+            moved = await self._journal.transition_admission(
+                admission.admission_id,
+                lambda current: current.status is AdmissionStatus.PENDING_FENCE,
+                status=AdmissionStatus.ADMITTED,
             )
+            if moved is not None:
+                admission = moved
+            else:
+                current = await self._journal.get_admission(admission.admission_id)
+                if current is None:
+                    return "unknown_admission"
+                admission = current
+                if admission.status in (
+                    AdmissionStatus.RUNNING,
+                    AdmissionStatus.OUTCOME_RECORDED,
+                    AdmissionStatus.SETTLED,
+                    AdmissionStatus.REFUSED,
+                ):
+                    return admission.status.value
+                if self._starting_is_fresh(admission):
+                    return "starting"
         return await self._start(admission)
 
     async def _start(self, admission: AdmissionRecord) -> str:
+        """Claim one start attempt by CAS, then call ARM exactly once."""
         attempt = uuid.uuid4().hex
-        try:
-            claimed = await self._journal.update_admission(
-                admission,
-                status=AdmissionStatus.STARTING,
-                start_attempt=attempt,
-                execution_id=None,
-            )
-        except JournalConflictError:
+        now = self._now()
+        claimed = await self._journal.transition_admission(
+            admission.admission_id,
+            lambda current: current.status
+            in (AdmissionStatus.ADMITTED, AdmissionStatus.START_FAILED)
+            or (
+                current.status is AdmissionStatus.STARTING
+                and now - current.updated_at >= _STARTING_STALE_AFTER
+            ),
+            status=AdmissionStatus.STARTING,
+            start_attempt=attempt,
+            execution_id=None,
+            claim_id=None,
+            claimed_at=None,
+        )
+        if claimed is None:
             return "duplicate_start"
         try:
             execution_id = await self._starter.start_task(claimed)
         except Exception:
             _LOG.exception("admission %s task start failed", admission.admission_id)
-            await self._journal.update_admission_retry(
-                admission.admission_id, status=AdmissionStatus.START_FAILED
+            # Only this attempt may mark itself failed; a task that
+            # claimed itself running in the meantime keeps its row.
+            await self._journal.transition_admission(
+                admission.admission_id,
+                lambda current: current.status is AdmissionStatus.STARTING
+                and current.start_attempt == attempt
+                and current.claim_id is None,
+                status=AdmissionStatus.START_FAILED,
             )
             return "start_failed"
         # The task may already have claimed itself running; only fill
         # the execution name if this attempt still owns the row.
-        current = await self._journal.get_admission(admission.admission_id)
-        if current is not None and current.start_attempt == attempt:
-            await self._journal.update_admission_retry(
-                admission.admission_id,
-                status=AdmissionStatus.RUNNING,
-                execution_id=execution_id,
-            )
+        await self._journal.transition_admission(
+            admission.admission_id,
+            lambda current: current.status is AdmissionStatus.STARTING
+            and current.start_attempt == attempt,
+            status=AdmissionStatus.RUNNING,
+            execution_id=execution_id,
+        )
         return "started"
 
     async def reconcile_pending(self) -> list[str]:
-        """Drive every admission that has not reached the task job."""
+        """Drive every admission that has not reached the task job.
+
+        Fresh STARTING rows are skipped: their ARM start is in
+        flight, and driving them is the double-start race.
+        """
         dispositions: list[str] = []
         for admission in await self._journal.list_admissions():
             if admission.status in (
                 AdmissionStatus.PENDING_FENCE,
                 AdmissionStatus.ADMITTED,
-                AdmissionStatus.STARTING,
                 AdmissionStatus.START_FAILED,
+            ) or (
+                admission.status is AdmissionStatus.STARTING
+                and not self._starting_is_fresh(admission)
             ):
                 dispositions.append(await self.drive_admission(admission))
         return dispositions
@@ -589,44 +658,8 @@ class ArmJobClient:
             "POST", self._job_url(job_name, f"/executions/{execution_id}/stop")
         )
 
-    async def execution_status(self, job_name: str, execution_id: str) -> str:
-        body = await self._request(
-            "GET", self._job_url(job_name, f"/executions/{execution_id}")
-        )
-        status = body.get("properties", {}).get("status")
-        if not isinstance(status, str) or not status:
-            raise ArmError(f"execution {execution_id} returned no status")
-        return status
-
 
 # -- reconcile -------------------------------------------------------------
-
-
-class MailboxCleaner(Protocol):
-    async def delete_prefix(self, prefix: str) -> int: ...
-
-
-class BlobMailboxCleaner:
-    """Delete orphaned mailbox blobs by recorded prefix (task identity)."""
-
-    def __init__(self, blob_url: str, container: str) -> None:
-        self._blob_url = blob_url
-        self._container = container
-
-    async def delete_prefix(self, prefix: str) -> int:
-        def clean() -> int:
-            from azure.identity import DefaultAzureCredential
-            from azure.storage.blob import BlobServiceClient
-
-            service = BlobServiceClient(self._blob_url, DefaultAzureCredential())
-            container = service.get_container_client(self._container)
-            deleted = 0
-            for blob in container.list_blobs(name_starts_with=f"{prefix}/"):
-                container.delete_blob(blob.name)
-                deleted += 1
-            return deleted
-
-        return await asyncio.to_thread(clean)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -635,89 +668,63 @@ class ReconcileSummary:
     settlements_pending: int
     admissions_driven: int
     pulled: int
-    mailbox_prefixes_cleaned: int
-    orphan_mailbox_candidates: int
 
 
 class Reconciler:
-    """One liveness pass: fence, settlement, admissions, cleanup.
+    """One liveness pass: fence, settlement, admissions, pull.
 
     Idempotent and safe to run from the receiver timer or a task-mode
-    reconcile execution. Mailbox cleanup needs the task identity's
-    blob role; a receiver-side pass without a cleaner reports orphan
-    candidates instead of pretending to delete them.
+    reconcile execution. Stages are isolated: one raising stage is
+    logged and the later stages still run, so a poisoned settlement
+    cannot block admission starts every minute.
+
+    shortcut: mailbox blobs orphaned by a hard task death are not
+    swept here (the pipeline deletes its mailbox on every finally
+    path; SAS expiry bounds access to orphans); upgrade to a
+    prefix sweep if orphan storage ever matters.
     """
 
     def __init__(
         self,
-        journal: ControlJournal,
         fence: KillFence,
         settlement: SettlementService,
         receiver: ReceiverService,
-        *,
-        mailbox_cleaner: MailboxCleaner | None = None,
-        arm: ArmJobClient | None = None,
-        sandbox_job_name: str | None = None,
     ) -> None:
-        self._journal = journal
         self._fence = fence
         self._settlement = settlement
         self._receiver = receiver
-        self._mailbox_cleaner = mailbox_cleaner
-        self._arm = arm
-        self._sandbox_job_name = sandbox_job_name
 
     async def reconcile_once(self, *, pull: bool = True) -> ReconcileSummary:
-        fence_outcomes = await self._fence.reconcile()
-        settlements = await self._settlement.reconcile_all()
-        driven = await self._receiver.reconcile_pending()
-        pulled = await self._receiver.pull_open_issues() if pull else []
-        cleaned, orphans = await self._cleanup_settled()
+        fence_outcomes = 0
+        try:
+            fence_outcomes = len(await self._fence.reconcile())
+        except Exception:
+            _LOG.exception("reconcile stage failed: fence")
+        settlements_pending = 0
+        try:
+            settlements = await self._settlement.reconcile_all()
+            settlements_pending = sum(
+                1 for result in settlements if not result.settled
+            )
+        except Exception:
+            _LOG.exception("reconcile stage failed: settlement")
+        admissions_driven = 0
+        try:
+            admissions_driven = len(await self._receiver.reconcile_pending())
+        except Exception:
+            _LOG.exception("reconcile stage failed: admissions")
+        pulled = 0
+        if pull:
+            try:
+                pulled = len(await self._receiver.pull_open_issues())
+            except Exception:
+                _LOG.exception("reconcile stage failed: pull")
         return ReconcileSummary(
-            fence_outcomes=len(fence_outcomes),
-            settlements_pending=sum(1 for result in settlements if not result.settled),
-            admissions_driven=len(driven),
-            pulled=len(pulled),
-            mailbox_prefixes_cleaned=cleaned,
-            orphan_mailbox_candidates=orphans,
+            fence_outcomes=fence_outcomes,
+            settlements_pending=settlements_pending,
+            admissions_driven=admissions_driven,
+            pulled=pulled,
         )
-
-    async def _cleanup_settled(self) -> tuple[int, int]:
-        cleaned = 0
-        orphans = 0
-        for admission in await self._journal.list_admissions():
-            if admission.status is not AdmissionStatus.SETTLED:
-                continue
-            changes: dict[str, Any] = {}
-            if admission.sandbox_execution_id and self._arm and self._sandbox_job_name:
-                try:
-                    await self._arm.stop_execution(
-                        self._sandbox_job_name, admission.sandbox_execution_id
-                    )
-                    changes["sandbox_execution_id"] = None
-                except Exception:
-                    _LOG.exception(
-                        "could not stop sandbox for %s", admission.admission_id
-                    )
-            if admission.mailbox_prefix:
-                if self._mailbox_cleaner is None:
-                    orphans += 1
-                else:
-                    try:
-                        await self._mailbox_cleaner.delete_prefix(
-                            admission.mailbox_prefix
-                        )
-                        changes["mailbox_prefix"] = None
-                        cleaned += 1
-                    except Exception:
-                        _LOG.exception(
-                            "could not clean mailbox for %s", admission.admission_id
-                        )
-            if changes:
-                await self._journal.update_admission_retry(
-                    admission.admission_id, **changes
-                )
-        return cleaned, orphans
 
 
 # -- task execution --------------------------------------------------------
@@ -725,41 +732,26 @@ class Reconciler:
 
 @dataclass
 class AdmissionContext:
-    """Everything one task execution carries; pipeline seam for slice B.
+    """Everything one task execution carries.
 
-    ``run_task(context)`` returns a TaskOutcome (or a mapping/object
-    ``TaskOutcome.normalize`` adapts). The pipeline registers cleanup
-    it owns -- mailbox delete, sandbox stop -- and journals the
-    mailbox prefix / sandbox execution id so a dead task's orphans
-    are findable by reconcile. Task main runs cleanup in finally and
-    revokes the installation token last.
+    The pipeline itself is constructed by task main (entrypoints)
+    and injected into run_admission as a runner taking the journaled
+    AdmissionRecord and returning varsity.models.TaskOutcome.
+    ``sandbox_executions`` is filled by task main's ARM starter
+    wrapper so cleanup can stop every sandbox this execution
+    started; the pipeline registers nothing.
     """
 
     admission: AdmissionRecord
     journal: ControlJournal
-    fence: KillFence
     github: Any
     settlement: SettlementService
     arm: ArmJobClient | None
-    env: Mapping[str, str]
-    _cleanups: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
+    sandbox_executions: list[str] = field(default_factory=list)
 
     @property
     def admission_id(self) -> str:
         return self.admission.admission_id
-
-    def register_cleanup(self, cleanup: Callable[[], Awaitable[None]]) -> None:
-        self._cleanups.append(cleanup)
-
-    async def register_mailbox(self, prefix: str) -> None:
-        self.admission = await self.journal.update_admission_retry(
-            self.admission_id, mailbox_prefix=prefix
-        )
-
-    async def register_sandbox(self, execution_id: str) -> None:
-        self.admission = await self.journal.update_admission_retry(
-            self.admission_id, sandbox_execution_id=execution_id
-        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -769,19 +761,59 @@ class TaskRunResult:
     admission_id: str
 
 
-PipelineRunTask = Callable[[AdmissionContext], Awaitable[Any] | Any]
+# Returns varsity.models.TaskOutcome (or its exact JSON payload in
+# tests). No alias adaptation: anything else is a pipeline failure.
+PipelineRunner = Callable[[AdmissionRecord], Awaitable[Any]]
+
+
+def _outcome_payload(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return validate_outcome_payload(raw)
+    model_dump = getattr(raw, "model_dump", None)
+    if callable(model_dump):
+        return validate_outcome_payload(model_dump(mode="json"))
+    raise TypeError(f"pipeline returned {type(raw).__name__}, not a TaskOutcome")
+
+
+def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
+    """Exact models.TaskOutcome payload for a pipeline that crashed."""
+    return {
+        "status": "stalled",
+        "admission_id": admission.admission_id,
+        "repo": admission.repo,
+        "issue_number": admission.issue_number,
+        "task_branch": f"crew/task-{admission.issue_number}",
+        "pr_number": None,
+        "pr_url": None,
+        "head_sha": None,
+        "tree_sha": None,
+        "tested_tree_sha": None,
+        "cost_by_role": {},
+        "total_cost_usd": "0",
+        "findings": [],
+        "stall_reason": reason[:1000],
+        "prescription": None,
+        "fence_state": None,
+    }
 
 
 async def run_admission(
     context: AdmissionContext,
-    pipeline_run_task: PipelineRunTask,
+    pipeline_runner: PipelineRunner,
     *,
     start_attempt: str,
     execution_id: str | None,
-    mailbox_cleaner: MailboxCleaner | None = None,
     sandbox_job_name: str | None = None,
+    now: Callable[[], datetime] | None = None,
 ) -> TaskRunResult:
-    """Claim, run, settle, clean up. One admission, end to end."""
+    """Claim, run, settle, clean up. One admission, end to end.
+
+    The claim is a CAS transition on the admission row: two
+    executions sharing a start attempt cannot both run the pipeline
+    (and cannot both spend). A claim older than the task limit may
+    be reclaimed by a retry.
+    """
+    clock = now or (lambda: datetime.now(UTC))
     admission = await context.journal.get_admission(context.admission_id)
     if admission is None:
         return TaskRunResult(
@@ -797,59 +829,81 @@ async def run_admission(
         return TaskRunResult(
             code=0, disposition="duplicate_execution", admission_id=admission.admission_id
         )
-    if admission.status is AdmissionStatus.RUNNING and (
-        admission.execution_id is not None
-        and execution_id is not None
-        and admission.execution_id != execution_id
-    ):
-        return TaskRunResult(
-            code=0, disposition="duplicate_execution", admission_id=admission.admission_id
-        )
     existing_outcome = await context.journal.get_outcome(admission.admission_id)
     if existing_outcome is not None:
         try:
             result = await context.settlement.settle(existing_outcome)
         finally:
-            await _cleanup(context, mailbox_cleaner, sandbox_job_name)
+            await _cleanup(context, sandbox_job_name)
         return TaskRunResult(
             code=0 if result.settled else 1,
             disposition="settled" if result.settled else "settlement_pending",
             admission_id=admission.admission_id,
         )
-    context.admission = await context.journal.update_admission_retry(
+    claimed_at = clock()
+    claimed = await context.journal.transition_admission(
         admission.admission_id,
+        lambda current: current.start_attempt == start_attempt
+        and current.status
+        in (
+            AdmissionStatus.STARTING,
+            AdmissionStatus.RUNNING,
+            AdmissionStatus.START_FAILED,
+        )
+        and (
+            current.claim_id is None
+            or current.claimed_at is None
+            or claimed_at - current.claimed_at >= _CLAIM_STALE_AFTER
+        ),
         status=AdmissionStatus.RUNNING,
         execution_id=execution_id or admission.execution_id,
+        claim_id=uuid.uuid4().hex,
+        claimed_at=claimed_at,
     )
+    if claimed is None:
+        # Lost the claim; if the winner already journaled an
+        # outcome, settling it is idempotent and safe.
+        existing_outcome = await context.journal.get_outcome(admission.admission_id)
+        if existing_outcome is not None:
+            result = await context.settlement.settle(existing_outcome)
+            return TaskRunResult(
+                code=0 if result.settled else 1,
+                disposition="settled" if result.settled else "settlement_pending",
+                admission_id=admission.admission_id,
+            )
+        return TaskRunResult(
+            code=0,
+            disposition="duplicate_execution",
+            admission_id=admission.admission_id,
+        )
+    context.admission = claimed
     code = 1
     disposition = "failed"
     try:
         try:
-            raw = pipeline_run_task(context)
-            if inspect.isawaitable(raw):
-                raw = await raw
-            outcome = TaskOutcome.normalize(
-                raw,
-                admission_id=admission.admission_id,
-                repo=admission.repo,
-                issue_number=admission.issue_number,
-            )
+            outcome = _outcome_payload(await pipeline_runner(claimed))
+            if (
+                outcome["admission_id"] != admission.admission_id
+                or outcome["repo"] != admission.repo
+                or outcome["issue_number"] != admission.issue_number
+            ):
+                raise ValueError(
+                    "pipeline outcome identity does not match the "
+                    f"journaled admission ({outcome['admission_id']!r} "
+                    f"{outcome['repo']}#{outcome['issue_number']})"
+                )
         except Exception as exc:
             # Attempt returned (badly) is still an outcome: journal it
             # and let settlement tag the hold. Never vanish silently.
             _LOG.exception("pipeline failed for %s", admission.admission_id)
-            outcome = TaskOutcome(
-                admission_id=admission.admission_id,
-                repo=admission.repo,
-                issue_number=admission.issue_number,
-                status="stalled",
-                stall_reason=f"{type(exc).__name__}: {exc}"[:1000],
+            outcome = _stalled_outcome(
+                admission, f"{type(exc).__name__}: {exc}"
             )
         result = await context.settlement.record_and_settle(outcome)
         disposition = "settled" if result.settled else "settlement_pending"
         code = 0 if result.settled else 1
     finally:
-        await _cleanup(context, mailbox_cleaner, sandbox_job_name)
+        await _cleanup(context, sandbox_job_name)
     return TaskRunResult(
         code=code, disposition=disposition, admission_id=admission.admission_id
     )
@@ -857,29 +911,19 @@ async def run_admission(
 
 async def _cleanup(
     context: AdmissionContext,
-    mailbox_cleaner: MailboxCleaner | None,
     sandbox_job_name: str | None,
 ) -> None:
-    """Finally-block cleanup, bounded by credential expiry as backstop."""
-    for cleanup in reversed(context._cleanups):
-        try:
-            await cleanup()
-        except Exception:
-            _LOG.exception("registered cleanup failed for %s", context.admission_id)
-    admission = await context.journal.get_admission(context.admission_id)
-    if admission is not None:
-        if admission.sandbox_execution_id and context.arm and sandbox_job_name:
+    """Finally-block cleanup; token revoke last, expiry is the bound."""
+    if context.arm is not None and sandbox_job_name:
+        for execution_id in context.sandbox_executions:
             try:
-                await context.arm.stop_execution(
-                    sandbox_job_name, admission.sandbox_execution_id
+                await context.arm.stop_execution(sandbox_job_name, execution_id)
+            except Exception:
+                _LOG.exception(
+                    "could not stop sandbox %s for %s",
+                    execution_id,
+                    context.admission_id,
                 )
-            except Exception:
-                _LOG.exception("could not stop sandbox for %s", context.admission_id)
-        if admission.mailbox_prefix and mailbox_cleaner is not None:
-            try:
-                await mailbox_cleaner.delete_prefix(admission.mailbox_prefix)
-            except Exception:
-                _LOG.exception("could not delete mailbox for %s", context.admission_id)
     revoke = getattr(context.github, "revoke_token", None)
     if revoke is not None:
         try:

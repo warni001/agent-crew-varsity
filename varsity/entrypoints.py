@@ -19,32 +19,37 @@ Unconfigured fails loud naming missing variables, never values.
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, cast
+from pathlib import Path
+from typing import Any
 
 from varsity.admission import (
     AdmissionContext,
     ArmJobClient,
-    BlobMailboxCleaner,
-    PipelineRunTask,
+    PipelineRunner,
     ReceiverService,
     Reconciler,
     run_admission,
     verify_signature,
 )
-from varsity.control import AzureTableControlStore, ControlJournal
+from varsity.control import AdmissionRecord, AzureTableControlStore, ControlJournal
 from varsity.fence import AzureTableFenceStore, KillFence
-from varsity.github import GitHubClient
+from varsity.gate import SpendGate
+from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
+from varsity.isolation import SANDBOX_SECRET_MARKERS, SandboxSpec
+from varsity.ledger import AzureTableSpendLedger
+from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
+from varsity.store import AzureTableSpendStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -74,6 +79,9 @@ TASK_REQUIRED_ENV = (
     "VARSITY_AZURE_RESOURCE_GROUP",
     "VARSITY_MAILBOX_BLOB_URL",
     "VARSITY_MAILBOX_CONTAINER",
+    # Digest-pinned sandbox image for the pipeline's sandbox
+    # factory; infra must supply it to the task job env.
+    "VARSITY_SANDBOX_IMAGE",
     "FOUNDRY_ENDPOINT",
     "AZURE_CLIENT_ID",
     "VARSITY_ADMISSION_ID",
@@ -82,14 +90,11 @@ TASK_REQUIRED_ENV = (
     "VARSITY_START_ATTEMPT",
 )
 
-_SANDBOX_SECRET_MARKERS = (
-    "TOKEN",
-    "SECRET",
-    "KEY",
-    "PASSWORD",
-    "CREDENTIAL",
-    "CONNECTION_STRING",
-)
+# shortcut: webhook bodies capped at 1 MiB before HMAC; GitHub
+# issue payloads are far smaller. Upgrade the cap if a legitimate
+# delivery ever approaches it.
+_MAX_WEBHOOK_BYTES = 1024 * 1024
+_WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
 
@@ -112,14 +117,11 @@ def require_env(
 
 
 def _validate_github_app_env(values: Mapping[str, str]) -> None:
-    for name in ("VARSITY_GITHUB_APP_ID", "VARSITY_GITHUB_INSTALLATION_ID"):
-        value = values[name].strip()
-        if not value.isdigit() or int(value) <= 0:
-            raise ConfigurationError(f"{name} must be a positive numeric ID")
-    if "PRIVATE KEY-----" not in values["VARSITY_GITHUB_APP_PRIVATE_KEY"]:
-        raise ConfigurationError(
-            "VARSITY_GITHUB_APP_PRIVATE_KEY does not look like a PEM private key"
-        )
+    """github.py is the single identity validator; consume it."""
+    try:
+        GitHubAppConfig.from_env(values)
+    except GitHubConfigError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 def _table_client(table_url: str) -> Any:
@@ -142,6 +144,13 @@ class _Services:
     table_client: Any
 
     async def close(self) -> None:
+        # Services are built per request/pass; the installation
+        # token this process minted is revoked here, never left to
+        # live out its hour.
+        try:
+            await self.github.revoke_token()
+        except Exception:
+            _LOG.exception("could not revoke installation token on close")
         close = getattr(self.table_client, "close", None)
         if close is not None:
             await close()
@@ -149,9 +158,7 @@ class _Services:
 
 
 
-def _build_services(
-    env: Mapping[str, str], *, mailbox_cleaner: BlobMailboxCleaner | None
-) -> _Services:
+def _build_services(env: Mapping[str, str]) -> _Services:
     table_client = _table_client(env["VARSITY_SPEND_TABLE_URL"])
     journal = ControlJournal(AzureTableControlStore(table_client))
     github = GitHubClient.from_env(env)
@@ -171,15 +178,7 @@ def _build_services(
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
     )
-    reconciler = Reconciler(
-        journal,
-        fence,
-        settlement,
-        receiver,
-        mailbox_cleaner=mailbox_cleaner,
-        arm=arm,
-        sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
-    )
+    reconciler = Reconciler(fence, settlement, receiver)
     return _Services(
         journal=journal,
         fence=fence,
@@ -195,6 +194,26 @@ def _build_services(
 # -- receiver --------------------------------------------------------------
 
 
+def _read_webhook_body(headers: Any, rfile: Any) -> bytes | None:
+    """Bounded body read before HMAC; None means refuse the request.
+
+    Content-Length is untrusted: negative, non-numeric, or over the
+    cap is refused without reading, so one POST cannot OOM or hang
+    the receiver.
+    """
+    raw_length = headers.get("Content-Length")
+    if raw_length is None:
+        return None
+    try:
+        length = int(raw_length)
+    except ValueError:
+        return None
+    if length < 0 or length > _MAX_WEBHOOK_BYTES:
+        return None
+    body: bytes = rfile.read(length) if length > 0 else b""
+    return body if len(body) == length else None
+
+
 def _receiver_handler(
     env: Mapping[str, str],
 ) -> type[BaseHTTPRequestHandler]:
@@ -206,60 +225,82 @@ def _receiver_handler(
 
         def _send(self, status: HTTPStatus, payload: Mapping[str, Any]) -> None:
             body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/", "/health"):
-                self._send(HTTPStatus.OK, {"status": "ok"})
-            else:
-                self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            try:
+                if self.path in ("/", "/health"):
+                    self._send(HTTPStatus.OK, {"status": "ok"})
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except Exception:
+                _LOG.exception("receiver GET dispatch failed")
+                self._send(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"}
+                )
 
         def do_POST(self) -> None:  # noqa: N802
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self._send(HTTPStatus.LENGTH_REQUIRED, {"error": "length required"})
-                return
-            body = self.rfile.read(length) if length > 0 else b""
-            if self.path == "/reconcile":
-                signature = self.headers.get("X-Hub-Signature-256") or ""
-                if not verify_signature(env["VARSITY_WEBHOOK_SECRET"], body, signature):
-                    self._send(HTTPStatus.FORBIDDEN, {"error": "bad signature"})
-                    return
-                summary = asyncio.run(_reconcile_from_env(env))
-                self._send(HTTPStatus.OK, {"reconcile": summary})
-                return
-            if self.path not in ("/", "/webhook"):
-                self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                return
-
-            async def handle() -> Any:
-                services = _build_services(env, mailbox_cleaner=None)
-                try:
-                    return await services.receiver.handle_delivery(
-                        body,
-                        signature=self.headers.get("X-Hub-Signature-256") or "",
-                        event=self.headers.get("X-GitHub-Event") or "",
-                        delivery_id=self.headers.get("X-GitHub-Delivery") or "",
+                self.connection.settimeout(_WEBHOOK_READ_TIMEOUT_SECONDS)
+                body = _read_webhook_body(self.headers, self.rfile)
+                if body is None:
+                    self._send(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": "body missing or too large"},
                     )
-                finally:
-                    await services.close()
+                    return
+                if self.path == "/reconcile":
+                    signature = self.headers.get("X-Hub-Signature-256") or ""
+                    if not verify_signature(
+                        env["VARSITY_WEBHOOK_SECRET"], body, signature
+                    ):
+                        self._send(HTTPStatus.FORBIDDEN, {"error": "bad signature"})
+                        return
+                    summary = asyncio.run(_reconcile_from_env(env))
+                    self._send(HTTPStatus.OK, {"reconcile": summary})
+                    return
+                if self.path not in ("/", "/webhook"):
+                    self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
 
-            result = asyncio.run(handle())
-            self._send(
-                result.status,
-                {"disposition": result.disposition, "admission_id": result.admission_id},
-            )
+                async def handle() -> Any:
+                    services = _build_services(env)
+                    try:
+                        return await services.receiver.handle_delivery(
+                            body,
+                            signature=self.headers.get("X-Hub-Signature-256") or "",
+                            event=self.headers.get("X-GitHub-Event") or "",
+                            delivery_id=self.headers.get("X-GitHub-Delivery") or "",
+                        )
+                    finally:
+                        await services.close()
+
+                result = asyncio.run(handle())
+                self._send(
+                    result.status,
+                    {
+                        "disposition": result.disposition,
+                        "admission_id": result.admission_id,
+                    },
+                )
+            except Exception:
+                _LOG.exception("receiver POST dispatch failed")
+                self._send(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"}
+                )
 
     return Handler
 
 
 async def _reconcile_from_env(env: Mapping[str, str]) -> dict[str, int]:
-    services = _build_services(env, mailbox_cleaner=None)
+    services = _build_services(env)
     try:
         summary = await services.reconciler.reconcile_once()
     finally:
@@ -269,8 +310,6 @@ async def _reconcile_from_env(env: Mapping[str, str]) -> dict[str, int]:
         "settlements_pending": summary.settlements_pending,
         "admissions_driven": summary.admissions_driven,
         "pulled": summary.pulled,
-        "mailbox_prefixes_cleaned": summary.mailbox_prefixes_cleaned,
-        "orphan_mailbox_candidates": summary.orphan_mailbox_candidates,
     }
 
 
@@ -320,25 +359,89 @@ def receiver_main(
 # -- task ------------------------------------------------------------------
 
 
-def _load_pipeline_run_task() -> PipelineRunTask:
-    """Slice B seam: varsity.pipeline.run_task(context) -> outcome."""
+def _build_pipeline_runner(
+    env: Mapping[str, str],
+    services: _Services,
+    sandbox_executions: list[str],
+) -> PipelineRunner:
+    """Construct the slice-B pipeline exactly as run_task expects.
+
+    Integration seam: varsity.agents / varsity.pipeline /
+    varsity.models.Admission land with the pipeline branch. The
+    imports below are typed and direct -- no dynamic import, no
+    cast -- and pyproject carries a temporary mypy
+    ignore_missing_imports override for the two absent modules.
+    At integration: merge the pipeline branch, import Admission
+    from varsity.models, delete the override, and supply
+    VARSITY_SANDBOX_IMAGE (digest-pinned) in the task job env.
+    """
     try:
-        module = importlib.import_module("varsity.pipeline")
-    except ModuleNotFoundError as exc:
+        from varsity.agents import AgentConfig, build_role_agents
+        from varsity.pipeline import (
+            Admission,
+            Pipeline,
+            PipelineConfig,
+            make_local_workspace_factory,
+            make_remote_sandbox_factory,
+            run_task,
+        )
+    except ImportError as exc:
         raise ConfigurationError(
-            "varsity.pipeline is not implemented yet; refusing to run as a stub"
+            "varsity.pipeline/agents not merged yet; refusing to run as a stub"
         ) from exc
-    run_task = getattr(module, "run_task", None)
-    if not callable(run_task):
-        raise ConfigurationError("varsity.pipeline.run_task is missing")
-    return cast(PipelineRunTask, run_task)
+
+    gate = SpendGate(
+        AzureTableSpendStore(services.table_client),
+        PriceTable.load_default(),
+        ledger=AzureTableSpendLedger(services.table_client),
+    )
+    agents = build_role_agents(gate, AgentConfig.from_env(env))
+    config = PipelineConfig.from_env(env)
+
+    async def starter(spec: SandboxSpec) -> str:
+        execution_id = await services.arm.start_sandbox(spec)
+        sandbox_executions.append(execution_id)
+        return execution_id
+
+    from azure.identity import DefaultAzureCredential
+    from azure.storage.blob import BlobServiceClient
+
+    blob_service = BlobServiceClient(
+        env["VARSITY_MAILBOX_BLOB_URL"], DefaultAzureCredential()
+    )
+    pipeline = Pipeline(
+        github=services.github,
+        gate=gate,
+        fence=services.fence,
+        agents=agents,
+        workspace_factory=make_local_workspace_factory(
+            Path(env.get("VARSITY_WORKSPACE_PARENT") or tempfile.gettempdir()),
+            token_provider=services.github.installation_token,
+            config=config,
+        ),
+        sandbox_factory=make_remote_sandbox_factory(
+            blob_service=blob_service,
+            container=env["VARSITY_MAILBOX_CONTAINER"],
+            image=env["VARSITY_SANDBOX_IMAGE"],
+            env_source=env,
+            starter=starter,
+        ),
+        config=config,
+    )
+
+    async def runner(record: AdmissionRecord) -> Any:
+        admission = Admission(
+            admission_id=record.admission_id,
+            repo=record.repo,
+            issue_number=record.issue_number,
+        )
+        return await run_task(admission, pipeline)
+
+    return runner
 
 
 async def _task_from_env(env: Mapping[str, str]) -> int:
-    cleaner = BlobMailboxCleaner(
-        env["VARSITY_MAILBOX_BLOB_URL"], env["VARSITY_MAILBOX_CONTAINER"]
-    )
-    services = _build_services(env, mailbox_cleaner=cleaner)
+    services = _build_services(env)
     try:
         if env.get("VARSITY_TASK_MODE") == "reconcile":
             summary = await services.reconciler.reconcile_once()
@@ -351,21 +454,20 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
                 file=sys.stderr,
             )
             return 2
+        sandbox_executions: list[str] = []
         context = AdmissionContext(
             admission=admission,
             journal=services.journal,
-            fence=services.fence,
             github=services.github,
             settlement=services.settlement,
             arm=services.arm,
-            env=env,
+            sandbox_executions=sandbox_executions,
         )
         result = await run_admission(
             context,
-            _load_pipeline_run_task(),
+            _build_pipeline_runner(env, services, sandbox_executions),
             start_attempt=env["VARSITY_START_ATTEMPT"],
             execution_id=env.get("CONTAINER_APP_JOB_EXECUTION_NAME"),
-            mailbox_cleaner=cleaner,
             sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
         )
         _LOG.info("task %s: %s", result.admission_id, result.disposition)
@@ -427,7 +529,7 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
     leaked = [
         name
         for name in env
-        if any(marker in name for marker in _SANDBOX_SECRET_MARKERS)
+        if any(marker in name for marker in SANDBOX_SECRET_MARKERS)
     ]
     if leaked:
         print(

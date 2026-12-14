@@ -17,26 +17,34 @@ the task job, builder tools here, proxied to the sandbox job.
 ``Coder`` attaches this backend -- never ``LocalWorkspace`` -- in
 production. No GitHub/Azure authority is ever brokered into the
 sandbox; clone/push/PR are pipeline acts, the sandbox receives a
-credential-free checkout archive and returns the worked tree.
+checkout archive sanitized for known credential shapes and returns
+the worked tree.
 """
 
 import asyncio
 import base64
+import binascii
 import logging
+import shlex
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from azure.core.exceptions import (
+    AzureError,
+    HttpResponseError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
     SupportsCommands,
-    SupportsCopy,
     SupportsFilesystem,
-    SupportsMove,
     SupportsRealpath,
     SupportsRunInDirectory,
     WorkspaceBackend,
@@ -50,14 +58,17 @@ from pydantic_ai.workspaces import (
 from pydantic_ai.workspaces.protocol import validate_timeout
 
 from varsity.isolation import SandboxSpec, builder_env, validate_sandbox_spec
+
+if TYPE_CHECKING:
+    from azure.storage.blob import UserDelegationKey
 from varsity.sandbox_rpc import (
+    MAX_MESSAGE_BYTES,
+    MAX_OUTPUT_BYTES,
     VIRTUAL_ROOT,
-    CopyRequest,
     ExistsRequest,
     ExportTreeRequest,
     ListDirRequest,
     MakeDirRequest,
-    MoveRequest,
     PingRequest,
     ReadBytesRequest,
     RealpathRequest,
@@ -74,6 +85,14 @@ from varsity.sandbox_rpc import (
 _LOG = logging.getLogger("varsity.sandbox.shell")
 
 WORKER_COMMAND: tuple[str, ...] = ("python", "-m", "varsity.sandbox_worker")
+
+TASK_LIMIT = timedelta(minutes=59)
+READY_LIMIT = timedelta(minutes=5)
+MAILBOX_MARGIN = timedelta(minutes=11)
+# shortcut: mailbox SAS is not renewed, upgrade to renewal before
+# expiry if tasks can start long after minting or run past 59 minutes;
+# mint immediately before launch or pass task_deadline meanwhile.
+DEFAULT_MAILBOX_TTL = READY_LIMIT + TASK_LIMIT + MAILBOX_MARGIN
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,14 +123,52 @@ class SandboxTransport(Protocol):
     async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse: ...
 
 
+class BlobDownloadLike(Protocol):
+    """The slice of StorageStreamDownloader the mailbox uses."""
+
+    def readall(self) -> bytes: ...
+
+
 class BlobLike(Protocol):
     """The slice of azure.storage.blob.BlobClient the mailbox uses."""
 
-    def upload_blob(self, data: bytes, *, overwrite: bool) -> Any: ...
+    @property
+    def url(self) -> str: ...
 
-    def download_blob(self) -> Any: ...
+    @property
+    def blob_name(self) -> str: ...
 
-    def delete_blob(self) -> Any: ...
+    def upload_blob(self, data: bytes, *, overwrite: bool) -> object: ...
+
+    def download_blob(self, *, length: int | None = None) -> BlobDownloadLike: ...
+
+    def delete_blob(self) -> object: ...
+
+
+class BlobServiceLike(Protocol):
+    """The slice of BlobServiceClient BlobMailbox.create uses."""
+
+    @property
+    def account_name(self) -> str: ...
+
+    def get_user_delegation_key(
+        self, start: datetime, expiry: datetime
+    ) -> "UserDelegationKey": ...
+
+    def get_blob_client(self, container: str, blob: str) -> BlobLike: ...
+
+
+def _is_transient_azure_error(exc: AzureError) -> bool:
+    if isinstance(exc, (ServiceRequestError, ServiceResponseError)):
+        return True
+    return isinstance(exc, HttpResponseError) and exc.status_code in {
+        408,
+        429,
+        500,
+        502,
+        503,
+        504,
+    }
 
 
 class BlobMailboxTransport:
@@ -132,31 +189,62 @@ class BlobMailboxTransport:
     async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
         async with self._lock:
             data = encode_request(request)
-            await asyncio.to_thread(
-                self._request_blob.upload_blob, data, overwrite=True
-            )
             deadline = time.monotonic() + timeout
+            await self._upload_request(data, deadline)
             while True:
                 response = await self._poll_once(request.id)
                 if response is not None:
                     return response
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise WorkspaceUnavailableError(
                         "sandbox worker did not respond before timeout"
                     )
-                await asyncio.sleep(self._poll_interval)
+                await asyncio.sleep(min(self._poll_interval, remaining))
+
+    async def _upload_request(self, data: bytes, deadline: float) -> None:
+        backoff = 0.1
+        while True:
+            try:
+                await asyncio.to_thread(
+                    self._request_blob.upload_blob, data, overwrite=True
+                )
+                return
+            except (AzureError, OSError) as exc:
+                if isinstance(exc, AzureError) and not _is_transient_azure_error(exc):
+                    raise WorkspaceUnavailableError(
+                        "sandbox mailbox request upload failed"
+                    ) from exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkspaceUnavailableError(
+                        "sandbox mailbox request upload did not complete before timeout"
+                    ) from exc
+                await asyncio.sleep(min(backoff, remaining))
+                backoff = min(backoff * 2, 2.0)
 
     async def _poll_once(self, request_id: str) -> RpcResponse | None:
-        from azure.core.exceptions import ResourceNotFoundError
-
         try:
-            downloader = await asyncio.to_thread(self._response_blob.download_blob)
-            data: bytes = await asyncio.to_thread(downloader.readall)
+            downloader = await asyncio.to_thread(
+                self._response_blob.download_blob, length=MAX_MESSAGE_BYTES + 1
+            )
+            data = await asyncio.to_thread(downloader.readall)
         except ResourceNotFoundError:
+            return None
+        except (AzureError, OSError) as exc:
+            if isinstance(exc, AzureError) and not _is_transient_azure_error(exc):
+                raise WorkspaceUnavailableError(
+                    "sandbox mailbox response download failed"
+                ) from exc
             return None
         if not data:
             return None
-        response = decode_response(data)
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise WorkspaceUnavailableError("sandbox worker response exceeds size limit")
+        try:
+            response = decode_response(data)
+        except ValueError as exc:
+            raise WorkspaceUnavailableError("sandbox worker response is invalid") from exc
         return response if response.id == request_id else None
 
 
@@ -185,24 +273,37 @@ class BlobMailbox:
     @classmethod
     async def create(
         cls,
-        service: Any,
+        service: BlobServiceLike,
         container: str,
         checkout_archive: bytes,
         *,
-        ttl: timedelta = timedelta(hours=1),
+        ttl: timedelta | None = None,
+        task_deadline: datetime | None = None,
     ) -> "BlobMailbox":
         """Mint per-blob user-delegation SAS URLs and upload the checkout.
 
         ``service`` is an azure.storage.blob.BlobServiceClient
-        authenticated as the task identity (which needs blob data
-        contributor on the mailbox container -- infra, wave 2).
-        Not live-tested; fake-tested at the transport seam.
+        authenticated as the task identity. Expiry derives from
+        ``task_deadline`` plus margin when supplied; otherwise the
+        default covers readiness, the 59-minute task limit, and
+        cleanup margin from minting time.
         """
+        if ttl is not None and task_deadline is not None:
+            raise ValueError("pass ttl or task_deadline, not both")
+        if ttl is not None and ttl <= timedelta(0):
+            raise ValueError("mailbox ttl must be positive")
         from azure.storage.blob import BlobSasPermissions, generate_blob_sas
 
         def _create() -> BlobMailbox:
             now = datetime.now(UTC)
-            expiry = now + ttl
+            if task_deadline is not None:
+                if task_deadline.tzinfo is None:
+                    raise ValueError("task_deadline must be timezone-aware")
+                expiry = task_deadline + MAILBOX_MARGIN
+            else:
+                expiry = now + (ttl if ttl is not None else DEFAULT_MAILBOX_TTL)
+            if expiry <= now:
+                raise ValueError("mailbox expiry must be in the future")
             key = service.get_user_delegation_key(now - timedelta(minutes=5), expiry)
             prefix = uuid4().hex
             blobs: dict[str, BlobLike] = {}
@@ -214,7 +315,7 @@ class BlobMailbox:
             }
             for name, permission in permissions.items():
                 blob = service.get_blob_client(container, f"{prefix}/{name}")
-                blobs[name] = cast(BlobLike, blob)
+                blobs[name] = blob
                 sas = generate_blob_sas(
                     service.account_name,
                     container,
@@ -252,8 +353,6 @@ class RemoteSandboxBackend(
     SupportsCommands,
     SupportsFilesystem,
     SupportsRealpath,
-    SupportsMove,
-    SupportsCopy,
     SupportsRunInDirectory,
 ):
     """WorkspaceBackend proxying every operation to the sandbox job."""
@@ -264,7 +363,7 @@ class RemoteSandboxBackend(
         *,
         execution_id: str,
         audit: AuditSink = _log_audit,
-        call_timeout: float = 3600.0,
+        call_timeout: float = TASK_LIMIT.total_seconds(),
     ) -> None:
         self._transport = transport
         self._ref = WorkspaceRef(provider="varsity-sandbox", id=execution_id)
@@ -289,22 +388,25 @@ class RemoteSandboxBackend(
                 await self._call(PingRequest(id=uuid4().hex), timeout=min(10.0, remaining))
                 return
             except WorkspaceUnavailableError:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
     async def export_tree(self) -> bytes:
         """Worked tree (tar.gz, no .git) for the pipeline to commit/push."""
         result = await self._call(ExportTreeRequest(id=uuid4().hex))
-        assert result.op == "export_tree"
-        return base64.b64decode(result.archive_b64)
+        return _decode_b64(result.archive_b64)
 
     async def _call(self, request: RpcRequest, *, timeout: float | None = None) -> Any:
         response = await self._transport.call(
             request, timeout=self._call_timeout if timeout is None else timeout
         )
+        if response.id != request.id:
+            raise WorkspaceUnavailableError("sandbox worker response id mismatch")
         if response.error is not None:
             raise _map_error(response)
-        assert response.result is not None
-        return response.result
+        result = response.result
+        if result is None or result.op != request.op:
+            raise WorkspaceUnavailableError("sandbox worker response op mismatch")
+        return result
 
     # -- SupportsCommands / SupportsRunInDirectory ---------------------
 
@@ -337,7 +439,10 @@ class RemoteSandboxBackend(
                 raise TypeError("shell=False requires an argv sequence")
             if not command:
                 raise ValueError("command must not be empty")
-        audit_command = command if isinstance(command, str) else " ".join(command)
+        # shortcut: cancelling a run abandons mailbox polling while the
+        # worker command runs to its timeout, upgrade to a cancel RPC
+        # the worker can receive while a command is in flight.
+        audit_command = command if isinstance(command, str) else shlex.join(command)
         started = time.monotonic()
         try:
             result = await self._call(
@@ -353,7 +458,7 @@ class RemoteSandboxBackend(
                 # worker's timeout verdict, not ours, is what surfaces.
                 timeout=(timeout + 30.0) if timeout is not None else None,
             )
-        except (WorkspaceTimeoutError, WorkspaceOutputLimitError):
+        except BaseException:
             self._audit(
                 ShellAudit(
                     command=audit_command,
@@ -363,7 +468,6 @@ class RemoteSandboxBackend(
                 )
             )
             raise
-        assert result.op == "run"
         self._audit(
             ShellAudit(
                 command=audit_command,
@@ -380,8 +484,7 @@ class RemoteSandboxBackend(
 
     async def read_bytes(self, path: str) -> bytes:
         result = await self._call(ReadBytesRequest(id=uuid4().hex, path=path))
-        assert result.op == "read_bytes"
-        return base64.b64decode(result.data_b64)
+        return _decode_b64(result.data_b64)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         await self._call(
@@ -392,7 +495,6 @@ class RemoteSandboxBackend(
 
     async def stat(self, path: str) -> FileEntry:
         result = await self._call(StatRequest(id=uuid4().hex, path=path))
-        assert result.op == "stat"
         entry = result.entry
         return FileEntry(
             name=entry.name, path=entry.path, is_dir=entry.is_dir, size=entry.size
@@ -400,7 +502,6 @@ class RemoteSandboxBackend(
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         result = await self._call(ListDirRequest(id=uuid4().hex, path=path))
-        assert result.op == "list_dir"
         return [
             FileEntry(name=e.name, path=e.path, is_dir=e.is_dir, size=e.size)
             for e in result.entries
@@ -410,28 +511,30 @@ class RemoteSandboxBackend(
         await self._call(MakeDirRequest(id=uuid4().hex, path=path))
 
     async def remove(self, path: str) -> None:
+        if path in ("/", VIRTUAL_ROOT):
+            raise ValueError("cannot remove the workspace root or its ancestor")
         await self._call(RemoveRequest(id=uuid4().hex, path=path))
 
     async def exists(self, path: str) -> bool:
         result = await self._call(ExistsRequest(id=uuid4().hex, path=path))
-        assert result.op == "exists"
         return bool(result.exists)
 
     async def realpath(self, path: str) -> str:
         result = await self._call(RealpathRequest(id=uuid4().hex, path=path))
-        assert result.op == "realpath"
         return str(result.path)
 
-    async def move(self, src: str, dst: str) -> None:
-        await self._call(MoveRequest(id=uuid4().hex, src=src, dst=dst))
 
-    async def copy(self, src: str, dst: str) -> None:
-        await self._call(CopyRequest(id=uuid4().hex, src=src, dst=dst))
+def _decode_b64(data: str) -> bytes:
+    try:
+        return base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise WorkspaceUnavailableError("sandbox worker returned invalid base64") from exc
 
 
 def _map_error(response: RpcResponse) -> Exception:
     error = response.error
-    assert error is not None
+    if error is None:
+        return WorkspaceUnavailableError("sandbox worker response has no error")
     match error.kind:
         case "not_found":
             return FileNotFoundError(error.message)
@@ -439,6 +542,8 @@ def _map_error(response: RpcResponse) -> Exception:
             return IsADirectoryError(error.message)
         case "not_dir":
             return NotADirectoryError(error.message)
+        case "file_exists":
+            return FileExistsError(error.message)
         case "read_only":
             return WorkspaceReadOnlyError(error.message)
         case "permission":
@@ -450,16 +555,12 @@ def _map_error(response: RpcResponse) -> Exception:
                 error.message, stdout=error.stdout, stderr=error.stderr
             )
         case "output_limit":
-            from varsity.sandbox_rpc import MAX_OUTPUT_BYTES
-
             return WorkspaceOutputLimitError(
                 error.message,
                 limit=MAX_OUTPUT_BYTES,
                 stdout=error.stdout,
                 stderr=error.stderr,
             )
-        case "unavailable":
-            return WorkspaceUnavailableError(error.message)
         case "internal":
             return WorkspaceUnavailableError(f"sandbox worker error: {error.message}")
 
@@ -485,8 +586,18 @@ def build_sandbox_spec(
     return spec
 
 
-# Wave 2 supplies the ARM start call; it receives only a validated spec.
+# Wave 2 supplies the ARM start/stop calls; starter receives only a
+# validated spec, stopper receives the execution id it returned.
 SandboxStarter = Callable[[SandboxSpec], Awaitable[str]]
+SandboxStopper = Callable[[str], Awaitable[None]]
+
+
+class SandboxLaunchError(WorkspaceUnavailableError):
+    """Readiness failed after start; carries the execution to stop."""
+
+    def __init__(self, execution_id: str, message: str) -> None:
+        super().__init__(message)
+        self.execution_id = execution_id
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -503,17 +614,35 @@ async def launch_sandbox(
     env_source: Mapping[str, str],
     mailbox: BlobMailbox,
     starter: SandboxStarter,
+    stopper: SandboxStopper | None = None,
     audit: AuditSink = _log_audit,
-    ready_timeout: float = 300.0,
+    ready_timeout: float = READY_LIMIT.total_seconds(),
 ) -> SandboxLaunch:
     """Validate, start, wait ready. An invalid spec cannot start:
     validation runs (and raises) before ``starter`` is ever called."""
     spec = build_sandbox_spec(
         image=image, admission_id=admission_id, env_source=env_source, urls=mailbox.urls
     )
+    # shortcut: starter failure after ARM accepts a start has no
+    # execution id to stop, upgrade when the ARM starter returns a
+    # handle before the start call can fail ambiguously.
     execution_id = await starter(spec)
     backend = RemoteSandboxBackend(
         mailbox.transport, execution_id=execution_id, audit=audit
     )
-    await backend.wait_ready(timeout=ready_timeout)
+    try:
+        await backend.wait_ready(timeout=ready_timeout)
+    except BaseException as exc:
+        if stopper is not None:
+            try:
+                await stopper(execution_id)
+            except Exception:
+                _LOG.exception("could not stop sandbox execution %s", execution_id)
+        await mailbox.delete()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise SandboxLaunchError(
+            execution_id,
+            f"sandbox execution {execution_id} did not become ready",
+        ) from exc
     return SandboxLaunch(backend=backend, spec=spec, execution_id=execution_id)

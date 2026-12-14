@@ -11,42 +11,45 @@ excludes even those.
 File operations are workspace-scoped: virtual paths under
 ``/workspace`` map onto the checkout, escapes (``..``, absolute
 paths elsewhere, symlinks out) are refused, and protected paths
-(``.git``, ``.env*``, ``secrets``) are read-only through this RPC.
+(``.git``, ``.env*``, ``secrets``) are read-only through this RPC,
+including when reached through an in-workspace symlink. Removing a
+symlink itself does not modify its protected target.
 The shell itself is unrestricted *inside the sandbox container* --
 that is the point of the separate job; the container is the
 boundary, not this code.
 """
 
 import base64
+import binascii
 import io
+import logging
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
-from varsity.isolation import SANDBOX_ENV_ALLOWLIST
+from varsity.isolation import SANDBOX_ENV_ALLOWLIST, BoundaryViolation, builder_env
 from varsity.sandbox_rpc import (
+    MAX_LIST_ENTRIES,
     MAX_MESSAGE_BYTES,
     MAX_OUTPUT_BYTES,
     VIRTUAL_ROOT,
-    CopyRequest,
-    CopyResult,
     ErrorKind,
     ExistsResult,
     ExportTreeResult,
     FileEntryModel,
     ListDirResult,
     MakeDirResult,
-    MoveRequest,
-    MoveResult,
     PingResult,
     ReadBytesResult,
     RealpathResult,
@@ -70,6 +73,10 @@ MAILBOX_ENV_NAMES = frozenset(
 )
 
 _PROTECTED_NAMES = frozenset({".git", "secrets", ".secrets"})
+_SECRET_FILENAMES = frozenset(
+    {".npmrc", ".netrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+)
+_LOG = logging.getLogger("varsity.sandbox_worker")
 
 
 class _Refused(Exception):
@@ -123,31 +130,38 @@ class SandboxWorker:
         if for_write and _is_protected(parts):
             raise _Refused("read_only", f"protected path is read-only: {path!r}")
         target = self._root.joinpath(*parts) if parts else self._root
-        # Symlink escape: the resolved location (or nearest existing
-        # ancestor, for not-yet-created paths) must stay in the root.
-        probe = target
-        while not probe.exists() and probe != self._root:
-            probe = probe.parent
-        resolved_probe = probe.resolve()
-        if resolved_probe != self._root and self._root not in resolved_probe.parents:
+        try:
+            resolved = target.resolve(strict=False)
+        except RuntimeError:
+            raise _Refused("permission", f"symlink loop in workspace path: {path!r}") from None
+        if resolved != self._root and self._root not in resolved.parents:
             raise _Refused("permission", f"path escapes workspace: {path!r}")
-        if target.exists() or target.is_symlink():
-            resolved = target.resolve()
-            if resolved != self._root and self._root not in resolved.parents:
-                raise _Refused("permission", f"path escapes workspace: {path!r}")
+        if for_write and resolved != self._root:
+            resolved_parts = resolved.relative_to(self._root).parts
+            if _is_protected(resolved_parts):
+                raise _Refused("read_only", f"protected path is read-only: {path!r}")
         return target
 
-    def _virtual(self, target: Path) -> str:
-        rel = target.resolve().relative_to(self._root)
-        return VIRTUAL_ROOT if str(rel) == "." else f"{VIRTUAL_ROOT}/{rel.as_posix()}"
+    @staticmethod
+    def _virtual_parts(parts: tuple[str, ...]) -> str:
+        return VIRTUAL_ROOT if not parts else f"{VIRTUAL_ROOT}/{'/'.join(parts)}"
 
-    def _entry(self, target: Path) -> FileEntryModel:
-        is_dir = target.is_dir()
+    def _entry(self, target: Path, virtual_path: str) -> FileEntryModel:
+        try:
+            is_dir = target.is_dir()
+        except OSError:
+            is_dir = False
+        size: int | None = None
+        if not is_dir:
+            try:
+                size = (target.lstat() if target.is_symlink() else target.stat()).st_size
+            except OSError:
+                size = None
         return FileEntryModel(
-            name=target.name or PurePosixPath(VIRTUAL_ROOT).name,
-            path=self._virtual(target),
+            name=PurePosixPath(virtual_path).name or PurePosixPath(VIRTUAL_ROOT).name,
+            path=virtual_path,
             is_dir=is_dir,
-            size=None if is_dir else target.stat().st_size,
+            size=size,
         )
 
     # -- dispatch -----------------------------------------------------
@@ -171,8 +185,12 @@ class SandboxWorker:
             return self._error(request, "is_dir", str(exc))
         except NotADirectoryError as exc:
             return self._error(request, "not_dir", str(exc))
+        except FileExistsError as exc:
+            return self._error(request, "file_exists", str(exc))
         except PermissionError as exc:
             return self._error(request, "permission", str(exc))
+        except OSError as exc:
+            return self._error(request, "internal", f"{type(exc).__name__}: {exc}")
         except ValueError as exc:
             return self._error(request, "value", str(exc))
         except Exception as exc:  # never leak a traceback shape to the pipeline
@@ -189,32 +207,52 @@ class SandboxWorker:
                 return PingResult()
             case "read_bytes":
                 target = self._resolve(request.path)
-                if target.is_dir():
-                    raise IsADirectoryError(request.path)
-                if target.stat().st_size > MAX_MESSAGE_BYTES * 3 // 4:
-                    raise _Refused("output_limit", "file too large for one RPC message")
-                return ReadBytesResult(
-                    data_b64=base64.b64encode(target.read_bytes()).decode()
-                )
+                return ReadBytesResult(data_b64=base64.b64encode(_read_file(target)).decode())
             case "write_bytes":
                 target = self._resolve(request.path, for_write=True)
                 if target.is_dir():
                     raise IsADirectoryError(request.path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(base64.b64decode(request.data_b64))
+                try:
+                    data = base64.b64decode(request.data_b64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError("write_bytes data is not valid base64") from exc
+                _mkdir_parents(target.parent)
+                target.write_bytes(data)
                 return WriteBytesResult()
             case "stat":
-                return StatResult(entry=self._entry(self._resolve(request.path)))
-            case "list_dir":
+                parts = self._parts(request.path)
                 target = self._resolve(request.path)
+                if not target.exists() and not target.is_symlink():
+                    raise FileNotFoundError(request.path)
+                return StatResult(entry=self._entry(target, self._virtual_parts(parts)))
+            case "list_dir":
+                parts = self._parts(request.path)
+                target = self._resolve(request.path)
+                if not target.exists() and not target.is_symlink():
+                    raise FileNotFoundError(request.path)
                 if not target.is_dir():
                     raise NotADirectoryError(request.path)
-                entries = [self._entry(child) for child in sorted(target.iterdir())]
+                base = self._virtual_parts(parts)
+                entries: list[FileEntryModel] = []
+                with os.scandir(target) as children:
+                    for child in children:
+                        if len(entries) >= MAX_LIST_ENTRIES:
+                            # shortcut: list_dir refuses over 10,000 entries, upgrade to paginated RPC when a real tree needs it.
+                            raise _Refused(
+                                "output_limit", "directory has too many entries for one RPC message"
+                            )
+                        entries.append(
+                            self._entry(Path(child.path), f"{base}/{child.name}")
+                        )
+                entries.sort(key=lambda entry: entry.name)
                 return ListDirResult(entries=entries)
             case "make_dir":
-                self._resolve(request.path, for_write=True).mkdir(
-                    parents=True, exist_ok=True
-                )
+                target = self._resolve(request.path, for_write=True)
+                if target.is_dir():
+                    return MakeDirResult()
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError(request.path)
+                _mkdir_parents(target)
                 return MakeDirResult()
             case "remove":
                 # A symlink is removed itself, even one pointing out;
@@ -239,12 +277,13 @@ class SandboxWorker:
                     return ExistsResult(exists=False)
                 return ExistsResult(exists=target.exists())
             case "realpath":
+                if request.path == "/":
+                    return RealpathResult(path="/")
                 target = self._resolve(request.path)
-                return RealpathResult(path=self._virtual(target))
-            case "move":
-                return self._move(request)
-            case "copy":
-                return self._copy(request)
+                resolved = target.resolve(strict=False)
+                return RealpathResult(
+                    path=self._virtual_parts(resolved.relative_to(self._root).parts)
+                )
             case "run":
                 return self._run(request)
             case "export_tree":
@@ -254,27 +293,6 @@ class SandboxWorker:
                 return ExportTreeResult(
                     archive_b64=base64.b64encode(archive).decode()
                 )
-
-    def _move(self, request: MoveRequest) -> MoveResult:
-        src = self._resolve(request.src, for_write=True)
-        dst = self._resolve(request.dst, for_write=True)
-        if not src.exists() and not src.is_symlink():
-            raise FileNotFoundError(request.src)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-        return MoveResult()
-
-    def _copy(self, request: CopyRequest) -> CopyResult:
-        src = self._resolve(request.src)
-        dst = self._resolve(request.dst, for_write=True)
-        if not src.exists():
-            raise FileNotFoundError(request.src)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dst)
-        return CopyResult()
 
     def _run(self, request: RunRequest) -> RunResult:
         cwd = self._resolve(request.cwd)
@@ -311,19 +329,16 @@ class SandboxWorker:
                 stderr="command not executable",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        try:
-            out, err = proc.communicate(timeout=request.timeout)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc)
-            out, err = proc.communicate()
+        out, err, overflow, timed_out = _collect_output(proc, request.timeout)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if timed_out:
             raise _Refused(
                 "timeout",
                 "command timed out",
-                stdout=_decode(out),
-                stderr=_decode(err),
-            ) from None
-        duration_ms = int((time.monotonic() - started) * 1000)
-        if len(out) > MAX_OUTPUT_BYTES or len(err) > MAX_OUTPUT_BYTES:
+                stdout=_decode(out[:MAX_OUTPUT_BYTES]),
+                stderr=_decode(err[:MAX_OUTPUT_BYTES]),
+            )
+        if overflow:
             raise _Refused(
                 "output_limit",
                 "command output exceeds limit",
@@ -341,6 +356,77 @@ class SandboxWorker:
         )
 
 
+def _mkdir_parents(path: Path) -> None:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:
+        raise NotADirectoryError(str(path)) from None
+
+
+def _read_file(target: Path) -> bytes:
+    """Read one regular file with the RPC cap enforced while reading."""
+    fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(str(target))
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {target}")
+        limit = MAX_MESSAGE_BYTES * 3 // 4
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(1024 * 1024, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise _Refused("output_limit", "file too large for one RPC message")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _collect_output(
+    proc: subprocess.Popen[bytes], timeout: float | None
+) -> tuple[bytes, bytes, bool, bool]:
+    """Drain both pipes with bounded memory; kill on overflow/timeout."""
+    buffers = [bytearray(), bytearray()]
+    overflow = threading.Event()
+
+    def drain(stream: io.BufferedReader | None, buffer: bytearray) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = stream.read1(64 * 1024)
+            if not chunk:
+                return
+            room = MAX_OUTPUT_BYTES + 1 - len(buffer)
+            if room > 0:
+                buffer.extend(chunk[:room])
+            if len(buffer) > MAX_OUTPUT_BYTES and not overflow.is_set():
+                overflow.set()
+                _kill_tree(proc)
+
+    threads = [
+        threading.Thread(target=drain, args=(proc.stdout, buffers[0]), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, buffers[1]), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        proc.wait()
+    for thread in threads:
+        thread.join()
+    return bytes(buffers[0]), bytes(buffers[1]), overflow.is_set(), timed_out
+
+
 def _decode(data: bytes) -> str:
     return data.decode(errors="replace")
 
@@ -356,33 +442,70 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
 #
 # Checkout delivery and export are tar.gz of the tree. The pipeline
 # owns git (clone/push are pipeline acts); the sandbox receives a
-# credential-free tree and returns the worked tree the same way.
+# checkout sanitized for known credential shapes and returns the
+# worked tree the same way.
 
+# shortcut: .venv/__pycache__/.mypy_cache/.pytest_cache never travel in
+# either direction, upgrade to an explicit include policy when a task
+# needs generated cache contents preserved.
 _ARCHIVE_SKIP_DIRS = frozenset({".venv", "__pycache__", ".mypy_cache", ".pytest_cache"})
 _CREDENTIAL_URL = re.compile(r"(https?://)[^/@\s]+@")
 
 
+def _is_secret_filename(parts: tuple[str, ...]) -> bool:
+    return bool(parts) and parts[-1] in _SECRET_FILENAMES
+
+
+def _is_git_config(parts: tuple[str, ...]) -> bool:
+    return len(parts) >= 2 and parts[0] == ".git" and parts[-1] == "config"
+
+
+def _is_credential_helper_line(stripped_lower: str) -> bool:
+    return stripped_lower.startswith("helper =") or stripped_lower.startswith("helper=")
+
+
 def sanitize_git_config(text: str) -> str:
-    """Strip credentials from a .git/config: URL userinfo, auth headers."""
+    """Strip known credentials: URL userinfo, auth headers, helpers."""
     lines = []
     for line in text.splitlines():
         stripped = line.strip().lower()
-        if stripped.startswith("extraheader") or "authorization:" in stripped:
+        if (
+            stripped.startswith("extraheader")
+            or "authorization:" in stripped
+            or _is_credential_helper_line(stripped)
+        ):
             continue
         lines.append(_CREDENTIAL_URL.sub(r"\1", line))
     return "\n".join(lines) + "\n"
 
 
 def git_config_has_credentials(text: str) -> bool:
-    return bool(_CREDENTIAL_URL.search(text)) or "authorization:" in text.lower()
+    lowered = text.lower()
+    return (
+        bool(_CREDENTIAL_URL.search(text))
+        or "authorization:" in lowered
+        or any(_is_credential_helper_line(line.strip()) for line in lowered.splitlines())
+    )
+
+
+def _archive_symlink_is_safe(root: Path, path: Path) -> bool:
+    target = os.readlink(path)
+    if os.path.isabs(target):
+        return False
+    try:
+        resolved = path.resolve(strict=False)
+    except RuntimeError:
+        return False
+    root = root.resolve()
+    return resolved == root or root in resolved.parents
 
 
 def make_checkout_archive(checkout: Path) -> bytes:
     """Tar.gz of a pipeline checkout, safe to hand the sandbox.
 
-    .git travels (the builder may diff/commit locally) but its config
-    is sanitized -- no credential in a remote URL, no auth header.
-    .env* and secrets paths never ship.
+    .git travels (the builder may diff/commit locally), but every
+    .git/**/config is sanitized for known credential shapes.
+    .env*, secrets paths, and known secret filenames never ship.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -391,33 +514,52 @@ def make_checkout_archive(checkout: Path) -> bytes:
             parts = rel.parts
             if any(part in _ARCHIVE_SKIP_DIRS for part in parts):
                 continue
+            if _is_secret_filename(parts):
+                continue
             if _is_protected(parts) and parts[0] != ".git":
                 continue
-            if rel == Path(".git/config"):
+            if path.is_symlink() and not _archive_symlink_is_safe(checkout, path):
+                # shortcut: absolute/escaping symlinks are dropped from
+                # archives, upgrade to a deletion/rename manifest when a
+                # task must preserve them explicitly.
+                continue
+            if _is_git_config(parts) and path.is_file() and not path.is_symlink():
                 data = sanitize_git_config(path.read_text()).encode()
-                info = tarfile.TarInfo(".git/config")
+                info = tarfile.TarInfo(rel.as_posix())
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
-            elif path.is_dir() and not path.is_symlink():
-                continue  # tarfile recreates parents from file entries
             else:
                 tar.add(path, arcname=rel.as_posix(), recursive=False)
     return buffer.getvalue()
 
 
 def export_tree_archive(root: Path) -> bytes:
-    """Tar.gz of the worked tree, .git excluded (pipeline owns git)."""
+    """Tar.gz of the worked tree, .git excluded (pipeline owns git).
+
+    # shortcut: archives are built whole in memory and export is
+    # capped by one RPC message, upgrade to streamed/chunked transfer
+    # when a real tree exceeds the message cap.
+
+    # shortcut: extraction overlays the pipeline checkout, so builder
+    # deletions do not propagate and deleted files resurrect, upgrade
+    # to a validated deletion manifest when deletion tasks need it.
+    """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for path in sorted(root.rglob("*")):
             rel = path.relative_to(root)
             # Protected paths never travel back: a builder-planted
             # .env must not land in the pipeline checkout.
-            if _is_protected(rel.parts) or any(
-                part in _ARCHIVE_SKIP_DIRS for part in rel.parts
+            if (
+                _is_protected(rel.parts)
+                or _is_secret_filename(rel.parts)
+                or any(part in _ARCHIVE_SKIP_DIRS for part in rel.parts)
             ):
                 continue
-            if path.is_dir() and not path.is_symlink():
+            if path.is_symlink() and not _archive_symlink_is_safe(root, path):
+                # shortcut: absolute/escaping symlinks are dropped from
+                # archives, upgrade to a deletion/rename manifest when a
+                # task must preserve them explicitly.
                 continue
             tar.add(path, arcname=rel.as_posix(), recursive=False)
     return buffer.getvalue()
@@ -453,7 +595,7 @@ def extract_tree_archive(data: bytes, dest: Path) -> None:
 class MailboxHttp(Protocol):
     """The worker's slice of blob REST over SAS URLs (stdlib in prod)."""
 
-    def get(self, url: str) -> bytes | None:
+    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
         """Blob contents, or None when it does not exist yet."""
         ...
 
@@ -463,10 +605,12 @@ class MailboxHttp(Protocol):
 
 
 class UrllibMailboxHttp:
-    def get(self, url: str) -> bytes | None:
+    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
         try:
             with urllib.request.urlopen(url, timeout=10) as response:
-                data: bytes = response.read()
+                data: bytes = response.read(
+                    -1 if max_bytes is None else max_bytes + 1
+                )
                 return data
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 409):
@@ -499,41 +643,115 @@ class MailboxServer:
         self._request_url = request_url
         self._response_url = response_url
         self._last_id: str | None = None
+        self._last_response: bytes | None = None
+        self._response_confirmed = True
 
     def serve_once(self) -> bool:
-        data = self._http.get(self._request_url)
+        data = self._http.get(self._request_url, max_bytes=MAX_MESSAGE_BYTES)
         if not data:
             return False
-        request = decode_request(data)
-        if request.id == self._last_id:
+        if len(data) > MAX_MESSAGE_BYTES:
+            _LOG.warning("sandbox mailbox request exceeds size limit; ignoring")
             return False
+        try:
+            request = decode_request(data)
+        except ValueError:
+            _LOG.warning("sandbox mailbox request is invalid; ignoring")
+            return False
+        if request.id == self._last_id and self._last_response is not None:
+            if self._response_confirmed:
+                return False
+            self._http.put(self._response_url, self._last_response)
+            self._response_confirmed = True
+            return True
+        try:
+            response = self._worker.handle(request)
+        except Exception as exc:  # handle() should map errors; never die here
+            response = RpcResponse(
+                id=request.id,
+                error=RpcError(
+                    kind="internal", message=f"{type(exc).__name__}: {exc}"
+                ),
+            )
+        try:
+            payload = encode_response(response)
+        except ValueError:
+            payload = encode_response(
+                RpcResponse(
+                    id=request.id,
+                    error=RpcError(
+                        kind="output_limit",
+                        message="sandbox worker response exceeds size limit",
+                    ),
+                )
+            )
         self._last_id = request.id
-        response = self._worker.handle(request)
-        self._http.put(self._response_url, encode_response(response))
+        self._last_response = payload
+        self._response_confirmed = False
+        self._http.put(self._response_url, payload)
+        self._response_confirmed = True
         return True
 
+    def serve_forever(
+        self, *, poll_interval: float = 0.5, sleep: Callable[[float], None] = time.sleep
+    ) -> None:
+        failures = 0
+        while True:
+            try:
+                served = self.serve_once()
+            except OSError:
+                failures += 1
+                _LOG.warning("sandbox mailbox transient failure; retrying", exc_info=True)
+                sleep(min(30.0, 0.5 * (2 ** min(failures, 6))))
+                continue
+            failures = 0
+            if not served:
+                sleep(poll_interval)
 
-def main() -> None:
-    """Sandbox job entrypoint: fetch checkout, verify, serve mailbox."""
-    env = os.environ
+
+def _fetch_checkout(http: MailboxHttp, url: str) -> bytes:
+    delay = 0.5
+    for attempt in range(5):
+        try:
+            archive = http.get(url)
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(delay)
+            delay *= 2
+            continue
+        if archive is not None:
+            return archive
+        if attempt < 4:
+            time.sleep(delay)
+            delay *= 2
+    raise SystemExit("checkout archive missing")
+
+
+def main(environ: Mapping[str, str] | None = None) -> None:
+    """Sandbox job entrypoint: refuse secret env, fetch, verify, serve."""
+    env = os.environ if environ is None else environ
+    try:
+        builder_env(env)
+    except BoundaryViolation as exc:
+        raise SystemExit(f"refusing to serve: {exc}") from None
     request_url = env["VARSITY_MAILBOX_REQUEST_URL"]
     response_url = env["VARSITY_MAILBOX_RESPONSE_URL"]
     checkout_url = env["VARSITY_CHECKOUT_URL"]
     root = Path(env.get("HOME", "/tmp")) / "workspace"
     http = UrllibMailboxHttp()
-    archive = http.get(checkout_url)
-    if archive is None:
-        raise SystemExit("checkout archive missing")
-    extract_tree_archive(archive, root)
-    config = root / ".git" / "config"
-    if config.exists() and git_config_has_credentials(config.read_text()):
-        raise SystemExit("checkout .git/config carries credentials; refusing to serve")
+    extract_tree_archive(_fetch_checkout(http, checkout_url), root)
+    for config in root.glob(".git/**/config"):
+        if config.is_file() and git_config_has_credentials(config.read_text()):
+            raise SystemExit(
+                "checkout git config carries credentials; refusing to serve"
+            )
     for stray in root.glob(".env*"):
         stray.unlink()
-    server = MailboxServer(SandboxWorker(root), http, request_url, response_url)
-    while True:
-        if not server.serve_once():
-            time.sleep(0.5)
+    for path in root.rglob("*"):
+        if path.is_file() and _is_secret_filename(path.relative_to(root).parts):
+            path.unlink()
+    MailboxServer(SandboxWorker(root), http, request_url, response_url).serve_forever()
 
 
 if __name__ == "__main__":

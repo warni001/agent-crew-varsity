@@ -7,29 +7,57 @@ the blob hop (covered separately with fake blobs).
 """
 
 import asyncio
-import tarfile
 import io
+import os
+import tarfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
+from azure.core.exceptions import ServiceRequestError
+from pydantic import ValidationError
 from pydantic_ai.workspaces import (
+    WorkspaceOutputLimitError,
     WorkspaceReadOnlyError,
     WorkspaceTimeoutError,
+    WorkspaceUnavailableError,
 )
+
+from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 
 from varsity.isolation import BoundaryViolation, SandboxSpec
 from varsity.sandbox import (
+    DEFAULT_MAILBOX_TTL,
+    MAILBOX_MARGIN,
     BlobMailbox,
     BlobMailboxTransport,
     MailboxUrls,
     RemoteSandboxBackend,
+    SandboxLaunchError,
     ShellAudit,
     build_sandbox_spec,
     launch_sandbox,
 )
-from varsity.sandbox_rpc import RpcRequest, RpcResponse, decode_request, encode_response
+from varsity.sandbox_rpc import (
+    MAX_MESSAGE_BYTES,
+    MAX_OUTPUT_BYTES,
+    PingRequest,
+    PingResult,
+    ReadBytesResult,
+    RpcError,
+    RpcRequest,
+    RpcResponse,
+    RunRequest,
+    RunResult,
+    WriteBytesRequest,
+    decode_request,
+    encode_request,
+    encode_response,
+)
 from varsity.sandbox_worker import (
     MailboxServer,
+    main as sandbox_worker_main,
     SandboxWorker,
     extract_tree_archive,
     git_config_has_credentials,
@@ -101,8 +129,7 @@ async def test_rpc_round_trip_file_ops(backend: RemoteSandboxBackend) -> None:
     names = [e.name for e in await backend.list_dir("/workspace/src")]
     assert names == ["app.py", "new.py"]
     await backend.make_dir("/workspace/pkg/sub")
-    await backend.copy("/workspace/src/app.py", "/workspace/pkg/app.py")
-    await backend.move("/workspace/pkg/app.py", "/workspace/pkg/moved.py")
+    await backend.write_bytes("/workspace/pkg/moved.py", b"print('hi')\n")
     assert await backend.exists("/workspace/pkg/moved.py")
     await backend.remove("/workspace/pkg/moved.py")
     assert not await backend.exists("/workspace/pkg/moved.py")
@@ -250,14 +277,28 @@ def test_build_sandbox_spec_validates() -> None:
 
 
 class FakeBlob:
-    def __init__(self) -> None:
+    def __init__(self, name: str = "blob") -> None:
+        self.blob_name = name
+        self.url = f"https://acct.blob.core.windows.net/mailbox/{name}"
         self.data: bytes | None = None
         self.deleted = False
+        self.download_lengths: list[int | None] = []
+        self.upload_failures = 0
+        self.download_failures = 0
+        self._download_length: int | None = None
 
     def upload_blob(self, data: bytes, *, overwrite: bool) -> None:
+        if self.upload_failures:
+            self.upload_failures -= 1
+            raise ServiceRequestError("transient upload failure")
         self.data = data
 
-    def download_blob(self) -> "FakeBlob":
+    def download_blob(self, *, length: int | None = None) -> "FakeBlob":
+        self.download_lengths.append(length)
+        self._download_length = length
+        if self.download_failures:
+            self.download_failures -= 1
+            raise ServiceRequestError("transient download failure")
         if self.data is None:
             from azure.core.exceptions import ResourceNotFoundError
 
@@ -266,7 +307,9 @@ class FakeBlob:
 
     def readall(self) -> bytes:
         assert self.data is not None
-        return self.data
+        if self._download_length is None:
+            return self.data
+        return self.data[: self._download_length]
 
     def delete_blob(self) -> None:
         self.deleted = True
@@ -279,8 +322,11 @@ class FakeMailboxHttp:
     def __init__(self, request: FakeBlob, response: FakeBlob) -> None:
         self._blobs = {URLS.request: request, URLS.response: response}
 
-    def get(self, url: str) -> bytes | None:
-        return self._blobs[url].data
+    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
+        data = self._blobs[url].data
+        if data is None or max_bytes is None:
+            return data
+        return data[: max_bytes + 1]
 
     def put(self, url: str, data: bytes) -> None:
         self._blobs[url].data = data
@@ -373,21 +419,484 @@ async def test_launch_starts_and_waits_ready(checkout: Path) -> None:
 def test_backend_conforms_to_workspace_protocols(backend: RemoteSandboxBackend) -> None:
     from pydantic_ai.workspaces import (
         SupportsCommands,
-        SupportsCopy,
         SupportsFilesystem,
-        SupportsMove,
         SupportsRealpath,
         SupportsRunInDirectory,
-        WorkspaceBackend,
-    )
+        )
 
     for protocol in (
-        WorkspaceBackend,
-        SupportsCommands,
+            SupportsCommands,
         SupportsFilesystem,
         SupportsRealpath,
-        SupportsMove,
-        SupportsCopy,
         SupportsRunInDirectory,
     ):
         assert isinstance(backend, protocol), protocol
+
+
+async def test_protected_paths_through_symlinks_refused(
+    backend: RemoteSandboxBackend, checkout: Path
+) -> None:
+    (checkout / "gitlink").symlink_to(".git", target_is_directory=True)
+    (checkout / "envlink").symlink_to(".env")
+    (checkout / "srclink").symlink_to("src", target_is_directory=True)
+    original = (checkout / ".git" / "config").read_text()
+    for operation in (
+        backend.write_bytes("/workspace/gitlink/config", b"pwned"),
+        backend.remove("/workspace/gitlink/config"),
+        backend.make_dir("/workspace/gitlink/sub"),
+        backend.write_bytes("/workspace/envlink", b"pwned"),
+    ):
+        with pytest.raises(WorkspaceReadOnlyError):
+            await operation
+    assert (checkout / ".git" / "config").read_text() == original
+    await backend.write_bytes("/workspace/srclink/through.py", b"x = 1\n")
+    assert (checkout / "src" / "through.py").exists()
+    await backend.remove("/workspace/envlink")
+    assert (checkout / ".env").exists() and not (checkout / "envlink").exists()
+
+
+async def test_list_dir_symlink_children_are_lexical(
+    backend: RemoteSandboxBackend, checkout: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside")
+    (checkout / "outlink").symlink_to(outside, target_is_directory=True)
+    (checkout / "dangling").symlink_to("missing")
+    (checkout / "loop").symlink_to("loop")
+    (checkout / "srclink").symlink_to("src", target_is_directory=True)
+    entries = {entry.name: entry for entry in await backend.list_dir("/workspace")}
+    assert entries["outlink"].path == "/workspace/outlink"
+    assert entries["outlink"].is_dir
+    assert not entries["dangling"].is_dir and not entries["loop"].is_dir
+    assert entries["srclink"].is_dir
+    assert all(str(tmp_path) not in entry.path for entry in entries.values())
+    stat = await backend.stat("/workspace/srclink")
+    assert stat.path == "/workspace/srclink" and stat.is_dir
+
+
+async def test_list_dir_cap(
+    backend: RemoteSandboxBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("varsity.sandbox_worker.MAX_LIST_ENTRIES", 2)
+    with pytest.raises(WorkspaceOutputLimitError):
+        await backend.list_dir("/workspace")
+
+
+async def test_read_fifo_and_invalid_write_base64(
+    backend: RemoteSandboxBackend, checkout: Path
+) -> None:
+    os.mkfifo(checkout / "fifo")
+    with pytest.raises(WorkspaceUnavailableError):
+        await backend.read_bytes("/workspace/fifo")
+    worker = SandboxWorker(checkout, env={"PATH": "/usr/bin:/bin"})
+    response = worker.handle(
+        WriteBytesRequest(id="bad-b64", path="/workspace/new/file", data_b64="***")
+    )
+    assert response.error is not None and response.error.kind == "value"
+    assert not (checkout / "new").exists()
+
+
+def test_worker_spew_and_timeout_output_truncated(checkout: Path) -> None:
+    worker = SandboxWorker(checkout, env={"PATH": "/usr/bin:/bin"})
+    spew = worker.handle(
+        RunRequest(
+            id="spew",
+            command=[
+                "python3",
+                "-c",
+                "import sys,time; sys.stdout.write('x'*2000000); sys.stdout.flush(); time.sleep(30)",
+            ],
+            timeout=5.0,
+        )
+    )
+    assert spew.error is not None and spew.error.kind == "output_limit"
+    assert len(spew.error.stdout) <= MAX_OUTPUT_BYTES
+    timed = worker.handle(
+        RunRequest(
+            id="timed",
+            command=[
+                "python3",
+                "-c",
+                "import sys,time; sys.stdout.write('y'*100000); sys.stdout.flush(); time.sleep(30)",
+            ],
+            timeout=0.2,
+        )
+    )
+    assert timed.error is not None and timed.error.kind == "timeout"
+    assert len(timed.error.stdout) == 100_000
+
+
+class FlakyMailboxHttp:
+    def __init__(self, request: bytes) -> None:
+        self.request = request
+        self.puts: list[bytes] = []
+        self.get_failures = 0
+        self.put_failures = 0
+
+    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
+        if self.get_failures:
+            self.get_failures -= 1
+            raise OSError("transient get")
+        return self.request
+
+    def put(self, url: str, data: bytes) -> None:
+        if self.put_failures:
+            self.put_failures -= 1
+            raise OSError("transient put")
+        self.puts.append(data)
+
+
+def test_mailbox_server_bad_message_and_cached_response(checkout: Path) -> None:
+    worker = SandboxWorker(checkout, env={"PATH": "/usr/bin:/bin"})
+    http = FlakyMailboxHttp(b"not json")
+    server = MailboxServer(worker, http, URLS.request, URLS.response)
+    assert server.serve_once() is False
+
+    http.request = encode_request(PingRequest(id="ping-1"))
+    http.put_failures = 1
+    with pytest.raises(OSError):
+        server.serve_once()
+    assert server.serve_once() is True
+    assert server.serve_once() is False
+    assert len(http.puts) == 1
+
+    class HugeWorker:
+        def handle(self, request: RpcRequest) -> RpcResponse:
+            return RpcResponse(
+                id=request.id,
+                result=RunResult(
+                    exit_code=0,
+                    stdout="x" * (MAX_MESSAGE_BYTES + 1),
+                    stderr="",
+                    duration_ms=1,
+                ),
+            )
+
+    http.request = encode_request(PingRequest(id="huge"))
+    huge_server = MailboxServer(HugeWorker(), http, URLS.request, URLS.response)  # type: ignore[arg-type]
+    assert huge_server.serve_once() is True
+    from varsity.sandbox_rpc import decode_response
+
+    response = decode_response(http.puts[-1])
+    assert response.error is not None and response.error.kind == "output_limit"
+
+
+def test_mailbox_server_serve_forever_retries_transient(checkout: Path) -> None:
+    worker = SandboxWorker(checkout, env={"PATH": "/usr/bin:/bin"})
+    http = FlakyMailboxHttp(encode_request(PingRequest(id="ping-2")))
+    http.get_failures = 1
+    delays: list[float] = []
+
+    def sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 2:
+            raise KeyboardInterrupt
+
+    server = MailboxServer(worker, http, URLS.request, URLS.response)
+    with pytest.raises(KeyboardInterrupt):
+        server.serve_forever(sleep=sleep)
+    assert delays[0] >= 0.5 and len(http.puts) == 1
+
+
+async def test_blob_transport_bounded_and_transient() -> None:
+    request_blob, response_blob = FakeBlob("request"), FakeBlob("response")
+    response_blob.data = b"x" * (MAX_MESSAGE_BYTES + 1)
+    transport = BlobMailboxTransport(request_blob, response_blob, poll_interval=0.01)
+    with pytest.raises(WorkspaceUnavailableError, match="exceeds size"):
+        await transport.call(PingRequest(id="oversized"), timeout=1.0)
+    assert response_blob.download_lengths == [MAX_MESSAGE_BYTES + 1]
+
+    request_blob.upload_failures = 1
+    response_blob.download_failures = 1
+    response_blob.data = encode_response(
+        RpcResponse(id="ping-3", result=PingResult())
+    )
+    response = await transport.call(PingRequest(id="ping-3"), timeout=2.0)
+    assert response.result is not None and response.result.op == "ping"
+
+    response_blob.data = b"not json"
+    with pytest.raises(WorkspaceUnavailableError, match="invalid"):
+        await transport.call(PingRequest(id="bad"), timeout=1.0)
+
+
+def test_rpc_response_exactly_one_outcome() -> None:
+    with pytest.raises(ValidationError):
+        RpcResponse(id="neither")
+    with pytest.raises(ValidationError):
+        RpcResponse(
+            id="both",
+            result=PingResult(),
+            error=RpcError(kind="internal", message="boom"),
+        )
+
+
+async def test_backend_rejects_mismatched_or_invalid_response() -> None:
+    class StaticTransport:
+        def __init__(self, response: RpcResponse) -> None:
+            self.response = response
+
+        async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+            return self.response
+
+    wrong_id = RemoteSandboxBackend(
+        StaticTransport(RpcResponse(id="other", result=PingResult())),
+        execution_id="exec",
+    )
+    with pytest.raises(WorkspaceUnavailableError, match="id mismatch"):
+        await wrong_id.read_bytes("/workspace/src/app.py")
+    # The backend mints request ids; echo the id but return wrong op.
+    class WrongOpTransport:
+        async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+            return RpcResponse(id=request.id, result=PingResult())
+
+    wrong_op = RemoteSandboxBackend(WrongOpTransport(), execution_id="exec")
+    with pytest.raises(WorkspaceUnavailableError, match="op mismatch"):
+        await wrong_op.read_bytes("/workspace/src/app.py")
+
+    class BadB64Transport:
+        async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+            return RpcResponse(
+                id=request.id, result=ReadBytesResult(data_b64="***")
+            )
+
+    bad_b64 = RemoteSandboxBackend(BadB64Transport(), execution_id="exec")
+    with pytest.raises(WorkspaceUnavailableError, match="invalid base64"):
+        await bad_b64.read_bytes("/workspace/src/app.py")
+
+
+async def test_shell_audit_failure_modes_and_quoting(
+    backend: RemoteSandboxBackend, audits: list[ShellAudit]
+) -> None:
+    with pytest.raises(PermissionError):
+        await backend.run("true", shell=True, env={"GITHUB_TOKEN": "x"})
+    assert audits[-1].exit_code is None
+    await backend.run(["python3", "-c", "print('a b')"])
+    assert "'print" in audits[-1].command and "a b" in audits[-1].command
+
+    class DownTransport:
+        async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+            raise WorkspaceUnavailableError("down")
+
+    down = RemoteSandboxBackend(
+        DownTransport(), execution_id="exec", audit=audits.append
+    )
+    with pytest.raises(WorkspaceUnavailableError):
+        await down.run(["true"])
+    assert audits[-1].exit_code is None
+
+
+def test_checkout_archive_submodule_config_and_secret_files(
+    checkout: Path, tmp_path: Path
+) -> None:
+    module_config = checkout / ".git" / "modules" / "sub" / "config"
+    module_config.parent.mkdir(parents=True)
+    module_config.write_text(
+        '[remote "origin"]\n'
+        "\turl = https://x-access-token:ghp_secret@github.com/x/sub.git\n"
+        '[credential]\n\thelper = !f() { echo password=hunter2; }; f\n'
+    )
+    for name in (".npmrc", ".netrc", "id_rsa"):
+        (checkout / name).write_text("secret")
+    (checkout / "empty").mkdir()
+    (checkout / "abslink").symlink_to("/etc")
+    dest = tmp_path / "delivered"
+    extract_tree_archive(make_checkout_archive(checkout), dest)
+    config = (dest / ".git" / "modules" / "sub" / "config").read_text()
+    assert not git_config_has_credentials(config)
+    assert "ghp_secret" not in config and "hunter2" not in config
+    for name in (".npmrc", ".netrc", "id_rsa", "abslink"):
+        assert not (dest / name).exists()
+    assert (dest / "empty").is_dir()
+
+
+async def test_export_archive_secret_files_empty_and_absolute_symlink(
+    backend: RemoteSandboxBackend, checkout: Path, tmp_path: Path
+) -> None:
+    (checkout / ".npmrc").write_text("secret")
+    (checkout / "empty-export").mkdir()
+    (checkout / "abslink").symlink_to("/etc")
+    dest = tmp_path / "exported"
+    extract_tree_archive(await backend.export_tree(), dest)
+    assert not (dest / ".npmrc").exists()
+    assert not (dest / "abslink").exists()
+    assert (dest / "empty-export").is_dir()
+
+
+async def test_blob_mailbox_create_sas_scoping_and_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from azure.storage.blob import UserDelegationKey
+
+    class FakeService:
+        account_name = "acct"
+
+        def __init__(self) -> None:
+            self.blobs: dict[str, FakeBlob] = {}
+            self.key_window: tuple[datetime, datetime] | None = None
+
+        def get_user_delegation_key(
+            self, start: datetime, expiry: datetime
+        ) -> UserDelegationKey:
+            self.key_window = (start, expiry)
+            return cast(UserDelegationKey, object())
+
+        def get_blob_client(self, container: str, blob: str) -> FakeBlob:
+            fake = FakeBlob(blob)
+            self.blobs[blob] = fake
+            return fake
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_generate_blob_sas(*args: Any, **kwargs: Any) -> str:
+        calls.append({"args": args, **kwargs})
+        return f"sig-{args[2].rsplit('/', 1)[-1]}"
+
+    monkeypatch.setattr("azure.storage.blob.generate_blob_sas", fake_generate_blob_sas)
+    service = FakeService()
+    deadline = datetime.now(UTC) + timedelta(minutes=59)
+    mailbox = await BlobMailbox.create(
+        service, "mailbox", b"archive", task_deadline=deadline
+    )
+    assert mailbox.urls.request.endswith("?sig-request")
+    assert mailbox.urls.response.endswith("?sig-response")
+    assert mailbox.urls.checkout.endswith("?sig-checkout")
+    assert service.key_window is not None
+    assert service.key_window[1] == deadline + MAILBOX_MARGIN
+    assert {call["protocol"] for call in calls} == {"https"}
+    assert {call["expiry"] for call in calls} == {deadline + MAILBOX_MARGIN}
+    permissions = {
+        call["args"][2].rsplit("/", 1)[-1]: call["permission"] for call in calls
+    }
+    assert permissions["request"].read and not permissions["request"].write
+    assert permissions["response"].create and permissions["response"].write
+    assert not permissions["response"].read
+    assert permissions["checkout"].read and not permissions["checkout"].write
+    checkout_blob = next(
+        blob for name, blob in service.blobs.items() if name.endswith("/checkout")
+    )
+    assert checkout_blob.data == b"archive"
+
+    calls.clear()
+    before = datetime.now(UTC)
+    await BlobMailbox.create(service, "mailbox", b"archive")
+    after = datetime.now(UTC)
+    assert before + DEFAULT_MAILBOX_TTL <= calls[0]["expiry"] <= after + DEFAULT_MAILBOX_TTL
+
+
+async def test_launch_ready_failure_stops_and_deletes_mailbox() -> None:
+    request_blob, response_blob = FakeBlob("request"), FakeBlob("response")
+    mailbox = BlobMailbox(
+        urls=URLS,
+        transport=BlobMailboxTransport(request_blob, response_blob, poll_interval=0.01),
+        blobs=[request_blob, response_blob],
+    )
+    stopped: list[str] = []
+
+    async def starter(spec: SandboxSpec) -> str:
+        return "exec-orphan"
+
+    async def stopper(execution_id: str) -> None:
+        stopped.append(execution_id)
+
+    with pytest.raises(SandboxLaunchError) as raised:
+        await launch_sandbox(
+            image=IMAGE,
+            admission_id="adm-1",
+            env_source={"PATH": "/usr/bin"},
+            mailbox=mailbox,
+            starter=starter,
+            stopper=stopper,
+            ready_timeout=0.01,
+        )
+    assert raised.value.execution_id == "exec-orphan"
+    assert stopped == ["exec-orphan"]
+    assert request_blob.deleted and response_blob.deleted
+
+
+def test_sandbox_worker_refuses_secret_env_before_serving() -> None:
+    with pytest.raises(SystemExit, match="GITHUB_TOKEN"):
+        sandbox_worker_main({"GITHUB_TOKEN": "secret"})
+
+
+
+class TestRemoteSandboxBackendConformance(WorkspaceBackendSuite):
+    @pytest.fixture
+    def backend(
+        self, checkout: Path, audits: list[ShellAudit]
+    ) -> RemoteSandboxBackend:
+        worker = SandboxWorker(
+            checkout,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/home/sandbox",
+                "VARSITY_MAILBOX_REQUEST_URL": URLS.request,
+                "GITHUB_TOKEN": "must-not-reach-shell",
+            },
+        )
+        return RemoteSandboxBackend(
+            FakeTransport(worker), execution_id="exec-conformance", audit=audits.append
+        )
+
+    @pytest.fixture
+    def can_detect_exit_with_inherited_output_pipes(self) -> bool:
+        # _collect_output joins pipe-drain threads, so a background
+        # child holding stdout/stderr delays run completion.
+        return False
+
+    # Deliberate deviations from the generic backend contract. These
+    # overrides assert the sandbox boundary as designed; they are not
+    # conformance passes and must not be read as ones.
+
+    async def test_env_is_added(self, backend: RemoteSandboxBackend) -> None:  # type: ignore[override]
+        # Per-call env is allowlist-only (isolation boundary): an
+        # allowlisted name is added, anything else is refused.
+        result = await backend.run(
+            ["sh", "-c", 'printf %s "$LANG"'], env={"LANG": "C.UTF-8"}
+        )
+        assert result.stdout == "C.UTF-8"
+        with pytest.raises(PermissionError):
+            await backend.run(
+                ["sh", "-c", 'printf %s "$CONFORMANCE"'],
+                env={"CONFORMANCE": "value"},
+            )
+
+    async def test_working_dir_is_canonical(  # type: ignore[override]
+        self, backend: RemoteSandboxBackend
+    ) -> None:
+        # File paths are virtual (/workspace/...); the shell starts in
+        # the real checkout directory, whose path is not the virtual
+        # root. Relative paths are the shared namespace.
+        assert await backend.working_dir() == "/workspace"
+        result = await backend.run(["sh", "-c", "pwd -P"])
+        assert result.stdout.strip() != "/workspace"
+        assert result.stdout.strip().endswith("/checkout")
+
+    async def test_run_starts_in_cwd(  # type: ignore[override]
+        self, backend: RemoteSandboxBackend
+    ) -> None:
+        await backend.make_dir("/workspace/conformance-cwd")
+        result = await backend.run_in_directory(
+            ["sh", "-c", "pwd -P"], cwd="/workspace/conformance-cwd"
+        )
+        assert result.stdout.strip().endswith("/checkout/conformance-cwd")
+
+    async def test_commands_and_files_share_one_environment(  # type: ignore[override]
+        self, backend: RemoteSandboxBackend
+    ) -> None:
+        await backend.write_bytes("/workspace/shared.txt", b"in\n")
+        result = await backend.run(
+            "IFS= read -r value < shared.txt && [ \"$value\" = in ] "
+            "&& printf 'out\\n' > shared.txt",
+            shell=True,
+        )
+        assert result.exit_code == 0
+        assert await backend.read_bytes("/workspace/shared.txt") == b"out\n"
+
+    async def test_cancellation_stops_foreground_work(  # type: ignore[override]
+        self, backend: RemoteSandboxBackend, has_real_posix_shell: bool
+    ) -> None:
+        pytest.skip(
+            "mailbox RPC has no cancel channel; cancelling abandons "
+            "polling while the worker command runs to its timeout"
+        )

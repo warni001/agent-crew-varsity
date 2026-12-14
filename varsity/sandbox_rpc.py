@@ -14,22 +14,23 @@ so a single blob overwrite stays a sane unit of work.
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 VIRTUAL_ROOT = "/workspace"
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
+MAX_LIST_ENTRIES = 10_000
 
 ErrorKind = Literal[
     "not_found",
     "is_dir",
     "not_dir",
+    "file_exists",
     "permission",
     "read_only",
     "value",
     "timeout",
     "output_limit",
-    "unavailable",
     "internal",
 ]
 
@@ -92,20 +93,6 @@ class RealpathRequest(_Model):
     path: str
 
 
-class MoveRequest(_Model):
-    id: str
-    op: Literal["move"] = "move"
-    src: str
-    dst: str
-
-
-class CopyRequest(_Model):
-    id: str
-    op: Literal["copy"] = "copy"
-    src: str
-    dst: str
-
-
 class RunRequest(_Model):
     id: str
     op: Literal["run"] = "run"
@@ -133,8 +120,6 @@ RpcRequest = (
     | RemoveRequest
     | ExistsRequest
     | RealpathRequest
-    | MoveRequest
-    | CopyRequest
     | RunRequest
     | ExportTreeRequest
 )
@@ -142,7 +127,6 @@ RpcRequest = (
 
 class PingResult(_Model):
     op: Literal["ping"] = "ping"
-    working_dir: str = VIRTUAL_ROOT
 
 
 class ReadBytesResult(_Model):
@@ -189,14 +173,6 @@ class RealpathResult(_Model):
     path: str
 
 
-class MoveResult(_Model):
-    op: Literal["move"] = "move"
-
-
-class CopyResult(_Model):
-    op: Literal["copy"] = "copy"
-
-
 class RunResult(_Model):
     op: Literal["run"] = "run"
     exit_code: int
@@ -220,8 +196,6 @@ RpcResult = (
     | RemoveResult
     | ExistsResult
     | RealpathResult
-    | MoveResult
-    | CopyResult
     | RunResult
     | ExportTreeResult
 )
@@ -241,32 +215,34 @@ class RpcResponse(_Model):
     result: RpcResult | None = None
     error: RpcError | None = None
 
+    @model_validator(mode="after")
+    def _exactly_one_outcome(self) -> "RpcResponse":
+        if (self.result is None) == (self.error is None):
+            raise ValueError("sandbox RPC response must carry exactly one of result/error")
+        return self
+
 
 # Discriminated by the literal `op` on each member.
 _REQUEST_ADAPTER: TypeAdapter[RpcRequest] = TypeAdapter(RpcRequest)
 
 
-def encode_request(request: RpcRequest) -> bytes:
-    data = request.model_dump_json().encode()
+def _check_message_size(data: bytes, kind: str) -> bytes:
     if len(data) > MAX_MESSAGE_BYTES:
-        raise ValueError("sandbox RPC request exceeds size limit")
+        raise ValueError(f"sandbox RPC {kind} exceeds size limit")
     return data
+
+
+def encode_request(request: RpcRequest) -> bytes:
+    return _check_message_size(request.model_dump_json().encode(), "request")
 
 
 def decode_request(data: bytes) -> RpcRequest:
-    if len(data) > MAX_MESSAGE_BYTES:
-        raise ValueError("sandbox RPC request exceeds size limit")
-    return _REQUEST_ADAPTER.validate_json(data)
+    return _REQUEST_ADAPTER.validate_json(_check_message_size(data, "request"))
 
 
 def encode_response(response: RpcResponse) -> bytes:
-    data = response.model_dump_json().encode()
-    if len(data) > MAX_MESSAGE_BYTES:
-        raise ValueError("sandbox RPC response exceeds size limit")
-    return data
+    return _check_message_size(response.model_dump_json().encode(), "response")
 
 
 def decode_response(data: bytes) -> RpcResponse:
-    if len(data) > MAX_MESSAGE_BYTES:
-        raise ValueError("sandbox RPC response exceeds size limit")
-    return RpcResponse.model_validate_json(data)
+    return RpcResponse.model_validate_json(_check_message_size(data, "response"))

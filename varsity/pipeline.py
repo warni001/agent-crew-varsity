@@ -55,9 +55,14 @@ def is_protected_path(path: str) -> bool:
     parts = PurePosixPath(path).parts
     return (
         any(part in _PROTECTED_SEGMENTS for part in parts)
-        or any(part == ".env" or part.startswith(".env.") for part in parts)
-        or path.startswith(".github/workflows/")
-        or "/.github/workflows/" in path
+        or any(
+            part in {".env", ".envrc"} or part.startswith(".env.")
+            for part in parts
+        )
+        or any(
+            parts[i : i + 2] == (".github", "workflows")
+            for i in range(len(parts) - 1)
+        )
         or path.endswith((".pem", ".key"))
     )
 
@@ -77,16 +82,18 @@ MAX_CYCLES = 2
 # shortcut: reviewer judges diff-in-prompt capped at 120k chars and a
 # truncated diff stalls the task; upgrade to per-file review chunks
 # when a real task diff exceeds the cap.
-DIFF_MAX_CHARS = 120_000
-AUTHOR_NAME = "agent-crew-varsity[bot]"
-AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
+_DIFF_MAX_CHARS = 120_000
+_AUTHOR_NAME = "agent-crew-varsity[bot]"
+_AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
+
+
+_TEST_TIMEOUT_SECONDS = 1800.0
+_TASK_TIMEOUT_SECONDS = 59 * 60  # owner per-task limit
 
 
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
     test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
-    test_timeout_seconds: float = 1800.0
-    task_timeout_seconds: float = 59 * 60
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "PipelineConfig":
@@ -117,18 +124,13 @@ class GitHubPipelineClient(Protocol):
     async def installation_token(self) -> str: ...
 
 
-@dataclass(frozen=True, kw_only=True)
-class WorkspaceState:
-    head_sha: str
-
-
 class GitWorkspace(Protocol):
     @property
     def root(self) -> Path: ...
 
-    async def prepare(self, admission: Admission) -> WorkspaceState: ...
+    async def prepare(self, admission: Admission) -> None: ...
 
-    async def list_files(self, *, limit: int = 500) -> list[str]: ...
+    async def list_files(self) -> list[str]: ...
 
     async def apply_export(self, archive: bytes) -> list[str]: ...
 
@@ -138,7 +140,9 @@ class GitWorkspace(Protocol):
 
     async def push(self, branch: str) -> None: ...
 
-    async def diff(self, base_branch: str, *, max_chars: int) -> str: ...
+    async def diff(
+        self, base_branch: str, *, max_chars: int
+    ) -> tuple[str, bool]: ...
 
     async def head_sha(self) -> str: ...
 
@@ -181,10 +185,10 @@ class LocalGitWorkspace:
         }
         env.update(
             {
-                "GIT_AUTHOR_NAME": AUTHOR_NAME,
-                "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
-                "GIT_COMMITTER_NAME": AUTHOR_NAME,
-                "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
+                "GIT_AUTHOR_NAME": _AUTHOR_NAME,
+                "GIT_AUTHOR_EMAIL": _AUTHOR_EMAIL,
+                "GIT_COMMITTER_NAME": _AUTHOR_NAME,
+                "GIT_COMMITTER_EMAIL": _AUTHOR_EMAIL,
                 "GIT_TERMINAL_PROMPT": "0",
             }
         )
@@ -216,7 +220,7 @@ class LocalGitWorkspace:
             raise PipelineStall(f"git {' '.join(args[:2])} failed: {detail}")
         return result
 
-    async def prepare(self, admission: Admission) -> WorkspaceState:
+    async def prepare(self, admission: Admission) -> None:
         if self._root.exists() and any(self._root.iterdir()):
             raise PipelineStall(f"workspace root is not empty: {self._root}")
         self._root.parent.mkdir(parents=True, exist_ok=True)
@@ -243,13 +247,12 @@ class LocalGitWorkspace:
             await self._git(
                 "checkout", "-B", admission.branch, f"origin/{admission.base_branch}"
             )
-        return WorkspaceState(head_sha=await self.head_sha())
 
-    async def list_files(self, *, limit: int = 500) -> list[str]:
+    async def list_files(self) -> list[str]:
         # shortcut: planner sees first 500 tracked files; upgrade to a
         # tree summary when a repo outgrows it.
         result = await self._git("ls-files")
-        return result.stdout.splitlines()[:limit]
+        return result.stdout.splitlines()[:500]
 
     async def apply_export(self, archive: bytes) -> list[str]:
         def apply() -> None:
@@ -337,14 +340,16 @@ class LocalGitWorkspace:
             "push", "origin", f"HEAD:refs/heads/{branch}", network=True
         )
 
-    async def diff(self, base_branch: str, *, max_chars: int) -> str:
+    async def diff(
+        self, base_branch: str, *, max_chars: int
+    ) -> tuple[str, bool]:
         result = await self._git(
             "diff", "--find-renames", f"origin/{base_branch}...HEAD"
         )
         text = result.stdout
         if len(text) > max_chars:
-            return text[:max_chars] + "\n[diff truncated by pipeline]\n"
-        return text
+            return text[:max_chars], True
+        return text, False
 
     async def head_sha(self) -> str:
         return (await self._git("rev-parse", "HEAD")).stdout.strip()
@@ -604,9 +609,8 @@ class Pipeline:
             prompt = (
                 f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
                 f"Plan:\n{state.plan.model_dump_json(indent=2)}\n\n"
-                "Implement only files_touched. End the summary with skipped / "
-                "not checked plus risk, and mark any shortcut as "
-                "`shortcut: <limit>, <when to upgrade>`."
+                "Implement only files_touched. Follow ponytail.md exactly "
+                "as included in your instructions."
             )
             if findings:
                 prompt += "\n\nRepair findings:\n" + "\n".join(findings)
@@ -675,7 +679,7 @@ class Pipeline:
             return await session.run_tests(
                 self.config.test_command,
                 timeout=min(
-                    self.config.test_timeout_seconds, self._remaining(state)
+                    _TEST_TIMEOUT_SECONDS, self._remaining(state)
                 ),
             )
         finally:
@@ -686,10 +690,10 @@ class Pipeline:
     ) -> Verdict:
         await self.gate.check_admission()
         assert state.issue is not None
-        diff = await workspace.diff(
-            state.admission.base_branch, max_chars=DIFF_MAX_CHARS
+        diff, truncated = await workspace.diff(
+            state.admission.base_branch, max_chars=_DIFF_MAX_CHARS
         )
-        if "[diff truncated by pipeline]" in diff:
+        if truncated:
             raise PipelineStall(
                 "diff exceeds reviewer cap; refusing approval on a partial diff"
             )
@@ -822,16 +826,25 @@ class Pipeline:
     ) -> TaskOutcome:
         cost_by_role: dict[str, Decimal] = {}
         total = Decimal(0)
+        cost_unknown = False
         try:
             report = await self.gate.cost_report(state.admission.admission_id)
             admission_cost = report.by_admission.get(state.admission.admission_id)
-            if admission_cost is not None:
+            if admission_cost is None:
+                cost_unknown = True
+                state.findings = [
+                    *state.findings,
+                    "cost unknown: no ledger entry for this admission; "
+                    "total_cost_usd is not evidence of zero spend",
+                ]
+            else:
                 cost_by_role = {
                     role: bucket.usd
                     for role, bucket in sorted(admission_cost.by_role.items())
                 }
                 total = admission_cost.usd
         except Exception as exc:
+            cost_unknown = True
             state.findings = [
                 *state.findings,
                 f"cost unknown: cost report unavailable "
@@ -850,6 +863,7 @@ class Pipeline:
             tree_sha=state.tree_sha,
             tested_tree_sha=state.tested_tree_sha,
             cost_by_role=cost_by_role,
+            cost_unknown=cost_unknown,
             total_cost_usd=total,
             findings=state.findings,
             stall_reason=stall_reason,
@@ -858,7 +872,7 @@ class Pipeline:
         )
 
     def _remaining(self, state: _State) -> float:
-        remaining = self.config.task_timeout_seconds - (
+        remaining = _TASK_TIMEOUT_SECONDS - (
             time.monotonic() - state.started
         )
         if remaining <= 0:

@@ -1,5 +1,6 @@
 """Pipeline core tests: fake models, GitHub, workspace, sandbox. No spend."""
 
+import hashlib
 from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -19,7 +21,7 @@ from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
 from varsity.gate import SpendGate
 from varsity.github import Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
-from varsity.pipeline import Pipeline, PipelineConfig, SuiteResult, WorkspaceState
+from varsity.pipeline import Pipeline, PipelineConfig, SuiteResult, is_protected_path
 from varsity.prices import PriceTable
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_rpc import RpcRequest, RpcResponse
@@ -74,12 +76,11 @@ class FakeWorkspace:
     def root(self) -> Path:
         return self._root
 
-    async def prepare(self, admission: Admission) -> WorkspaceState:
+    async def prepare(self, admission: Admission) -> None:
         self.events.append("prepare")
-        return WorkspaceState(head_sha=self.head)
 
-    async def list_files(self, *, limit: int = 500) -> list[str]:
-        return ["varsity/x.py", "ponytail.md"][:limit]
+    async def list_files(self) -> list[str]:
+        return ["varsity/x.py", "ponytail.md"]
 
     async def apply_export(self, archive: bytes) -> list[str]:
         self.events.append("apply")
@@ -98,9 +99,11 @@ class FakeWorkspace:
     async def push(self, branch: str) -> None:
         self.events.append("push")
 
-    async def diff(self, base_branch: str, *, max_chars: int) -> str:
+    async def diff(
+        self, base_branch: str, *, max_chars: int
+    ) -> tuple[str, bool]:
         self.events.append("diff")
-        return "diff --git a/varsity/x.py b/varsity/x.py\n+small\n"
+        return "diff --git a/varsity/x.py b/varsity/x.py\n+small\n", False
 
     async def head_sha(self) -> str:
         return self.head
@@ -375,7 +378,6 @@ async def test_tested_tree_gate_refuses_changed_tree(tmp_path: Path) -> None:
 
 
 def test_ponytail_vendored_and_in_role_instructions() -> None:
-    import hashlib
 
     root = Path(__file__).resolve().parents[1]
     raw = (root / "ponytail.md").read_bytes()
@@ -403,22 +405,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     reviewer_instructions = cast(str, agents.reviewer._instructions[0].instruction)  # noqa: SLF001
     planner_instructions = cast(str, agents.planner._instructions[0].instruction)  # noqa: SLF001
     auditor_instructions = cast(str, agents.auditor._instructions[0].instruction)  # noqa: SLF001
-    for phrase in [
-        "Does it need to exist?",
-        "Reuse the codebase.",
-        "Stdlib / native platform.",
-        "Installed dep.",
-        "One line.",
-        "Minimum that works.",
-        "Trust-boundary validation",
-        "Data-loss handling",
-        "Accessibility",
-        "No abstraction, config, or boilerplate",
-        "shortcut: <limit>, <when to upgrade>",
-        "What was skipped / not checked, plus the risk.",
-        "without Reviewer sign-off there is no merge",
-    ]:
-        assert phrase in builder_instructions
     assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
     # Verbatim in every role, not substance, not a reference.
     assert text in builder_instructions
@@ -428,7 +414,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
 
 
 def test_protected_paths_at_any_depth() -> None:
-    from varsity.pipeline import is_protected_path
 
     for path in [
         ".env",
@@ -438,6 +423,10 @@ def test_protected_paths_at_any_depth() -> None:
         "sub/.git/config",
         "a/secrets/key.txt",
         ".github/workflows/ci.yml",
+        ".github/workflows",
+        "sub/.github/workflows",
+        "sub/.github/workflows/ci.yml",
+        "sub/.envrc",
         "x/y.pem",
     ]:
         assert is_protected_path(path), path
@@ -446,10 +435,6 @@ def test_protected_paths_at_any_depth() -> None:
 
 
 def test_admission_refuses_base_or_protected_task_branch() -> None:
-    import pytest
-    from pydantic import ValidationError
-
-    from varsity.models import Admission
 
     for branch in ["main", "master", "HEAD"]:
         with pytest.raises(ValidationError):
@@ -467,3 +452,11 @@ def test_admission_refuses_base_or_protected_task_branch() -> None:
             base_branch="develop",
             task_branch="develop",
         )
+    for branch in ["-x", "a..b", "a b", "a:b", "a~b", ".hidden", "x.lock"]:
+        with pytest.raises(ValidationError):
+            Admission(
+                admission_id="a",
+                repo="o/r",
+                issue_number=1,
+                task_branch=branch,
+            )

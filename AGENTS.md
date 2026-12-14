@@ -10,9 +10,9 @@ it exactly as written. Reference it; do not paraphrase it, summarize
 it, or work from its "substance" — reinterpretation weakens it, and
 this repo is the crew itself, where the best code has to live.
 
-Briefs to coding subagents carry ponytail verbatim (the full text, or
-this file plus instruction to read `ponytail.md` before writing code)
-— never the label alone.
+Briefs to coding subagents carry ponytail verbatim, copied from
+`ponytail.md` at brief-writing time — never from memory, never the
+label alone, never its "substance" paraphrased.
 
 ## Repo rules
 

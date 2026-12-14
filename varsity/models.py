@@ -58,6 +58,16 @@ class Admission(_Contract):
 
     @model_validator(mode="after")
     def _task_branch_never_base_or_protected(self) -> "Admission":
+        branch = self.branch
+        if (
+            branch.startswith(("-", ".", "/"))
+            or branch.endswith(("/", ".", ".lock"))
+            or ".." in branch
+            or "@{" in branch
+            or any(c in branch for c in " ~^:?*[\\")
+            or any(ord(c) < 32 for c in branch)
+        ):
+            raise ValueError(f"task branch {branch!r} is not a valid git ref")
         # The pipeline pushes HEAD:refs/heads/{branch}; an admission
         # naming the base branch would bypass PR, review, and fence.
         if self.branch == self.base_branch or self.branch in {
@@ -196,6 +206,7 @@ class TaskOutcome(_Contract):
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
     cost_by_role: dict[str, Decimal] = Field(default_factory=dict)
+    cost_unknown: bool = False
     total_cost_usd: Decimal = Decimal(0)
     findings: list[str] = Field(default_factory=list)
     stall_reason: str | None = None

@@ -1,5 +1,7 @@
 """Entrypoint shells: fail loud unconfigured, never fake success."""
 
+from collections.abc import Mapping
+
 import pytest
 
 from varsity.entrypoints import (
@@ -9,6 +11,7 @@ from varsity.entrypoints import (
     sandbox_main,
     task_main,
 )
+from varsity.github import GitHubAppConfig, GitHubConfigError
 
 _PEM = "-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n"
 
@@ -30,7 +33,11 @@ def test_receiver_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) ->
 
 def test_task_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> None:
     assert task_main({}) == 2
-    assert "FOUNDRY_ENDPOINT" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "FOUNDRY_ENDPOINT" in err
+    assert "VARSITY_MAILBOX_BLOB_URL" in err
+    assert "VARSITY_MAILBOX_CONTAINER" in err
+    assert "VARSITY_TASK_JOB_NAME" in err
 
 
 def test_configured_stub_still_refuses(capsys: pytest.CaptureFixture[str]) -> None:
@@ -41,7 +48,17 @@ def test_configured_stub_still_refuses(capsys: pytest.CaptureFixture[str]) -> No
     assert "not implemented" in capsys.readouterr().err
 
 
-def test_non_numeric_app_id_rejected_without_echoing_pem(capsys: pytest.CaptureFixture[str]) -> None:
+def test_github_identity_validation_delegates_without_echoing_pem(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # varsity.github owns identity validation (positive numeric IDs,
+    # PEM shape); the entrypoint only turns its refusal into exit 2.
+    def reject(values: Mapping[str, str]) -> None:
+        raise GitHubConfigError(
+            "VARSITY_GITHUB_APP_ID must be a positive numeric ID"
+        )
+
+    monkeypatch.setattr(GitHubAppConfig, "from_env", reject)
     env = _configured(RECEIVER_REQUIRED_ENV)
     env["VARSITY_GITHUB_APP_ID"] = "not-a-number"
     assert receiver_main(env) == 2

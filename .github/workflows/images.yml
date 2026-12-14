@@ -1,7 +1,7 @@
 name: images
 
-# Build every role target on PRs (fork PRs included: build only,
-# no push, no secrets, read-only token). Publish crew + sandbox
+# Build and run every published target on PRs (fork PRs included:
+# build/run only, no push, no secrets, read-only token). Publish crew + sandbox
 # images to GHCR on push to main, tagged by commit SHA only —
 # never :latest, because an unchanged image string mints no new
 # Container Apps revision. pull_request, never
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [runtime, receiver, task, sandbox]
+        target: [runtime, sandbox]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/build-push-action@v6
@@ -33,7 +33,33 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: false
+          load: true
           provenance: false
+          tags: varsity-${{ matrix.target }}:ci
+      # Built is not wired: run the image default and require the
+      # honest refusal. This is the check that would have caught
+      # the sandbox CMD pointing at a module with no __main__.
+      - name: Run image default (must refuse, exit 2)
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: varsity-${{ matrix.target }}:ci
+        run: |
+          set +e
+          if [ "$TARGET" = sandbox ]; then
+            output="$(docker run --rm -e GITHUB_TOKEN=placeholder "$IMAGE" 2>&1)"
+            expected='refusing to run with secret-looking environment'
+          else
+            output="$(docker run --rm "$IMAGE" 2>&1)"
+            expected='missing required environment'
+          fi
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          test "$status" -eq 2
+          case "$output" in
+            *"$expected"*) ;;
+            *) echo "expected refusal containing: $expected" >&2; exit 1 ;;
+          esac
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

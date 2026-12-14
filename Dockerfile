@@ -1,13 +1,13 @@
-# Agent Crew Varsity images — one codebase, role targets.
+# Agent Crew Varsity images — one codebase, two published targets.
 #
-#   runtime   crew image: receiver + task share it; the bicep
-#             template picks the role argv explicitly
-#             (python -m varsity.receiver / varsity.task).
-#   receiver  runtime + receiver CMD (local/manual runs).
-#   task      runtime + task CMD (local/manual runs).
-#   sandbox   runtime + builder toolchain. The sandbox job gets
-#             NO identity and NO secrets (spike #3); this image
-#             contains code and tools only, no credentials.
+#   runtime  crew image: receiver + task share it; the bicep
+#            template picks the role argv explicitly
+#            (python -m varsity.receiver / varsity.task).
+#   sandbox  runtime plus this repo's locked dev toolchain
+#            (pytest/mypy) for the builder shell and test gate.
+#            The sandbox job gets NO identity and NO secrets
+#            (spike #3); this image contains code and tools only,
+#            no credentials.
 #
 # Published to GHCR by .github/workflows/images.yml on push to
 # main, tagged by commit SHA only (never :latest — an unchanged
@@ -15,7 +15,8 @@
 # must be public: no registry credentials are wired in bicep.
 #
 # uv is pinned to the version that generated uv.lock locally;
-# dependencies install frozen from the lockfile, no dev group.
+# dependencies install frozen from the lockfile. Runtime excludes
+# the dev group; sandbox includes it for builder/test tooling.
 
 FROM python:3.12-slim AS base
 
@@ -50,16 +51,19 @@ USER varsity
 # refuses. Bicep always sets the role argv explicitly.
 CMD ["python", "-m", "varsity.task"]
 
-FROM runtime AS receiver
-CMD ["python", "-m", "varsity.receiver"]
-
-FROM runtime AS task
-CMD ["python", "-m", "varsity.task"]
-
 FROM runtime AS sandbox
-# Builder shell environment. The job template defaults to
-# `false`; wave-2 pipeline code starts executions with an
+
+# shortcut: toolchain is this repo's locked dev group plus git;
+# arbitrary target repos may need tools not in this image, upgrade
+# when the pipeline supports per-repo toolchain images or pinned
+# installs. The pipeline test gate defaults to `uv run pytest -q`,
+# so pytest/mypy must be present rather than merely claimed.
+RUN uv sync --frozen \
+    && chown -R varsity:varsity /app /home/varsity
+
+# Image default is the boundary shell, not the backend module:
+# secret-looking env is refused before any worker code runs. The
+# job template defaults to `false`; production executions use an
 # explicit command override validated by
-# varsity.isolation.validate_sandbox_spec. This CMD is only for
-# manual/local runs and is an honest stub.
-CMD ["python", "-m", "varsity.sandbox"]
+# varsity.isolation.validate_sandbox_spec.
+CMD ["varsity-sandbox"]

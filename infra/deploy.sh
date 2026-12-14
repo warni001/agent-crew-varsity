@@ -110,14 +110,17 @@ for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_AST
 done
 
 # GitHub App IDs are owner-supplied (docs/github-app-setup.md),
-# not secrets. Reject non-numeric values before any side effect;
+# not secrets. Reject non-numeric or zero values before any side
+# effect, matching varsity.github's positive-ID contract;
 # warn when absent — infra can land, but the entrypoints fail
 # loud unconfigured and no installation token can be minted.
 for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
   _value="$(printenv "$_var" 2>/dev/null || true)"
   case "$_value" in
     '') echo "warning: $_var not set; export it after creating/installing the GitHub App (docs/github-app-setup.md)." >&2 ;;
-    *[!0-9]*) echo "error: $_var must be a numeric GitHub ID." >&2; exit 1 ;;
+    *[!0-9]*) echo "error: $_var must be a positive numeric GitHub ID." >&2; exit 1 ;;
+    *[!0]*) ;; # digits with a nonzero digit: positive
+    *) echo "error: $_var must be a positive numeric GitHub ID." >&2; exit 1 ;;
   esac
 done
 unset _var _value
@@ -229,6 +232,10 @@ ensure_github_app_pem() {
       echo "error: VARSITY_GITHUB_APP_PEM_FILE does not name a readable file; nothing was stored." >&2
       exit 1
     fi
+    # shortcut: marker check only, not a PEM parse; upgrade when
+    # deploy validates the key with openssl/runtime validator
+    # before storing it. Runtime minting still fails loud on a
+    # malformed key, but only after the secret is stored.
     if ! grep -q "PRIVATE KEY-----" "$VARSITY_GITHUB_APP_PEM_FILE"; then
       echo "error: VARSITY_GITHUB_APP_PEM_FILE does not look like a PEM private key; nothing was stored." >&2
       exit 1

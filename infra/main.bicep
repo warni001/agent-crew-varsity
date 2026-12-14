@@ -403,20 +403,6 @@ var sharedEnv = [
     value: spendTableUrl
   }
   {
-    // Sandbox mailbox location (not secret). Wave 2 builds
-    // BlobServiceClient(VARSITY_MAILBOX_BLOB_URL, task-identity
-    // credential) and passes VARSITY_MAILBOX_CONTAINER to
-    // BlobMailbox.create. Names only: the receiver carries them
-    // but has no mailbox role assignment — admission never
-    // touches the mailbox; only the task identity does.
-    name: 'VARSITY_MAILBOX_BLOB_URL'
-    value: mailboxStorage.properties.primaryEndpoints.blob
-  }
-  {
-    name: 'VARSITY_MAILBOX_CONTAINER'
-    value: mailboxContainerName
-  }
-  {
     name: 'FOUNDRY_ENDPOINT'
     value: foundry.properties.endpoint
   }
@@ -609,6 +595,18 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               // static GITHUB_TOKEN/GH_TOKEN is wired anywhere.
               name: 'VARSITY_GITHUB_APP_PRIVATE_KEY'
               secretRef: 'githubapppem'
+            }
+            {
+              // Sandbox mailbox location (not secret), task only:
+              // BlobMailbox.create runs as the task identity. The
+              // receiver must never touch the mailbox, so these
+              // names are not in sharedEnv.
+              name: 'VARSITY_MAILBOX_BLOB_URL'
+              value: mailboxStorage.properties.primaryEndpoints.blob
+            }
+            {
+              name: 'VARSITY_MAILBOX_CONTAINER'
+              value: mailboxContainerName
             }
             {
               name: 'AZURE_CLIENT_ID'

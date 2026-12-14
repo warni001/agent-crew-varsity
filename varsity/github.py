@@ -152,7 +152,11 @@ class GitHubAppConfig:
             raise GitHubConfigError(
                 "VARSITY_GITHUB_APP_ID must be a positive integer"
             )
-        if self.installation_id <= 0:
+        if (
+            isinstance(self.installation_id, bool)
+            or not isinstance(self.installation_id, int)
+            or self.installation_id <= 0
+        ):
             raise GitHubConfigError(
                 "VARSITY_GITHUB_INSTALLATION_ID must be a positive integer"
             )
@@ -196,9 +200,9 @@ class GitHubAppConfig:
 
 
 def _is_positive_int(raw: str) -> bool:
-    # str.isdigit rejects signs, underscores, and whitespace that
-    # int() would otherwise accept ("+7", "7_0", " 7").
-    return raw.isdigit() and int(raw) > 0
+    # ASCII digits only: str.isdigit also accepts non-ASCII digits
+    # (e.g. Arabic-Indic), and int() accepts "+7", "7_0", " 7".
+    return raw.isascii() and raw.isdigit() and int(raw) > 0
 
 
 @dataclass(frozen=True)
@@ -797,6 +801,8 @@ class GitHubClient:
             context=f"label {repo}#{number}",
         )
         payload = response.json()
+        if not isinstance(payload, list):
+            raise GitHubError(f"label {repo}#{number}: expected a list response")
         return [str(item["name"]) for item in payload]
 
     async def remove_label(self, repo: str, number: int, label: str) -> None:
@@ -875,6 +881,10 @@ class GitHubClient:
             context=f"list PRs {repo} head={head_branch}",
         )
         payload = response.json()
+        if not isinstance(payload, list):
+            raise GitHubError(
+                f"list PRs {repo} head={head_branch}: expected a list response"
+            )
         if len(payload) >= 100:
             # Full page: an exact-head match could sit on page 2.
             # Raise rather than report "no PR" from a subset.

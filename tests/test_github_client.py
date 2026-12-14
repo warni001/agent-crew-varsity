@@ -180,6 +180,13 @@ def test_config_rejects_non_positive_ids_and_bad_pem() -> None:
         GitHubAppConfig(app_id="0", installation_id=7, private_key_pem=PEM)
     with pytest.raises(GitHubConfigError, match="positive integer"):
         GitHubAppConfig(app_id="12345", installation_id=0, private_key_pem=PEM)
+    # Non-ASCII digits and bool are not positive integers here.
+    with pytest.raises(GitHubConfigError, match="positive integer"):
+        GitHubAppConfig(app_id="\u0667", installation_id=7, private_key_pem=PEM)
+    with pytest.raises(GitHubConfigError, match="positive integer"):
+        GitHubAppConfig(
+            app_id="12345", installation_id=True, private_key_pem=PEM
+        )
 
 
 async def test_encrypted_pem_is_typed_config_error() -> None:

@@ -900,3 +900,22 @@ class TestRemoteSandboxBackendConformance(WorkspaceBackendSuite):
             "mailbox RPC has no cancel channel; cancelling abandons "
             "polling while the worker command runs to its timeout"
         )
+
+    async def test_permission_denied_uses_builtin_error(  # type: ignore[override]
+        self, backend: RemoteSandboxBackend
+    ) -> None:
+        # Upstream chmods the backend path through the shell; file
+        # paths here are virtual (/workspace/...) and do not exist on
+        # the worker filesystem. Relative paths are the shared
+        # namespace, so chmod relative, then assert the same contract:
+        # reading an unreadable file raises builtin PermissionError.
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses filesystem permissions")
+        await backend.write_bytes("/workspace/unreadable", b"data")
+        result = await backend.run(["chmod", "000", "unreadable"])
+        assert result.exit_code == 0
+        try:
+            with pytest.raises(PermissionError):
+                await backend.read_bytes("/workspace/unreadable")
+        finally:
+            await backend.run(["chmod", "644", "unreadable"])

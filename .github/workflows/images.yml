@@ -46,15 +46,16 @@ jobs:
         run: |
           set +e
           if [ "$TARGET" = sandbox ]; then
-            output="$(docker run --rm -e GITHUB_TOKEN=placeholder "$IMAGE" 2>&1)"
             expected='refusing to run with secret-looking environment'
+            output="$(docker run --rm -e GITHUB_TOKEN=placeholder "$IMAGE" 2>&1)"
           else
-            output="$(docker run --rm "$IMAGE" 2>&1)"
             expected='missing required environment'
+            output="$(docker run --rm "$IMAGE" 2>&1)"
           fi
           status=$?
           set -e
           printf '%s\n' "$output"
+          echo "image exit status: $status"
           test "$status" -eq 2
           case "$output" in
             *"$expected"*) ;;

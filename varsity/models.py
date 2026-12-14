@@ -1,7 +1,20 @@
-"""Typed identities carried through every role run of one admission."""
+"""Typed identities and pipeline contracts.
+
+Only data later code acts on is typed (FEATURE-MAP.md section
+2.1.1).  Judgement stays prose: a plan's approach, a builder's
+summary, and review findings are read by humans/models, not parsed
+for control flow.  The exceptions are deliberate and narrow:
+planned paths (staging/protected-path boundary), acceptance
+criteria (reviewer input), verdict approval/fault target (routing),
+and the task outcome settlement consumes.
+"""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
+from pathlib import PurePosixPath
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Role(StrEnum):
@@ -24,3 +37,152 @@ class AdmissionDeps:
 
     admission_id: str
     role: Role
+
+
+class _Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Admission(_Contract):
+    """One admitted unit of work. Slice C mints this; pipeline consumes it."""
+
+    admission_id: str = Field(min_length=1)
+    repo: str = Field(pattern=r"^[^/\s]+/[^/\s]+$")
+    issue_number: int = Field(gt=0)
+    base_branch: str = Field(default="main", min_length=1)
+    task_branch: str | None = Field(default=None, min_length=1)
+
+    @property
+    def branch(self) -> str:
+        return self.task_branch or f"crew/task-{self.issue_number}"
+
+
+class ChangeKind(StrEnum):
+    CREATE = "create"
+    MODIFY = "modify"
+    DELETE = "delete"
+
+
+class FileChange(_Contract):
+    """A path the pipeline may stage. This is a scope boundary."""
+
+    path: str
+    change_kind: ChangeKind
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if (
+            not value
+            or path.is_absolute()
+            or ".." in path.parts
+            or value != path.as_posix()
+        ):
+            raise ValueError("path must be a normalized relative POSIX path")
+        return value
+
+
+class Scenario(_Contract):
+    """Structured text for the reviewer; no gate predicates."""
+
+    given: str
+    when: str
+    then: str
+
+
+class Plan(_Contract):
+    files_touched: list[FileChange] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(min_length=1)
+    scenarios: list[Scenario] = Field(default_factory=list)
+    approach: str = ""
+
+    @field_validator("acceptance_criteria")
+    @classmethod
+    def _criteria_non_blank(cls, value: list[str]) -> list[str]:
+        if any(not item.strip() for item in value):
+            raise ValueError("acceptance criteria must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _unique_paths(self) -> "Plan":
+        paths = [change.path for change in self.files_touched]
+        if len(paths) != len(set(paths)):
+            raise ValueError("files_touched paths must be unique")
+        return self
+
+
+class BuildReport(_Contract):
+    """Builder prose. Actual changed paths come from git, never this."""
+
+    summary: str = ""
+
+
+class FaultTarget(StrEnum):
+    NONE = "none"
+    PLAN = "plan"
+    BUILD = "build"
+
+
+class Verdict(_Contract):
+    approved: bool
+    findings: list[str] = Field(default_factory=list)
+    fault_target: FaultTarget = FaultTarget.NONE
+
+    @model_validator(mode="after")
+    def _consistent_route(self) -> "Verdict":
+        if self.approved and self.fault_target is not FaultTarget.NONE:
+            raise ValueError("an approved verdict must have fault_target=none")
+        if not self.approved and self.fault_target is FaultTarget.NONE:
+            raise ValueError("a rejected verdict must route to plan or build")
+        return self
+
+
+class PrescriptionTarget(StrEnum):
+    TEST = "test"
+    PLAN = "plan"
+    IMPLEMENTATION = "implementation"
+
+
+class Prescription(_Contract):
+    """Auditor prescription; the agent output itself may be None."""
+
+    target: PrescriptionTarget
+    rationale: str
+    prescribed_change: str
+
+
+class TaskStatus(StrEnum):
+    ARMED = "armed"
+    MERGED = "merged"
+    ALREADY_MERGED = "already_merged"
+    CLOSED_UNMERGED = "closed_unmerged"
+    STALLED = "stalled"
+    REFUSED = "refused"
+
+
+class TaskOutcome(_Contract):
+    """Settlement input. Armed and merged are never conflated.
+
+    ``cost_by_role`` values are exact, unrounded Decimal USD from
+    the spend ledger. ``stall_reason`` is set for stalled/refused
+    outcomes and for already-merged, where settlement must surface
+    the irreversible race loudly rather than treating it as a win.
+    """
+
+    status: TaskStatus
+    admission_id: str
+    repo: str
+    issue_number: int
+    task_branch: str
+    pr_number: int | None = None
+    pr_url: str | None = None
+    head_sha: str | None = None
+    tree_sha: str | None = None
+    tested_tree_sha: str | None = None
+    cost_by_role: dict[str, Decimal] = Field(default_factory=dict)
+    total_cost_usd: Decimal = Decimal(0)
+    findings: list[str] = Field(default_factory=list)
+    stall_reason: str | None = None
+    prescription: Prescription | None = None
+    fence_state: str | None = None

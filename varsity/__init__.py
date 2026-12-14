@@ -19,7 +19,20 @@ from varsity.ledger import (
     SpendEvent,
     SpendLedger,
 )
-from varsity.models import AdmissionDeps, Role
+from varsity.agents import AgentConfig, RoleAgents, build_role_agents
+from varsity.models import (
+    Admission,
+    AdmissionDeps,
+    BuildReport,
+    FaultTarget,
+    Plan,
+    Prescription,
+    Role,
+    TaskOutcome,
+    TaskStatus,
+    Verdict,
+)
+from varsity.pipeline import Pipeline, PipelineConfig, run_task
 from varsity.prices import PriceTable
 from varsity.sandbox import (
     BlobMailbox,
@@ -32,6 +45,20 @@ from varsity.sandbox import (
 )
 
 __all__ = [
+    "run_task",
+    "build_role_agents",
+    "Verdict",
+    "TaskStatus",
+    "TaskOutcome",
+    "RoleAgents",
+    "Prescription",
+    "Plan",
+    "PipelineConfig",
+    "Pipeline",
+    "FaultTarget",
+    "BuildReport",
+    "AgentConfig",
+    "Admission",
     "AdmissionDeps",
     "AdmissionRefusedError",
     "AzureTableFenceStore",

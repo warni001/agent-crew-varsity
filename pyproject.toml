@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "pydantic-ai==2.81.0",
     "pydantic-ai-harness==0.81.0",
+    # Coder capability runtime requirement (harness coder extra also pulls Pillow/ripgrep; not needed).
+    "json-repair==0.64.10",
     # <9.2: pydantic-ai 2.81.0's google extra caps tenacity below 9.2.
     "tenacity==9.1.4",
     "azure-data-tables==12.7.0",

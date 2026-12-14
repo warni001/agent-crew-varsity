@@ -1,0 +1,414 @@
+"""Pipeline core tests: fake models, GitHub, workspace, sandbox. No spend."""
+
+from collections import deque
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
+
+from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
+from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
+from varsity.gate import SpendGate
+from varsity.github import Issue, PullRequest
+from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
+from varsity.pipeline import Pipeline, PipelineConfig, SuiteResult, WorkspaceState
+from varsity.prices import PriceTable
+from varsity.sandbox import RemoteSandboxBackend
+from varsity.sandbox_rpc import RpcRequest, RpcResponse
+
+PLAN = {
+    "files_touched": [{"path": "varsity/x.py", "change_kind": "modify"}],
+    "acceptance_criteria": ["x works"],
+    "scenarios": [{"given": "g", "when": "w", "then": "t"}],
+    "approach": "smallest change",
+}
+APPROVE = {"approved": True, "findings": [], "fault_target": "none"}
+
+
+def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate) -> Agent[Any, Any]:
+    queue = deque(outputs)
+
+    async def fake(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(role)
+        args = queue.popleft()
+        tool = info.output_tools[-1] if args is None else info.output_tools[0]
+        if args is None:
+            args = {"response": None}
+        return ModelResponse(
+            parts=[ToolCallPart(tool.name, args)],
+            usage=RequestUsage(input_tokens=1000, output_tokens=100),
+            model_name="gpt-6-2-sol",
+        )
+
+    return Agent(
+        FunctionModel(fake, model_name="gpt-6-2-sol"),
+        deps_type=AdmissionDeps,
+        output_type=output_type,
+        capabilities=[gate.capability()],
+    )
+
+
+class FakeTransport:
+    async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+        raise AssertionError("builder fake model must not call sandbox tools")
+
+
+class FakeWorkspace:
+    def __init__(self, root: Path, events: list[str]) -> None:
+        self._root = root
+        self.events = events
+        self.head = "head1"
+        self.tree = "tree1"
+        self.tree_sequence: deque[str] = deque()
+        self.changed = ["varsity/x.py"]
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    async def prepare(self, admission: Admission) -> WorkspaceState:
+        self.events.append("prepare")
+        return WorkspaceState(branch_existed=False, head_sha=self.head)
+
+    async def list_files(self, *, limit: int = 500) -> list[str]:
+        return ["varsity/x.py", "ponytail.md"][:limit]
+
+    async def apply_export(self, archive: bytes) -> list[str]:
+        self.events.append("apply")
+        return list(self.changed)
+
+    async def commit(self, paths: Sequence[str], message: str) -> str:
+        self.events.append(f"commit:{','.join(paths)}")
+        self.head = f"head{len(self.events)}"
+        self.tree = f"tree{len(self.events)}"
+        return self.head
+
+    async def sync_base(self, base_branch: str) -> str:
+        self.events.append("sync")
+        return self.head
+
+    async def push(self, branch: str) -> None:
+        self.events.append("push")
+
+    async def diff(self, base_branch: str, *, max_chars: int) -> str:
+        self.events.append("diff")
+        return "diff --git a/varsity/x.py b/varsity/x.py\n+small\n"
+
+    async def head_sha(self) -> str:
+        return self.head
+
+    async def tree_sha(self) -> str:
+        if self.tree_sequence:
+            self.tree = self.tree_sequence.popleft()
+        return self.tree
+
+    async def close(self) -> None:
+        self.events.append("workspace-close")
+
+
+class FakeSandbox:
+    def __init__(self, events: list[str], results: deque[SuiteResult]) -> None:
+        self.events = events
+        self.results = results
+        self._backend = RemoteSandboxBackend(FakeTransport(), execution_id="fake")
+
+    @property
+    def backend(self) -> RemoteSandboxBackend:
+        return self._backend
+
+    async def export_tree(self) -> bytes:
+        self.events.append("export")
+        return b"archive"
+
+    async def run_tests(self, command: Sequence[str], *, timeout: float) -> SuiteResult:
+        self.events.append("test")
+        return self.results.popleft()
+
+    async def close(self) -> None:
+        self.events.append("sandbox-close")
+
+
+class FakeGitHub:
+    def __init__(self, events: list[str], workspace: FakeWorkspace, *, existing_pr: bool = False) -> None:
+        self.events = events
+        self.workspace = workspace
+        self.pr = self._make_pr() if existing_pr else None
+        self.armed = False
+        self.merged = False
+
+    def _make_pr(self) -> PullRequest:
+        return PullRequest.model_validate(
+            {
+                "number": 7,
+                "title": "x",
+                "state": "open",
+                "node_id": "PR_7",
+                "html_url": "https://github.com/o/r/pull/7",
+                "head": {"ref": "crew/task-1", "sha": self.workspace.head},
+                "base": {"ref": "main", "sha": "base"},
+            }
+        )
+
+    async def get_issue(self, repo: str, number: int) -> Issue:
+        return Issue(
+            number=number,
+            title="Fix x",
+            body="Make x work",
+            state="open",
+            labels=["crew-task"],
+            html_url="https://github.com/o/r/issues/1",
+            updated_at=datetime.now(UTC),
+        )
+
+    async def list_pull_requests_by_head(
+        self, repo: str, head_branch: str, *, state: str = "open"
+    ) -> list[PullRequest]:
+        return [self.pr] if self.pr else []
+
+    async def create_pull_request(
+        self, repo: str, *, title: str, head: str, base: str, body: str
+    ) -> PullRequest:
+        self.events.append("create-pr")
+        self.pr = self._make_pr()
+        return self.pr
+
+    async def read_pull_request(self, repo: str, number: int) -> PullRequest:
+        assert self.pr is not None
+        # Head moves with the fake workspace after commits.
+        return self.pr.model_copy(
+            update={"head": self.pr.head.model_copy(update={"sha": self.workspace.head})}
+        )
+
+    async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState:
+        return PullRequestState(
+            merged=self.merged,
+            closed=False,
+            auto_merge_armed=self.armed,
+            head_sha=self.workspace.head,
+        )
+
+    async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None:
+        self.events.append("arm")
+        self.armed = True
+
+    async def disarm_auto_merge(self, repo: str, pr_number: int) -> None:
+        self.armed = False
+
+    async def installation_token(self) -> str:
+        return "fake-token"
+
+
+def make_pipeline(
+    tmp_path: Path,
+    *,
+    plans: list[Any] | None = None,
+    verdicts: list[Any] | None = None,
+    tests: list[SuiteResult] | None = None,
+    existing_pr: bool = False,
+    gate: SpendGate | None = None,
+) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
+    events: list[str] = []
+    calls: list[str] = []
+    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    workspace = FakeWorkspace(tmp_path, events)
+    github = FakeGitHub(events, workspace, existing_pr=existing_pr)
+    results = deque(tests or [SuiteResult(exit_code=0, output="ok")])
+    agents = RoleAgents(
+        planner=fake_agent(Plan, plans or [PLAN], calls, "planner", gate),
+        builder=fake_agent(
+            BuildReport,
+            [{"summary": "done. Skipped: nothing. Risk: low."}] * 4,
+            calls,
+            "builder",
+            gate,
+        ),
+        reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
+        auditor=fake_agent(
+            Prescription | None,
+            [
+                {
+                    "target": "implementation",
+                    "rationale": "evidence",
+                    "prescribed_change": "fix it",
+                }
+            ],
+            calls,
+            "auditor",
+            gate,
+        ),
+    )
+
+    async def workspace_factory(admission: Admission) -> FakeWorkspace:
+        return workspace
+
+    async def sandbox_factory(root: Path, admission: Admission) -> FakeSandbox:
+        events.append("sandbox")
+        return FakeSandbox(events, results)
+
+    pipeline = Pipeline(
+        github=github,
+        gate=gate,
+        fence=KillFence(InMemoryFenceStore(), github),
+        agents=agents,
+        workspace_factory=workspace_factory,
+        sandbox_factory=sandbox_factory,
+        config=PipelineConfig(),
+    )
+    return pipeline, events, calls, workspace
+
+
+ADMISSION = Admission(admission_id="adm-1", repo="o/r", issue_number=1)
+
+
+async def test_happy_path_arms_after_sync_test_review(tmp_path: Path) -> None:
+    pipeline, events, calls, _ = make_pipeline(tmp_path)
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert outcome.pr_number == 7
+    assert outcome.tested_tree_sha == outcome.tree_sha
+    assert set(outcome.cost_by_role) == {"planner", "builder", "reviewer"}
+    assert outcome.total_cost_usd > Decimal(0)
+    assert events.index("sync") < events.index("test") < events.index("diff")
+    assert events.index("test") < events.index("arm")
+    assert calls == ["planner", "builder", "reviewer"]
+
+
+async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        plans=[PLAN, PLAN],
+        verdicts=[
+            {"approved": False, "findings": ["wrong scope"], "fault_target": "plan"},
+            APPROVE,
+        ],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert calls == ["planner", "builder", "reviewer", "planner", "builder", "reviewer"]
+
+
+async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        verdicts=[
+            {"approved": False, "findings": ["bug"], "fault_target": "build"},
+            APPROVE,
+        ],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+
+
+async def test_second_stall_stops_and_audits(tmp_path: Path) -> None:
+    reject = {"approved": False, "findings": ["still bad"], "fault_target": "build"}
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        verdicts=[reject, reject],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None and "second stall" in outcome.stall_reason
+    assert outcome.prescription is not None
+    assert calls[-1] == "auditor"
+    assert calls.count("builder") == 2
+
+
+async def test_test_gate_failure_repairs_then_passes(tmp_path: Path) -> None:
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path, tests=[SuiteResult(1, "boom"), SuiteResult(0, "ok")]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert calls == ["planner", "builder", "builder", "reviewer"]
+    assert events.count("test") == 2
+
+
+async def test_budget_refuses_before_any_model_call(tmp_path: Path) -> None:
+    store = InMemorySpendStore()
+    await store.add_many(
+        [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
+    )
+    gate = SpendGate(store, PriceTable.load_default())
+    pipeline, _, calls, _ = make_pipeline(tmp_path, gate=gate)
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.REFUSED
+    assert calls == []
+
+
+async def test_verify_only_skips_planner_and_builder(tmp_path: Path) -> None:
+    pipeline, _, calls, _ = make_pipeline(tmp_path, existing_pr=True)
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert calls == ["reviewer"]
+
+
+async def test_protected_plan_refused_before_builder(tmp_path: Path) -> None:
+    bad = dict(PLAN, files_touched=[{"path": ".github/workflows/ci.yml", "change_kind": "modify"}])
+    pipeline, _, calls, _ = make_pipeline(tmp_path, plans=[bad])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None and "protected" in outcome.stall_reason
+    assert "builder" not in calls
+
+
+async def test_tested_tree_gate_refuses_changed_tree(tmp_path: Path) -> None:
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    # tree_sha calls: after sync, review prompt state already stored;
+    # ship reads a different tree than the tested one.
+    workspace.tree_sequence = deque(["tree-tested", "tree-other"])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None and "tested-tree" in outcome.stall_reason
+    assert "arm" not in events
+
+
+def test_ponytail_vendored_and_in_role_instructions() -> None:
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "ponytail.md").read_text()
+    assert load_ponytail_text() == text  # runtime load, identity by construction
+
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    from pydantic_ai.models.test import TestModel
+
+    from pydantic_ai.models import Model
+
+    models: dict[Role, Model] = {
+        role: TestModel(call_tools=[]) for role in Role if role is not Role.DIAGNOSIS
+    }
+    agents = build_role_agents(
+        gate, AgentConfig(foundry_endpoint="https://example.invalid"), models=models
+    )
+    from typing import cast
+
+    builder_instructions = cast(str, agents.builder._instructions[0].instruction)  # noqa: SLF001
+    reviewer_instructions = cast(str, agents.reviewer._instructions[0].instruction)  # noqa: SLF001
+    for phrase in [
+        "Does it need to exist?",
+        "Reuse the codebase.",
+        "Stdlib / native platform.",
+        "Installed dep.",
+        "One line.",
+        "Minimum that works.",
+        "trust-boundary validation",
+        "data-loss handling",
+        "accessibility",
+        "No building for later",
+        "shortcut: <limit>, <when to upgrade>",
+        "What was skipped / not checked, plus the risk.",
+    ]:
+        assert phrase in builder_instructions
+    assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
+    assert text in builder_instructions  # verbatim, not substance
+    assert text in reviewer_instructions

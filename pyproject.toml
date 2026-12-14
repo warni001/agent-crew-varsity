@@ -11,10 +11,13 @@ dependencies = [
     "azure-data-tables==12.7.0",
     "azure-identity==1.27.1",
     "cryptography==51.0.1",
+    # Sandbox blob mailbox (old crew's pinned version).
+    "azure-storage-blob==12.31.1",
 ]
 
 [project.scripts]
 varsity-refresh-prices = "varsity.catalog:main"
+varsity-sandbox-worker = "varsity.sandbox_worker:main"
 
 [dependency-groups]
 dev = [

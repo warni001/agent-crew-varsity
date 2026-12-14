@@ -21,6 +21,15 @@ from varsity.ledger import (
 )
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
+from varsity.sandbox import (
+    BlobMailbox,
+    MailboxUrls,
+    RemoteSandboxBackend,
+    SandboxLaunch,
+    ShellAudit,
+    build_sandbox_spec,
+    launch_sandbox,
+)
 
 __all__ = [
     "AdmissionDeps",
@@ -40,7 +49,14 @@ __all__ = [
     "CostReport",
     "InMemorySpendLedger",
     "PriceTable",
+    "BlobMailbox",
+    "MailboxUrls",
+    "RemoteSandboxBackend",
     "Role",
+    "SandboxLaunch",
+    "ShellAudit",
+    "build_sandbox_spec",
+    "launch_sandbox",
     "SpendEvent",
     "SpendGate",
     "SpendLedger",

@@ -1,0 +1,387 @@
+"""Kill fence spike #1: fake-based proof tests (no Azure/GitHub calls).
+
+The critical case: hard job stop after auto-merge is armed. The job
+object is simply discarded -- no finally, no cleanup -- and an external
+fence over the same store must still end disarm-or-already-merged.
+"""
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+
+from varsity.fence import (
+    AdmissionRefusedError,
+    AzureTableFenceStore,
+    FenceRecord,
+    FenceState,
+    InMemoryFenceStore,
+    KillFence,
+    PullRequestState,
+    VersionConflictError,
+)
+
+REPO = "warni001/agent-crew-varsity"
+PR = 42
+HEAD = "abc123"
+
+
+@dataclass
+class FakePullRequest:
+    merged: bool = False
+    closed: bool = False
+    armed: bool = False
+    requirements_met: bool = False
+    head_sha: str = HEAD
+
+
+@dataclass
+class FakeGitHub:
+    """GitHub auto-merge semantics: armed + requirements met => merged."""
+
+    prs: dict[tuple[str, int], FakePullRequest] = field(default_factory=dict)
+    arm_calls: int = 0
+    disarm_calls: int = 0
+    fail_disarm_times: int = 0
+    lose_disarm_response: bool = False
+    on_arm: Callable[[], Awaitable[None]] | None = None
+    on_disarm: Callable[[], Awaitable[None]] | None = None
+
+    def pr(self, repo: str = REPO, number: int = PR) -> FakePullRequest:
+        return self.prs.setdefault((repo, number), FakePullRequest())
+
+    def complete_requirements(self, repo: str = REPO, number: int = PR) -> None:
+        pr = self.pr(repo, number)
+        pr.requirements_met = True
+        if pr.armed and not pr.closed:
+            pr.merged = True
+            pr.armed = False
+
+    async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState:
+        pr = self.pr(repo, pr_number)
+        return PullRequestState(
+            merged=pr.merged,
+            closed=pr.closed,
+            auto_merge_armed=pr.armed,
+            head_sha=pr.head_sha,
+        )
+
+    async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None:
+        self.arm_calls += 1
+        if self.on_arm is not None:
+            await self.on_arm()
+        pr = self.pr(repo, pr_number)
+        assert head_sha == pr.head_sha
+        pr.armed = True
+        if pr.requirements_met and not pr.closed:
+            pr.merged = True
+            pr.armed = False
+
+    async def disarm_auto_merge(self, repo: str, pr_number: int) -> None:
+        self.disarm_calls += 1
+        if self.on_disarm is not None:
+            await self.on_disarm()
+        if self.fail_disarm_times > 0:
+            self.fail_disarm_times -= 1
+            raise RuntimeError("github 503")
+        self.pr(repo, pr_number).armed = False
+        if self.lose_disarm_response:
+            raise RuntimeError("response lost after GitHub applied the disarm")
+
+
+def make_fences() -> tuple[InMemoryFenceStore, FakeGitHub, KillFence, KillFence]:
+    """(store, github, job-side fence, external fence) sharing durable state."""
+    store = InMemoryFenceStore()
+    github = FakeGitHub()
+    return store, github, KillFence(store, github), KillFence(store, github)
+
+
+async def armed_admission(job: KillFence, admission_id: str = "adm-1") -> None:
+    await job.admit(admission_id)
+    record = await job.arm_auto_merge(admission_id, repo=REPO, pr_number=PR, head_sha=HEAD)
+    assert record.state is FenceState.ARMED
+
+
+async def test_hard_job_stop_after_arm_disarms_externally() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    del job  # hard stop: no finally, no cleanup, job memory gone
+
+    outcome = await external.request_cancel("adm-1")
+
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+    assert github.pr().armed is False
+    github.complete_requirements()  # CI goes green after the kill
+    assert github.pr().merged is False
+
+
+async def test_cancel_driver_dies_mid_disarm_reconciler_finishes() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.fail_disarm_times = 99
+
+    outcome = await external.request_cancel("adm-1", attempts=2)
+    assert outcome.state is FenceState.CANCEL_REQUESTED  # never reported cancelled
+    assert not outcome.terminal
+
+    github.fail_disarm_times = 0
+    outcomes = await external.reconcile()
+    assert [o.state for o in outcomes] == [FenceState.DISARMED_VERIFIED]
+    assert github.pr().armed is False
+
+
+async def test_already_merged_is_terminal_and_loud() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.complete_requirements()  # merged before the kill arrived
+    assert github.pr().merged is True
+
+    outcome = await external.request_cancel("adm-1")
+
+    assert outcome.state is FenceState.ALREADY_MERGED
+    assert github.disarm_calls == 0  # nothing to disarm; not folded into "cancelled"
+    again = await external.request_cancel("adm-1")
+    assert again.state is FenceState.ALREADY_MERGED
+
+
+async def test_merge_during_disarm_classifies_already_merged() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+
+    async def requirements_complete_mid_disarm() -> None:
+        github.complete_requirements()
+
+    github.on_disarm = requirements_complete_mid_disarm
+    outcome = await external.request_cancel("adm-1")
+
+    assert outcome.state is FenceState.ALREADY_MERGED
+    assert github.pr().merged is True
+
+
+async def test_lost_disarm_response_verified_by_reading() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.lose_disarm_response = True
+
+    outcome = await external.request_cancel("adm-1")
+
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+    assert github.pr().armed is False
+
+
+async def test_transient_disarm_failures_retry_then_verify() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.fail_disarm_times = 2
+
+    outcome = await external.request_cancel("adm-1", attempts=3)
+
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+    assert github.disarm_calls == 3
+
+
+async def test_cancel_before_arm_refuses_arm() -> None:
+    _store, github, job, external = make_fences()
+    await job.admit("adm-1")
+    outcome = await external.request_cancel("adm-1")
+    assert outcome.state is FenceState.DISARMED_VERIFIED  # never armed, by invariant
+
+    with pytest.raises(AdmissionRefusedError):
+        await job.arm_auto_merge("adm-1", repo=REPO, pr_number=PR, head_sha=HEAD)
+    assert github.arm_calls == 0
+    assert github.pr().armed is False
+
+
+async def test_cancel_of_unknown_admission_blocks_late_arm() -> None:
+    _store, github, job, external = make_fences()
+    outcome = await external.request_cancel("adm-ghost")
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+
+    with pytest.raises(AdmissionRefusedError):
+        await job.admit("adm-ghost")
+    assert github.arm_calls == 0
+
+
+async def test_cancel_landing_mid_arm_is_undone_by_armer() -> None:
+    _store, github, job, external = make_fences()
+    await job.admit("adm-1")
+
+    async def cancel_during_arm() -> None:
+        # Kill lands after ship intent is durable, before arm applies.
+        await external.request_cancel("adm-1")
+
+    github.on_arm = cancel_during_arm
+    with pytest.raises(AdmissionRefusedError):
+        await job.arm_auto_merge("adm-1", repo=REPO, pr_number=PR, head_sha=HEAD)
+
+    assert github.pr().armed is False
+    github.complete_requirements()
+    assert github.pr().merged is False
+
+
+async def test_late_arm_after_terminal_is_caught_by_reconcile_audit() -> None:
+    """Arm lands after cancel terminalized and the armer died before re-checking."""
+    store, github, job, external = make_fences()
+    await job.admit("adm-1")
+    # Ship intent durable, then cancel wins before the arm call applies.
+    record = await store.get("adm-1")
+    assert record is not None
+    await store.put(
+        FenceRecord(
+            admission_id="adm-1",
+            state=FenceState.ARMING,
+            repo=REPO,
+            pr_number=PR,
+            head_sha=HEAD,
+            version=record.version,
+        ),
+        expected_version=record.version,
+    )
+    outcome = await external.request_cancel("adm-1")
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+    await github.arm_auto_merge(REPO, PR, HEAD)  # the in-flight arm lands late
+    assert github.pr().armed is True
+
+    outcomes = await external.reconcile()
+    assert [o.state for o in outcomes] == [FenceState.DISARMED_VERIFIED]
+    assert github.pr().armed is False
+    github.complete_requirements()
+    assert github.pr().merged is False
+
+
+async def test_late_arm_that_merged_is_corrected_not_silent() -> None:
+    store, github, job, external = make_fences()
+    await job.admit("adm-1")
+    record = await store.get("adm-1")
+    assert record is not None
+    await store.put(
+        FenceRecord(
+            admission_id="adm-1",
+            state=FenceState.ARMING,
+            repo=REPO,
+            pr_number=PR,
+            head_sha=HEAD,
+            version=record.version,
+        ),
+        expected_version=record.version,
+    )
+    await external.request_cancel("adm-1")
+    await github.arm_auto_merge(REPO, PR, HEAD)
+    github.complete_requirements()  # late arm merged before the audit sweep
+    assert github.pr().merged is True
+
+    outcomes = await external.reconcile()
+    assert [o.state for o in outcomes] == [FenceState.ALREADY_MERGED]
+    stored = await store.get("adm-1")
+    assert stored is not None and stored.state is FenceState.ALREADY_MERGED
+
+
+async def test_closed_unmerged_is_terminal() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.pr().closed = True
+    github.pr().armed = False
+
+    outcome = await external.request_cancel("adm-1")
+    assert outcome.state is FenceState.CLOSED_UNMERGED
+
+
+async def test_global_stop_refuses_admission_and_arm() -> None:
+    _store, github, job, external = make_fences()
+    await job.admit("adm-1")
+    await external.request_global_stop()
+
+    with pytest.raises(AdmissionRefusedError):
+        await job.admit("adm-2")
+    with pytest.raises(AdmissionRefusedError):
+        await job.arm_auto_merge("adm-1", repo=REPO, pr_number=PR, head_sha=HEAD)
+    assert github.arm_calls == 0
+
+
+async def test_cancel_is_idempotent_after_terminal() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+    first = await external.request_cancel("adm-1")
+    calls = github.disarm_calls
+    second = await external.request_cancel("adm-1")
+    assert first.state is second.state is FenceState.DISARMED_VERIFIED
+    assert github.disarm_calls == calls  # verified once; audit read only
+
+
+class FakeFenceTable:
+    """Table client fake with ETag semantics, mirroring store.py's fake."""
+
+    def __init__(self) -> None:
+        self.entities: dict[str, dict[str, Any]] = {}
+        self._etag_seq = 0
+
+    def _next_etag(self) -> str:
+        self._etag_seq += 1
+        return f"etag-{self._etag_seq}"
+
+    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]:
+        if row_key not in self.entities:
+            raise ResourceNotFoundError("nope")
+        return dict(self.entities[row_key])
+
+    async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]:
+        if entity["RowKey"] in self.entities:
+            raise ResourceExistsError("exists")
+        stored = {**entity, "etag": self._next_etag()}
+        self.entities[entity["RowKey"]] = stored
+        return dict(stored)
+
+    async def update_entity(
+        self, entity: dict[str, Any], *, etag: str, match_condition: Any
+    ) -> dict[str, Any]:
+        from azure.core.exceptions import ResourceModifiedError
+
+        current = self.entities[entity["RowKey"]]
+        if current["etag"] != etag:
+            raise ResourceModifiedError("etag mismatch")
+        stored = {**entity, "etag": self._next_etag()}
+        self.entities[entity["RowKey"]] = stored
+        return dict(stored)
+
+    async def list_entities(self, query_filter: str) -> Any:
+        async def gen() -> Any:
+            for entity in list(self.entities.values()):
+                yield dict(entity)
+
+        return gen()
+
+
+async def test_table_store_cas_round_trip() -> None:
+    store = AzureTableFenceStore(FakeFenceTable())
+    created = await store.create(
+        FenceRecord(admission_id="adm-1", state=FenceState.ACTIVE)
+    )
+    assert created.version == 1
+    with pytest.raises(VersionConflictError):
+        await store.create(FenceRecord(admission_id="adm-1", state=FenceState.ACTIVE))
+
+    arming = FenceRecord(
+        admission_id="adm-1",
+        state=FenceState.ARMING,
+        repo=REPO,
+        pr_number=PR,
+        head_sha=HEAD,
+        version=created.version,
+    )
+    updated = await store.put(arming, expected_version=created.version)
+    assert updated.version == 2
+    with pytest.raises(VersionConflictError):
+        await store.put(arming, expected_version=created.version)  # stale writer
+
+    read = await store.get("adm-1")
+    assert read is not None
+    assert (read.state, read.repo, read.pr_number, read.head_sha) == (
+        FenceState.ARMING,
+        REPO,
+        PR,
+        HEAD,
+    )
+    assert [r.admission_id for r in await store.list_records()] == ["adm-1"]
+    assert await store.get("adm-missing") is None

@@ -1,6 +1,15 @@
 """agent-crew-varsity: cost gate first, pipeline later (FEATURE-MAP.md)."""
 
 from varsity.catalog import CatalogError, refresh_file, refresh_table
+from varsity.fence import (
+    AdmissionRefusedError,
+    AzureTableFenceStore,
+    CancelOutcome,
+    FenceRecord,
+    FenceState,
+    InMemoryFenceStore,
+    KillFence,
+)
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import (
     AzureTableSpendLedger,
@@ -14,6 +23,13 @@ from varsity.prices import PriceTable
 
 __all__ = [
     "AdmissionDeps",
+    "AdmissionRefusedError",
+    "AzureTableFenceStore",
+    "CancelOutcome",
+    "FenceRecord",
+    "FenceState",
+    "InMemoryFenceStore",
+    "KillFence",
     "AdmissionsBlockedError",
     "AzureTableSpendLedger",
     "CatalogError",

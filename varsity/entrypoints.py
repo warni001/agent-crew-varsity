@@ -27,8 +27,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 
-from varsity.github import GitHubAppConfig, GitHubConfigError
-from varsity.isolation import _SECRET_MARKERS
+from varsity.isolation import SANDBOX_SECRET_MARKERS
 
 # Env every pipeline process needs before wave-2 logic may run.
 _GITHUB_APP_ENV = (
@@ -87,6 +86,10 @@ def _stub_main(
     required: Sequence[str],
     environ: Mapping[str, str] | None = None,
 ) -> int:
+    # Lazy: the sandbox shell must not load the token-minting
+    # client before its secret-env check.
+    from varsity.github import GitHubAppConfig, GitHubConfigError
+
     try:
         values = require_env(required, environ)
         # varsity.github is the single GitHub-identity validator:
@@ -127,7 +130,7 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
     leaked = [
         name
         for name in env
-        if any(marker in name for marker in _SECRET_MARKERS)
+        if any(marker in name for marker in SANDBOX_SECRET_MARKERS)
     ]
     if leaked:
         print(

@@ -41,8 +41,7 @@ class AdmissionsBlockedError(Exception):
 class _BlockingStore:
     """Wraps a store; an ultimately-failed write blocks admissions.
 
-    Transient failures are the inner store's problem (tenacity / SDK
-    retry). If add_many still raises, the total may be wrong, so the
+    Transient failures are the inner store's problem (SDK retry). If add_many still raises, the total may be wrong, so the
     gate refuses new work until a human reconciles.
     """
 

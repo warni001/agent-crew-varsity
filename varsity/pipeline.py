@@ -1,0 +1,888 @@
+"""Deterministic Phase 2 pipeline.
+
+Fixed order, no router: budget/fence admission -> plan -> sandbox
+build -> explicit-stage commit -> sync base -> independent test
+gate in a fresh sandbox -> review pinned to head -> bounded fault
+routing -> kill-fence ship. Builder claims are never evidence: git
+decides changed paths, the pipeline reruns the suite, and ship
+requires the tested tree to be the reviewed tree.
+
+shortcut: production sandbox/workspace factories are injected
+(ARM starter + blob service belong to entrypoint wiring), upgrade
+when slice C lands the task entrypoint.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path, PurePosixPath
+from typing import Protocol
+
+from pydantic_ai_harness.spend_limits import SpendLimitExceeded
+
+from varsity.agents import RoleAgents
+from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
+from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.github import Issue, PullRequest
+from varsity.models import (
+    Admission,
+    AdmissionDeps,
+    FaultTarget,
+    Plan,
+    Prescription,
+    Role,
+    TaskOutcome,
+    TaskStatus,
+    Verdict,
+)
+from varsity.sandbox import BlobMailbox, RemoteSandboxBackend, SandboxLaunch, launch_sandbox
+from varsity.sandbox_worker import extract_tree_archive, make_checkout_archive
+
+_PROTECTED_SEGMENTS = frozenset({".git", "secrets"})
+
+
+def is_protected_path(path: str) -> bool:
+    """Paths the crew may never plan, change, or stage, at any depth."""
+    parts = PurePosixPath(path).parts
+    return (
+        any(part in _PROTECTED_SEGMENTS for part in parts)
+        or any(
+            part in {".env", ".envrc"} or part.startswith(".env.")
+            for part in parts
+        )
+        or any(
+            parts[i : i + 2] == (".github", "workflows")
+            for i in range(len(parts) - 1)
+        )
+        or path.endswith((".pem", ".key"))
+    )
+
+
+class PipelineStall(RuntimeError):
+    """Deterministic stall; settlement receives it as an outcome."""
+
+
+class SyncConflict(PipelineStall):
+    def __init__(self, paths: Sequence[str]) -> None:
+        super().__init__(f"sync conflict in: {', '.join(paths) or 'unknown paths'}")
+        self.paths = list(paths)
+
+
+# Owner bound, not config: initial attempt + one repair, no round 3.
+MAX_CYCLES = 2
+# shortcut: reviewer judges diff-in-prompt capped at 120k chars and a
+# truncated diff stalls the task; upgrade to per-file review chunks
+# when a real task diff exceeds the cap.
+_DIFF_MAX_CHARS = 120_000
+_AUTHOR_NAME = "agent-crew-varsity[bot]"
+_AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
+
+
+_TEST_TIMEOUT_SECONDS = 1800.0
+_TASK_TIMEOUT_SECONDS = 59 * 60  # owner per-task limit
+
+
+@dataclass(frozen=True, kw_only=True)
+class PipelineConfig:
+    test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "PipelineConfig":
+        import shlex
+
+        values = os.environ if env is None else env
+        command = values.get("VARSITY_TEST_COMMAND", "").strip()
+        return cls(
+            test_command=tuple(shlex.split(command)) if command else cls.test_command
+        )
+
+
+class GitHubPipelineClient(Protocol):
+    async def get_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def list_pull_requests_by_head(
+        self, repo: str, head_branch: str
+    ) -> list[PullRequest]: ...
+
+    async def create_pull_request(
+        self, repo: str, *, title: str, head: str, base: str, body: str
+    ) -> PullRequest: ...
+
+    async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState: ...
+
+    async def installation_token(self) -> str: ...
+
+
+class GitWorkspace(Protocol):
+    @property
+    def root(self) -> Path: ...
+
+    async def prepare(self, admission: Admission) -> None: ...
+
+    async def list_files(self) -> list[str]: ...
+
+    async def apply_export(self, archive: bytes) -> list[str]: ...
+
+    async def commit(self, paths: Sequence[str], message: str) -> str | None: ...
+
+    async def sync_base(self, base_branch: str) -> str: ...
+
+    async def push(self, branch: str) -> None: ...
+
+    async def diff(
+        self, base_branch: str, *, max_chars: int
+    ) -> tuple[str, bool]: ...
+
+    async def head_sha(self) -> str: ...
+
+    async def tree_sha(self) -> str: ...
+
+    async def close(self) -> None: ...
+
+
+class LocalGitWorkspace:
+    """Pipeline-owned checkout. Git credentials never enter config/argv.
+
+    The installation token travels only in the child process env as
+    an http.extraHeader config value for network operations.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        token_provider: Callable[[], Awaitable[str]],
+        config: PipelineConfig | None = None,
+        owned: bool = False,
+    ) -> None:
+        self._root = root
+        self._token_provider = token_provider
+        self._config = config or PipelineConfig()
+        self._owned = owned
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    async def _git(
+        self, *args: str, network: bool = False, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not any(m in k for m in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+        }
+        env.update(
+            {
+                "GIT_AUTHOR_NAME": _AUTHOR_NAME,
+                "GIT_AUTHOR_EMAIL": _AUTHOR_EMAIL,
+                "GIT_COMMITTER_NAME": _AUTHOR_NAME,
+                "GIT_COMMITTER_EMAIL": _AUTHOR_EMAIL,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
+        if network:
+            token = await self._token_provider()
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env.update(
+                {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+                    "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+                }
+            )
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", *args],
+                cwd=self._root if self._root.exists() else None,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=600,
+                check=False,
+            )
+
+        result = await asyncio.to_thread(run)
+        if check and result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()[-2000:]
+            raise PipelineStall(f"git {' '.join(args[:2])} failed: {detail}")
+        return result
+
+    async def prepare(self, admission: Admission) -> None:
+        if self._root.exists() and any(self._root.iterdir()):
+            raise PipelineStall(f"workspace root is not empty: {self._root}")
+        self._root.parent.mkdir(parents=True, exist_ok=True)
+        await self._git(
+            "clone",
+            "--no-tags",
+            f"https://github.com/{admission.repo}.git",
+            str(self._root),
+            network=True,
+        )
+        await self._git("fetch", "origin", admission.base_branch, network=True)
+        remote_branch = await self._git(
+            "ls-remote", "--exit-code", "origin", f"refs/heads/{admission.branch}",
+            network=True,
+            check=False,
+        )
+        existed = remote_branch.returncode == 0
+        if existed:
+            await self._git("fetch", "origin", admission.branch, network=True)
+            await self._git(
+                "checkout", "-B", admission.branch, f"origin/{admission.branch}"
+            )
+        else:
+            await self._git(
+                "checkout", "-B", admission.branch, f"origin/{admission.base_branch}"
+            )
+
+    async def list_files(self) -> list[str]:
+        # shortcut: planner sees first 500 tracked files; upgrade to a
+        # tree summary when a repo outgrows it.
+        result = await self._git("ls-files")
+        return result.stdout.splitlines()[:500]
+
+    async def apply_export(self, archive: bytes) -> list[str]:
+        def apply() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                extracted = Path(tmp) / "tree"
+                extract_tree_archive(archive, extracted)
+                exported = {
+                    p.relative_to(extracted).as_posix()
+                    for p in extracted.rglob("*")
+                    if p.is_file() or p.is_symlink()
+                }
+                protected = sorted(p for p in exported if is_protected_path(p))
+                if protected:
+                    raise PipelineStall(
+                        f"sandbox export contains protected paths: {protected}"
+                    )
+                tracked = set(
+                    subprocess.run(
+                        ["git", "ls-files", "-z"],
+                        cwd=self._root,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout.split("\0")
+                ) - {""}
+                for rel in sorted(exported):
+                    src, dst = extracted / rel, self._root / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_symlink() or dst.exists():
+                        dst.unlink()
+                    shutil.copy2(src, dst, follow_symlinks=False)
+                for rel in sorted(tracked - exported):
+                    if not is_protected_path(rel):
+                        (self._root / rel).unlink(missing_ok=True)
+
+        await asyncio.to_thread(apply)
+        return await self._changed_paths()
+
+    async def _changed_paths(self) -> list[str]:
+        result = await self._git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        entries = [e for e in result.stdout.split("\0") if e]
+        paths: list[str] = []
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            path = entry[3:]
+            if entry[:2] in {"R ", "RM", "C ", "CM"} and i + 1 < len(entries):
+                paths.append(entries[i + 1])  # original path of rename/copy
+                i += 1
+            paths.append(path)
+            i += 1
+        return sorted(set(paths))
+
+    async def commit(self, paths: Sequence[str], message: str) -> str | None:
+        protected = [p for p in paths if is_protected_path(p)]
+        if protected:
+            raise PipelineStall(f"refusing to stage protected paths: {protected}")
+        if paths:
+            await self._git("add", "--", *paths)
+        staged = await self._git("diff", "--cached", "--name-only")
+        if not staged.stdout.strip():
+            return None
+        extra = sorted(set(staged.stdout.splitlines()) - set(paths))
+        if extra:
+            raise PipelineStall(f"staged paths outside explicit list: {extra}")
+        await self._git("commit", "-m", message)
+        dirty = await self._changed_paths()
+        if dirty:
+            raise PipelineStall(f"tree not clean after commit: {dirty}")
+        return await self.head_sha()
+
+    async def sync_base(self, base_branch: str) -> str:
+        await self._git("fetch", "origin", base_branch, network=True)
+        result = await self._git(
+            "merge", "--no-edit", f"origin/{base_branch}", check=False
+        )
+        if result.returncode != 0:
+            unmerged = await self._git("diff", "--name-only", "--diff-filter=U")
+            await self._git("merge", "--abort", check=False)
+            raise SyncConflict(unmerged.stdout.splitlines())
+        return await self.head_sha()
+
+    async def push(self, branch: str) -> None:
+        await self._git(
+            "push", "origin", f"HEAD:refs/heads/{branch}", network=True
+        )
+
+    async def diff(
+        self, base_branch: str, *, max_chars: int
+    ) -> tuple[str, bool]:
+        result = await self._git(
+            "diff", "--find-renames", f"origin/{base_branch}...HEAD"
+        )
+        text = result.stdout
+        if len(text) > max_chars:
+            return text[:max_chars], True
+        return text, False
+
+    async def head_sha(self) -> str:
+        return (await self._git("rev-parse", "HEAD")).stdout.strip()
+
+    async def tree_sha(self) -> str:
+        return (await self._git("rev-parse", "HEAD^{tree}")).stdout.strip()
+
+    async def close(self) -> None:
+        if self._owned:
+            await asyncio.to_thread(shutil.rmtree, self._root, True)
+
+
+@dataclass(frozen=True)
+class SuiteResult:
+    exit_code: int
+    output: str
+
+
+class SandboxSession(Protocol):
+    @property
+    def backend(self) -> RemoteSandboxBackend: ...
+
+    async def export_tree(self) -> bytes: ...
+
+    async def run_tests(
+        self, command: Sequence[str], *, timeout: float
+    ) -> SuiteResult: ...
+
+    async def close(self) -> None: ...
+
+
+class RemoteSandboxSession:
+    """One sandbox execution + its mailbox; cleanup is explicit."""
+
+    def __init__(self, launch: SandboxLaunch, mailbox: BlobMailbox) -> None:
+        self._launch = launch
+        self._mailbox = mailbox
+
+    @property
+    def backend(self) -> RemoteSandboxBackend:
+        return self._launch.backend
+
+    async def export_tree(self) -> bytes:
+        return await self.backend.export_tree()
+
+    async def run_tests(
+        self, command: Sequence[str], *, timeout: float
+    ) -> SuiteResult:
+        result = await self.backend.run(list(command), shell=False, timeout=timeout)
+        return SuiteResult(
+            exit_code=result.exit_code,
+            output=(result.stdout + result.stderr)[-20_000:],
+        )
+
+    async def close(self) -> None:
+        await self._mailbox.delete()
+
+
+WorkspaceFactory = Callable[[Admission], Awaitable[GitWorkspace]]
+SandboxFactory = Callable[[Path, Admission], Awaitable[SandboxSession]]
+
+
+def make_local_workspace_factory(
+    parent: Path,
+    *,
+    token_provider: Callable[[], Awaitable[str]],
+    config: PipelineConfig | None = None,
+) -> WorkspaceFactory:
+    async def factory(admission: Admission) -> GitWorkspace:
+        root = Path(
+            tempfile.mkdtemp(prefix=f"varsity-{admission.admission_id}-", dir=parent)
+        )
+        # LocalGitWorkspace clones into root; mkdtemp made it, empty is fine.
+        return LocalGitWorkspace(
+            root, token_provider=token_provider, config=config, owned=True
+        )
+
+    return factory
+
+
+def make_remote_sandbox_factory(
+    *,
+    blob_service: object,
+    container: str,
+    image: str,
+    env_source: Mapping[str, str],
+    starter: Callable[..., Awaitable[str]],
+) -> SandboxFactory:
+    """Production sandbox sessions; ARM starter is entrypoint-owned."""
+
+    async def factory(checkout: Path, admission: Admission) -> SandboxSession:
+        archive = await asyncio.to_thread(make_checkout_archive, checkout)
+        mailbox = await BlobMailbox.create(blob_service, container, archive)
+        try:
+            launch = await launch_sandbox(
+                image=image,
+                admission_id=admission.admission_id,
+                env_source=env_source,
+                mailbox=mailbox,
+                starter=starter,
+            )
+        except Exception:
+            await mailbox.delete()
+            raise
+        return RemoteSandboxSession(launch, mailbox)
+
+    return factory
+
+
+@dataclass
+class _State:
+    admission: Admission
+    issue: Issue | None = None
+    plan: Plan | None = None
+    pr: PullRequest | None = None
+    head_sha: str | None = None
+    tree_sha: str | None = None
+    tested_tree_sha: str | None = None
+    findings: list[str] = field(default_factory=list)
+    build_summary: str = ""
+    fence_state: str | None = None
+    started: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Pipeline:
+    github: GitHubPipelineClient
+    gate: SpendGate
+    fence: KillFence
+    agents: RoleAgents
+    workspace_factory: WorkspaceFactory
+    sandbox_factory: SandboxFactory
+    config: PipelineConfig = PipelineConfig()
+
+    async def run_task(self, admission: Admission) -> TaskOutcome:
+        state = _State(admission=admission)
+        workspace: GitWorkspace | None = None
+        try:
+            await self.gate.check_admission()
+            await self.fence.admit(admission.admission_id)
+            state.issue = await self.github.get_issue(
+                admission.repo, admission.issue_number
+            )
+            open_prs = await self.github.list_pull_requests_by_head(
+                admission.repo, admission.branch
+            )
+            state.pr = open_prs[0] if open_prs else None
+            workspace = await self.workspace_factory(admission)
+            await workspace.prepare(admission)
+            return await self._run_cycles(state, workspace)
+        except (AdmissionsBlockedError, AdmissionRefusedError) as exc:
+            return await self._outcome(
+                state, TaskStatus.REFUSED, stall_reason=str(exc)
+            )
+        except SpendLimitExceeded as exc:
+            return await self._stall(state, f"budget cap refused: {exc}")
+        except PipelineStall as exc:
+            return await self._stall(state, str(exc))
+        except Exception as exc:  # settlement needs an outcome, not a crash
+            return await self._stall(state, f"{type(exc).__name__}: {exc}")
+        finally:
+            if workspace is not None:
+                await workspace.close()
+
+    async def _run_cycles(
+        self, state: _State, workspace: GitWorkspace
+    ) -> TaskOutcome:
+        admission = state.admission
+        verify_only = state.pr is not None
+        build_needed = not verify_only
+        plan_needed = not verify_only
+        findings: list[str] = []
+
+        for cycle in range(1, MAX_CYCLES + 1):
+            self._check_deadline(state)
+            if plan_needed:
+                state.plan = await self._plan(state, workspace, findings)
+                self._validate_plan(state.plan)
+                plan_needed = False
+                build_needed = True
+            if build_needed:
+                assert state.plan is not None
+                await self._build(state, workspace, findings)
+                build_needed = False
+
+            await workspace.sync_base(admission.base_branch)
+            state.head_sha = await workspace.head_sha()
+            state.tree_sha = await workspace.tree_sha()
+            state.tested_tree_sha = None
+            await workspace.push(admission.branch)
+            await self._ensure_pr(state)
+
+            test = await self._test_gate(state, workspace)
+            if test.exit_code != 0:
+                findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
+                state.findings = findings
+                if cycle == MAX_CYCLES:
+                    return await self._stall(
+                        state, "second stall: test gate failed after repair"
+                    )
+                if state.plan is None:
+                    plan_needed = True
+                build_needed = True
+                continue
+            state.tested_tree_sha = state.tree_sha
+
+            verdict = await self._review(state, workspace)
+            state.findings = list(verdict.findings)
+            if verdict.approved:
+                return await self._ship(state, workspace)
+            findings = list(verdict.findings) or ["reviewer rejected without findings"]
+            if cycle == MAX_CYCLES:
+                return await self._stall(
+                    state, "second stall: reviewer rejected after repair"
+                )
+            if verdict.fault_target is FaultTarget.PLAN or state.plan is None:
+                plan_needed = True
+            build_needed = True
+
+        return await self._stall(state, "repair bound exhausted")
+
+    async def _plan(
+        self, state: _State, workspace: GitWorkspace, findings: list[str]
+    ) -> Plan:
+        await self.gate.check_admission()
+        assert state.issue is not None
+        files = await workspace.list_files()
+        prompt = (
+            f"Issue {state.admission.repo}#{state.issue.number}: {state.issue.title}\n\n"
+            f"{state.issue.body}\n\nRepository files (first {len(files)}):\n"
+            + "\n".join(files)
+        )
+        if findings:
+            prompt += "\n\nRepair findings to address:\n" + "\n".join(findings)
+        result = await self.agents.planner.run(
+            prompt,
+            deps=AdmissionDeps(
+                admission_id=state.admission.admission_id, role=Role.PLANNER
+            ),
+            timeout=self._remaining(state),
+        )
+        return result.output
+
+    @staticmethod
+    def _validate_plan(plan: Plan) -> None:
+        protected = [c.path for c in plan.files_touched if is_protected_path(c.path)]
+        if protected:
+            raise PipelineStall(f"plan touches protected paths: {protected}")
+
+    async def _build(
+        self, state: _State, workspace: GitWorkspace, findings: list[str]
+    ) -> None:
+        await self.gate.check_admission()
+        assert state.issue is not None and state.plan is not None
+        session = await self.sandbox_factory(workspace.root, state.admission)
+        try:
+            prompt = (
+                f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
+                f"Plan:\n{state.plan.model_dump_json(indent=2)}\n\n"
+                "Implement only files_touched. Follow ponytail.md exactly "
+                "as included in your instructions."
+            )
+            if findings:
+                prompt += "\n\nRepair findings:\n" + "\n".join(findings)
+            result = await self.agents.builder.run(
+                prompt,
+                deps=AdmissionDeps(
+                    admission_id=state.admission.admission_id, role=Role.BUILDER
+                ),
+                workspace=session.backend,
+                timeout=self._remaining(state),
+            )
+            state.build_summary = result.output.summary
+            archive = await session.export_tree()
+        finally:
+            await session.close()
+
+        changed = await workspace.apply_export(archive)
+        planned = {c.path for c in state.plan.files_touched}
+        protected = [p for p in changed if is_protected_path(p)]
+        if protected:
+            raise PipelineStall(f"builder changed protected paths: {protected}")
+        outside = sorted(set(changed) - planned)
+        if outside:
+            raise PipelineStall(f"builder changed paths outside plan: {outside}")
+        if not changed:
+            raise PipelineStall("builder made no changes")
+        await workspace.commit(
+            changed,
+            f"Crew task #{state.admission.issue_number}: {state.issue.title}"[:120],
+        )
+
+    async def _ensure_pr(self, state: _State) -> None:
+        if state.pr is not None:
+            state.pr = await self.github.read_pull_request(
+                state.admission.repo, state.pr.number
+            )
+            return
+        assert state.issue is not None
+        body = (
+            f"Closes #{state.issue.number}\n\n"
+            f"{state.build_summary}\n\n"
+            f"Admission: {state.admission.admission_id}"
+        )
+        try:
+            state.pr = await self.github.create_pull_request(
+                state.admission.repo,
+                title=f"#{state.issue.number}: {state.issue.title}"[:256],
+                head=state.admission.branch,
+                base=state.admission.base_branch,
+                body=body,
+            )
+        except Exception:
+            existing = await self.github.list_pull_requests_by_head(
+                state.admission.repo, state.admission.branch
+            )
+            if not existing:
+                raise
+            state.pr = existing[0]
+
+    async def _test_gate(
+        self, state: _State, workspace: GitWorkspace
+    ) -> SuiteResult:
+        self._check_deadline(state)
+        session = await self.sandbox_factory(workspace.root, state.admission)
+        try:
+            return await session.run_tests(
+                self.config.test_command,
+                timeout=min(
+                    _TEST_TIMEOUT_SECONDS, self._remaining(state)
+                ),
+            )
+        finally:
+            await session.close()
+
+    async def _review(
+        self, state: _State, workspace: GitWorkspace
+    ) -> Verdict:
+        await self.gate.check_admission()
+        assert state.issue is not None
+        diff, truncated = await workspace.diff(
+            state.admission.base_branch, max_chars=_DIFF_MAX_CHARS
+        )
+        if truncated:
+            raise PipelineStall(
+                "diff exceeds reviewer cap; refusing approval on a partial diff"
+            )
+        plan_text = (
+            state.plan.model_dump_json(indent=2)
+            if state.plan is not None
+            else "(verify-only: no plan; judge against the issue)"
+        )
+        prompt = (
+            f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
+            f"Plan:\n{plan_text}\n\nHead: {state.head_sha}\nTree: {state.tree_sha}\n"
+            f"Tested tree: {state.tested_tree_sha}\n"
+            f"Builder summary:\n{state.build_summary}\n\nDiff:\n{diff}\n\n"
+            "Check the diff against ponytail.md as instructed."
+        )
+        result = await self.agents.reviewer.run(
+            prompt,
+            deps=AdmissionDeps(
+                admission_id=state.admission.admission_id, role=Role.REVIEWER
+            ),
+            timeout=self._remaining(state),
+        )
+        return result.output
+
+    async def _ship(
+        self, state: _State, workspace: GitWorkspace
+    ) -> TaskOutcome:
+        assert state.pr is not None
+        head = await workspace.head_sha()
+        tree = await workspace.tree_sha()
+        if state.tested_tree_sha != tree or state.head_sha != head:
+            return await self._stall(
+                state, "tested-tree gate: reviewed/tested tree is not the ship tree"
+            )
+        pr_state = await self.github.get_pull_request(
+            state.admission.repo, state.pr.number
+        )
+        if pr_state.head_sha != head:
+            return await self._stall(
+                state, "PR head moved after review; refusing to arm unreviewed head"
+            )
+        if pr_state.merged:
+            return await self._outcome(state, TaskStatus.MERGED)
+        if pr_state.closed:
+            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        try:
+            record = await self.fence.arm_auto_merge(
+                state.admission.admission_id,
+                repo=state.admission.repo,
+                pr_number=state.pr.number,
+                head_sha=head,
+            )
+            state.fence_state = record.state.value
+        except AdmissionRefusedError as exc:
+            pr_state = await self.github.get_pull_request(
+                state.admission.repo, state.pr.number
+            )
+            if pr_state.merged:
+                state.fence_state = FenceState.ALREADY_MERGED.value
+                return await self._outcome(
+                    state,
+                    TaskStatus.ALREADY_MERGED,
+                    stall_reason=f"ALREADY_MERGED: cancel raced the arm: {exc}",
+                )
+            raise
+        except Exception as exc:
+            pr_state = await self.github.get_pull_request(
+                state.admission.repo, state.pr.number
+            )
+            if pr_state.merged:
+                return await self._outcome(state, TaskStatus.MERGED)
+            if not pr_state.auto_merge_armed:
+                return await self._stall(state, f"arm auto-merge failed: {exc}")
+        pr_state = await self.github.get_pull_request(
+            state.admission.repo, state.pr.number
+        )
+        if pr_state.merged:
+            return await self._outcome(state, TaskStatus.MERGED)
+        if pr_state.closed:
+            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        if pr_state.auto_merge_armed:
+            return await self._outcome(state, TaskStatus.ARMED)
+        return await self._stall(
+            state, "ship verification failed: PR neither armed nor merged"
+        )
+
+    async def _stall(self, state: _State, reason: str) -> TaskOutcome:
+        prescription = await self._audit(state, reason)
+        return await self._outcome(
+            state,
+            TaskStatus.STALLED,
+            stall_reason=reason,
+            prescription=prescription,
+        )
+
+    async def _audit(self, state: _State, reason: str) -> Prescription | None:
+        if state.issue is None:
+            return None
+        try:
+            await self.gate.check_admission()
+            prompt = (
+                f"Issue #{state.issue.number}: {state.issue.title}\n\n"
+                f"{state.issue.body}\n\nStall: {reason}\n"
+                f"Findings:\n" + "\n".join(state.findings)
+                + "\nPlan:\n"
+                + (
+                    state.plan.model_dump_json(indent=2)
+                    if state.plan is not None
+                    else "(none)"
+                )
+            )
+            result = await self.agents.auditor.run(
+                prompt,
+                deps=AdmissionDeps(
+                    admission_id=state.admission.admission_id, role=Role.AUDITOR
+                ),
+                timeout=self._remaining(state),
+            )
+            return result.output
+        except Exception:
+            return None  # original stall stands; auditor never masks it
+
+    async def _outcome(
+        self,
+        state: _State,
+        status: TaskStatus,
+        *,
+        stall_reason: str | None = None,
+        prescription: Prescription | None = None,
+    ) -> TaskOutcome:
+        cost_by_role: dict[str, Decimal] = {}
+        total = Decimal(0)
+        cost_unknown = False
+        try:
+            report = await self.gate.cost_report(state.admission.admission_id)
+            admission_cost = report.by_admission.get(state.admission.admission_id)
+            if admission_cost is None:
+                cost_unknown = True
+                state.findings = [
+                    *state.findings,
+                    "cost unknown: no ledger entry for this admission; "
+                    "total_cost_usd is not evidence of zero spend",
+                ]
+            else:
+                cost_by_role = {
+                    role: bucket.usd
+                    for role, bucket in sorted(admission_cost.by_role.items())
+                }
+                total = admission_cost.usd
+        except Exception as exc:
+            cost_unknown = True
+            state.findings = [
+                *state.findings,
+                f"cost unknown: cost report unavailable "
+                f"({type(exc).__name__}: {exc}); "
+                "total_cost_usd is not evidence of zero spend",
+            ]
+        return TaskOutcome(
+            status=status,
+            admission_id=state.admission.admission_id,
+            repo=state.admission.repo,
+            issue_number=state.admission.issue_number,
+            task_branch=state.admission.branch,
+            pr_number=state.pr.number if state.pr else None,
+            pr_url=state.pr.html_url if state.pr else None,
+            head_sha=state.head_sha,
+            tree_sha=state.tree_sha,
+            tested_tree_sha=state.tested_tree_sha,
+            cost_by_role=cost_by_role,
+            cost_unknown=cost_unknown,
+            total_cost_usd=total,
+            findings=state.findings,
+            stall_reason=stall_reason,
+            prescription=prescription,
+            fence_state=state.fence_state,
+        )
+
+    def _remaining(self, state: _State) -> float:
+        remaining = _TASK_TIMEOUT_SECONDS - (
+            time.monotonic() - state.started
+        )
+        if remaining <= 0:
+            raise PipelineStall("task time limit exceeded")
+        return remaining
+
+    def _check_deadline(self, state: _State) -> None:
+        self._remaining(state)
+
+
+async def run_task(admission: Admission, pipeline: Pipeline) -> TaskOutcome:
+    """Module entrypoint; slice C constructs the Pipeline once."""
+    return await pipeline.run_task(admission)

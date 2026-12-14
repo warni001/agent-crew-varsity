@@ -704,6 +704,14 @@ class GitHubClient:
         """Revoke the installation token. Call at batch end."""
         await self._auth.revoke()
 
+    async def installation_token(self) -> str:
+        """Current installation token for pipeline git operations.
+
+        Pipeline-only: never pass this to the builder sandbox
+        (spike #3 boundary). Revoke via revoke_token() at batch end.
+        """
+        return await self._auth.token()
+
     # -- transport core -------------------------------------------------
 
     async def _request(

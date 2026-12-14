@@ -1,4 +1,4 @@
-"""Entrypoint shells: fail loud unconfigured, never fake success."""
+"""Entrypoints: fail loud unconfigured, never fake success."""
 
 import pytest
 
@@ -18,6 +18,7 @@ def _configured(names: tuple[str, ...]) -> dict[str, str]:
     env["VARSITY_GITHUB_APP_ID"] = "12345"
     env["VARSITY_GITHUB_INSTALLATION_ID"] = "67890"
     env["VARSITY_GITHUB_APP_PRIVATE_KEY"] = _PEM
+    env["VARSITY_ISSUE_NUMBER"] = "7"
     return env
 
 
@@ -30,18 +31,30 @@ def test_receiver_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) ->
 
 def test_task_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> None:
     assert task_main({}) == 2
-    assert "FOUNDRY_ENDPOINT" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "FOUNDRY_ENDPOINT" in err
+    assert "VARSITY_ADMISSION_ID" in err
 
 
-def test_configured_stub_still_refuses(capsys: pytest.CaptureFixture[str]) -> None:
-    # Configuration present is not implementation present: the
-    # shell must not exit 0 or look alive before wave 2.
-    assert receiver_main(_configured(RECEIVER_REQUIRED_ENV)) == 2
-    assert task_main(_configured(TASK_REQUIRED_ENV)) == 2
-    assert "not implemented" in capsys.readouterr().err
+def test_configured_receiver_serves_and_task_runs() -> None:
+    seen: list[str] = []
+
+    def serve(env: object) -> int:
+        seen.append("receiver")
+        return 0
+
+    def run(env: object) -> int:
+        seen.append("task")
+        return 0
+
+    assert receiver_main(_configured(RECEIVER_REQUIRED_ENV), _serve=serve) == 0
+    assert task_main(_configured(TASK_REQUIRED_ENV), _run=run) == 0
+    assert seen == ["receiver", "task"]
 
 
-def test_non_numeric_app_id_rejected_without_echoing_pem(capsys: pytest.CaptureFixture[str]) -> None:
+def test_non_numeric_app_id_rejected_without_echoing_pem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     env = _configured(RECEIVER_REQUIRED_ENV)
     env["VARSITY_GITHUB_APP_ID"] = "not-a-number"
     assert receiver_main(env) == 2
@@ -57,8 +70,10 @@ def test_malformed_pem_rejected(capsys: pytest.CaptureFixture[str]) -> None:
     assert "PEM" in capsys.readouterr().err
 
 
-def test_sandbox_refuses_secret_env_and_stub(capsys: pytest.CaptureFixture[str]) -> None:
+def test_sandbox_refuses_secret_env_and_missing_mailbox(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     assert sandbox_main({"GITHUB_TOKEN": "x"}) == 2
     assert "GITHUB_TOKEN" in capsys.readouterr().err
     assert sandbox_main({"PATH": "/usr/bin"}) == 2
-    assert "not implemented" in capsys.readouterr().err
+    assert "VARSITY_MAILBOX_REQUEST_URL" in capsys.readouterr().err

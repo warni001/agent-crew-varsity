@@ -1,0 +1,104 @@
+"""Builder isolation boundary (FEATURE-MAP.md section 5, spike #3).
+
+Spike verdict: FAIL for in-process execution. ``Coder`` +
+``LocalWorkspace`` runs shell commands as plain subprocesses of the
+pipeline process -- same uid, same filesystem, same network
+namespace. The pinned harness says so itself (``LocalWorkspaceBackend``
+"isolates nothing"; ``Shell`` "is not a security boundary"), and
+tests/test_spike3_isolation.py demonstrates the leaks: absolute-path
+reads outside the workspace, the parent process environment via
+/proc (env scrubbing does not survive same-uid /proc access), and
+loopback reachability (the managed-identity endpoint analogue).
+
+So the separate sandbox Container Apps Job stays, and this module is
+the boundary the pipeline must enforce when it starts one. The bicep
+already gives the sandbox job no identity, no secrets, and no env;
+the risk this guards is the per-execution start request, where ARM
+lets the caller override image, command, and env. Pipeline code
+builds a :class:`SandboxSpec`, validates it here, and only then
+starts the job. Anything the builder environment contains, the
+builder can read -- credential brokering (docs/spike-3-builder-
+isolation.md) limits scope and lifetime, never confidentiality
+from the builder itself.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+# Exact names only. Prefix rules are how GIT_SSH_COMMAND or
+# AZURE_CLIENT_SECRET walk in behind GIT_AUTHOR_NAME.
+SANDBOX_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        # Commit attribution is not a credential; the pipeline sets
+        # these, the builder never mints its own identity.
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        # Admission correlation for logs; carries no authority.
+        "VARSITY_ADMISSION_ID",
+    }
+)
+
+_SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "CONNECTION_STRING")
+
+
+class BoundaryViolation(Exception):
+    """A sandbox spec or env would put authority in builder reach."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SandboxSpec:
+    """One sandbox-job execution as the pipeline intends to start it."""
+
+    image: str
+    command: tuple[str, ...]
+    env: Mapping[str, str] = field(default_factory=dict)
+    identity: str | None = None
+    secrets: tuple[str, ...] = ()
+
+
+def builder_env(source: Mapping[str, str]) -> dict[str, str]:
+    """The only env a sandbox execution may receive, built by allowlist.
+
+    Non-allowlisted names are dropped, except secret-looking ones,
+    which fail loud: a pipeline bug that tries to hand the builder a
+    credential must surface, not be silently scrubbed into a false
+    sense of safety (the old crew's token-in-env lesson).
+    """
+    env: dict[str, str] = {}
+    for name, value in source.items():
+        if name in SANDBOX_ENV_ALLOWLIST:
+            env[name] = value
+        elif any(marker in name for marker in _SECRET_MARKERS):
+            raise BoundaryViolation(f"refusing to pass {name} to the builder sandbox")
+    return env
+
+
+def validate_sandbox_spec(spec: SandboxSpec) -> None:
+    """Refuse any sandbox execution that carries pipeline authority.
+
+    No identity (nothing for the identity endpoint to mint), no
+    secrets, env by allowlist only, image pinned by digest so the
+    start request cannot swap in an unreviewed image.
+    """
+    violations: list[str] = []
+    if spec.identity is not None:
+        violations.append(f"sandbox must have no managed identity, got {spec.identity!r}")
+    if spec.secrets:
+        violations.append(f"sandbox must have no secrets, got {list(spec.secrets)!r}")
+    if "@sha256:" not in spec.image:
+        violations.append(f"sandbox image must be pinned by digest, got {spec.image!r}")
+    if not spec.command:
+        violations.append("sandbox command must be explicit, not the image default")
+    for name in spec.env:
+        if name not in SANDBOX_ENV_ALLOWLIST:
+            violations.append(f"env {name} is not on the sandbox allowlist")
+    if violations:
+        raise BoundaryViolation("; ".join(violations))

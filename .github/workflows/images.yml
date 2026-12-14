@@ -55,6 +55,7 @@ jobs:
           status=$?
           set -e
           printf '%s\n' "$output"
+          echo "image exit status: $status"
           test "$status" -eq 2
           case "$output" in
             *"$expected"*) ;;

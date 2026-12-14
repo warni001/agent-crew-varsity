@@ -19,6 +19,8 @@ ambiguous writes by reading state back -- the same verify-by-reading
 rule the kill fence uses for terminal state. Rate limiting raises
 ``GitHubRateLimitError`` with ``retry_after``; scheduling the wait is
 the caller's decision, not a hidden sleep in the client.
+shortcut: rate-limit wait left to caller, upgrade when a caller
+actually schedules retries around secondary limits.
 
 This module implements the fence's ``GitHubMergeClient`` protocol
 (``get_pull_request`` / ``arm_auto_merge`` / ``disarm_auto_merge``):
@@ -35,6 +37,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -50,31 +53,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from varsity.fence import PullRequestState
 
 __all__ = [
-    "Branch",
-    "CheckRun",
     "Comment",
-    "GitHubAppAuth",
     "GitHubAppConfig",
-    "GitHubAuthError",
     "GitHubClient",
-    "GitHubConfigError",
     "GitHubError",
-    "GitHubGraphQLError",
-    "GitHubNotFoundError",
-    "GitHubPermissionError",
-    "GitHubRateLimitError",
-    "GitHubTransientError",
-    "GitHubValidationError",
-    "HttpResponse",
-    "HttpTransport",
     "Issue",
-    "MergeMethod",
-    "MergeResult",
     "PullRequest",
-    "Review",
-    "ReviewEvent",
-    "TransportError",
-    "UrllibTransport",
 ]
 
 API_BASE = "https://api.github.com"
@@ -148,11 +132,35 @@ class TransportError(RuntimeError):
 
 @dataclass(frozen=True, kw_only=True)
 class GitHubAppConfig:
-    """App identity. PEM via secret env; never logged, never in argv."""
+    """App identity. PEM via secret env; never logged, never in argv.
+
+    This is the single GitHub-identity validator: every construction
+    path validates, so entrypoints and deploy tooling align to these
+    rules instead of re-checking their own copies. Contract:
+    ``app_id`` and ``installation_id`` are positive integers (zero,
+    negative, and non-numeric rejected); the PEM carries BEGIN /
+    PRIVATE KEY markers. Loadability (encrypted, non-RSA) is proven
+    at first JWT mint and raises ``GitHubConfigError`` there.
+    """
 
     app_id: str
     installation_id: int
     private_key_pem: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not _is_positive_int(self.app_id):
+            raise GitHubConfigError(
+                "VARSITY_GITHUB_APP_ID must be a positive integer"
+            )
+        if self.installation_id <= 0:
+            raise GitHubConfigError(
+                "VARSITY_GITHUB_INSTALLATION_ID must be a positive integer"
+            )
+        pem = self.private_key_pem
+        if "-----BEGIN" not in pem or "PRIVATE KEY-----" not in pem:
+            raise GitHubConfigError(
+                "VARSITY_GITHUB_APP_PRIVATE_KEY does not look like a PEM private key"
+            )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "GitHubAppConfig":
@@ -173,22 +181,24 @@ class GitHubAppConfig:
             raise GitHubConfigError(
                 "missing GitHub App identity env: " + ", ".join(missing)
             )
-        try:
-            installation_id = int(installation_raw)
-        except ValueError:
+        if not _is_positive_int(installation_raw):
             raise GitHubConfigError(
-                "VARSITY_GITHUB_INSTALLATION_ID is not an integer"
-            ) from None
+                "VARSITY_GITHUB_INSTALLATION_ID must be a positive integer"
+            )
         # Secret stores often carry the PEM with escaped newlines.
         if "\\n" in pem and "\n" not in pem.strip():
             pem = pem.replace("\\n", "\n")
-        if "PRIVATE KEY" not in pem:
-            raise GitHubConfigError(
-                "VARSITY_GITHUB_APP_PRIVATE_KEY does not look like a PEM private key"
-            )
         return cls(
-            app_id=app_id, installation_id=installation_id, private_key_pem=pem
+            app_id=app_id,
+            installation_id=int(installation_raw),
+            private_key_pem=pem,
         )
+
+
+def _is_positive_int(raw: str) -> bool:
+    # str.isdigit rejects signs, underscores, and whitespace that
+    # int() would otherwise accept ("+7", "7_0", " 7").
+    return raw.isdigit() and int(raw) > 0
 
 
 @dataclass(frozen=True)
@@ -217,14 +227,14 @@ class HttpTransport(Protocol):
 
 
 class UrllibTransport:
-    """Stdlib transport; blocking I/O in a thread, no connection pool.
+    """Stdlib transport; blocking I/O in a thread.
 
-    Crew volume is a handful of calls per task; pooling buys nothing
-    and a new HTTP dependency would need its own justification.
+    shortcut: no connection pooling, upgrade if call volume ever
+    makes per-request TLS setup measurable -- crew volume is a
+    handful of calls per task, so pooling buys nothing today.
     """
 
-    def __init__(self, *, timeout_seconds: float = 30.0) -> None:
-        self._timeout = timeout_seconds
+    _TIMEOUT_SECONDS = 30.0
 
     async def request(
         self,
@@ -254,7 +264,9 @@ class UrllibTransport:
             url, data=data, headers=all_headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as resp:
+            with urllib.request.urlopen(
+                request, timeout=self._TIMEOUT_SECONDS
+            ) as resp:
                 return HttpResponse(
                     status=resp.status,
                     headers={k.lower(): v for k, v in resp.headers.items()},
@@ -328,7 +340,9 @@ class GitHubAppAuth:
             key = serialization.load_pem_private_key(
                 self._config.private_key_pem.encode(), password=None
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
+            # ValueError: malformed PEM. TypeError: encrypted PEM with
+            # no password supplied. Both are config errors, typed.
             raise GitHubConfigError(
                 "VARSITY_GITHUB_APP_PRIVATE_KEY is not a loadable PEM key"
             ) from exc
@@ -358,33 +372,18 @@ class GitHubAppAuth:
             f"{API_BASE}/app/installations/"
             f"{self._config.installation_id}/access_tokens"
         )
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": API_VERSION,
-            "User-Agent": USER_AGENT,
-            "Authorization": f"Bearer {self._jwt()}",
-        }
-        last: Exception | None = None
-        for attempt in range(_MAX_ATTEMPTS):
-            if attempt:
-                await self._sleep(_BACKOFF_SECONDS[attempt - 1])
-            try:
-                response = await self._transport.request(
-                    "POST", url, headers=headers, json_body={}
-                )
-            except TransportError as exc:
-                last = exc
-                continue
-            if response.status == 201:
-                return _MintedToken.model_validate(response.json())
-            error = _map_error(response, "mint installation token")
-            if isinstance(error, GitHubTransientError):
-                last = error
-                continue
-            raise error
-        raise GitHubTransientError(
-            f"mint installation token failed after {_MAX_ATTEMPTS} attempts: {last}"
+        response = await _send_with_retry(
+            self._transport,
+            self._sleep,
+            "POST",
+            url,
+            headers=_headers(self._jwt()),
+            json_body={},
+            idempotent=True,
+            context="mint installation token",
+            ok=lambda status: status == 201,
         )
+        return _MintedToken.model_validate(response.json())
 
     async def revoke(self) -> None:
         """Revoke the cached installation token, if any. Explicit API.
@@ -393,20 +392,29 @@ class GitHubAppAuth:
         this is a no-op rather than minting one just to revoke it.
         A 401 on revoke means the token is already invalid (revoked
         or expired) -- the desired end state, so it is success.
+        The cache clears only after GitHub confirms (204/401): a
+        failed revoke keeps the handle so the caller can retry, and
+        holding the lock across the DELETE means no concurrent
+        ``token()`` mints a fresh token this revoke never touches.
         """
         async with self._lock:
-            cached, self._cached = self._cached, None
-        if cached is None:
-            return
-        response = await self._transport.request(
-            "DELETE",
-            f"{API_BASE}/installation/token",
-            headers=_headers(cached.token),
-            json_body=None,
-        )
-        if response.status in (204, 401):
-            return
-        raise _map_error(response, "revoke installation token")
+            if self._cached is None:
+                return
+            try:
+                response = await self._transport.request(
+                    "DELETE",
+                    f"{API_BASE}/installation/token",
+                    headers=_headers(self._cached.token),
+                    json_body=None,
+                )
+            except TransportError as exc:
+                raise GitHubTransientError(
+                    f"revoke installation token: {exc}"
+                ) from exc
+            if response.status in (204, 401):
+                self._cached = None
+                return
+            raise _map_error(response, "revoke installation token")
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -468,6 +476,49 @@ def _map_error(response: HttpResponse, context: str) -> GitHubError:
     return GitHubError(message, status=status)
 
 
+async def _send_with_retry(
+    transport: HttpTransport,
+    sleep: Callable[[float], Awaitable[None]],
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    json_body: Mapping[str, Any] | None,
+    idempotent: bool,
+    context: str,
+    ok: Callable[[int], bool],
+) -> HttpResponse:
+    """One call; bounded transient retry iff the call is idempotent.
+
+    The single retry skeleton for mint and client calls. Non-
+    transient errors raise immediately; transient failure on a
+    non-idempotent call raises after the first attempt, because the
+    side effect may already have landed.
+    """
+    last: Exception | None = None
+    attempts = _MAX_ATTEMPTS if idempotent else 1
+    for attempt in range(attempts):
+        if attempt:
+            await sleep(_BACKOFF_SECONDS[attempt - 1])
+        try:
+            response = await transport.request(
+                method, url, headers=headers, json_body=json_body
+            )
+        except TransportError as exc:
+            last = exc
+            continue
+        if ok(response.status):
+            return response
+        error = _map_error(response, context)
+        if idempotent and isinstance(error, GitHubTransientError):
+            last = error
+            continue
+        raise error
+    raise GitHubTransientError(
+        f"{context}: transient failure after {attempts} attempt(s): {last}"
+    )
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -478,8 +529,6 @@ class Issue(_Model):
     body: str = ""
     state: str
     labels: list[str] = Field(default_factory=list)
-    html_url: str
-    updated_at: datetime
 
     @field_validator("body", mode="before")
     @classmethod
@@ -497,10 +546,7 @@ class Issue(_Model):
 
 
 class Comment(_Model):
-    id: int
     body: str
-    html_url: str
-    created_at: datetime
 
 
 class _Ref(_Model):
@@ -514,7 +560,6 @@ class _AutoMerge(_Model):
 
 class PullRequest(_Model):
     number: int
-    title: str
     state: str
     draft: bool = False
     # ``merged`` is present on single-PR reads, absent on list reads;
@@ -524,7 +569,6 @@ class PullRequest(_Model):
     node_id: str
     html_url: str
     head: _Ref
-    base: _Ref
     auto_merge: _AutoMerge | None = None
 
     @property
@@ -547,23 +591,17 @@ class PullRequest(_Model):
     def head_sha(self) -> str:
         return self.head.sha
 
-    @property
-    def base_ref(self) -> str:
-        return self.base.ref
-
 
 class Review(_Model):
     id: int
     state: str
     commit_id: str | None = None
-    html_url: str
 
 
 class CheckRun(_Model):
     name: str
     status: str  # queued | in_progress | completed
     conclusion: str | None = None  # success | failure | ... once completed
-    html_url: str | None = None
 
 
 class _CheckRuns(_Model):
@@ -574,7 +612,6 @@ class _CheckRuns(_Model):
 class MergeResult(_Model):
     sha: str
     merged: bool
-    message: str
 
 
 class _BranchCommit(_Model):
@@ -590,22 +627,15 @@ class Branch(_Model):
         return self.commit.sha
 
 
-class MergeMethod(StrEnum):
-    MERGE = "MERGE"
-    SQUASH = "SQUASH"
-    REBASE = "REBASE"
-
-
 class ReviewEvent(StrEnum):
     APPROVE = "APPROVE"
     REQUEST_CHANGES = "REQUEST_CHANGES"
-    COMMENT = "COMMENT"
 
 
 _ARM_MUTATION = """
-mutation ArmAutoMerge($id: ID!, $oid: GitObjectID!, $method: PullRequestMergeMethod!) {
+mutation ArmAutoMerge($id: ID!, $oid: GitObjectID!) {
   enablePullRequestAutoMerge(input: {
-    pullRequestId: $id, expectedHeadOid: $oid, mergeMethod: $method
+    pullRequestId: $id, expectedHeadOid: $oid, mergeMethod: MERGE
   }) { pullRequest { number } }
 }
 """
@@ -620,8 +650,21 @@ mutation DisarmAutoMerge($id: ID!) {
 
 
 def _split_repo(repo: str) -> tuple[str, str]:
+    """Validate ``owner/name`` strictly before it enters a URL path.
+
+    Callers interpolate the result into request paths carrying the
+    installation token, so shape alone is not enough: the charset
+    is GitHub's (owner alphanumerics/hyphens; name also dots and
+    underscores), which excludes ``?``, ``#``, ``/``, ``%``, and
+    whitespace endpoint escapes.
+    """
     owner, sep, name = repo.partition("/")
-    if not sep or not owner or not name or "/" in name:
+    if (
+        not sep
+        or not re.fullmatch(r"[A-Za-z0-9-]+", owner)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", name)
+        or name in (".", "..")
+    ):
         raise ValueError(f"repo must be 'owner/name', got {repo!r}")
     return owner, name
 
@@ -629,10 +672,9 @@ def _split_repo(repo: str) -> tuple[str, str]:
 class GitHubClient:
     """Typed GitHub surface for the pipeline; fence protocol included.
 
-    Pagination is not followed (``per_page=100``): every list here is
-    head-branch- or SHA-scoped at crew volume. If a list ever matters
-    beyond 100 entries, that is a design change, not a silent cap to
-    discover in production -- it is stated here instead.
+    shortcut: pagination not followed (per_page=100; truncation
+    raises instead of returning a subset), upgrade to page
+    following if a crew list ever legitimately exceeds 100 entries.
     """
 
     def __init__(
@@ -654,12 +696,6 @@ class GitHubClient:
         auth = GitHubAppAuth(GitHubAppConfig.from_env(env), transport)
         return cls(auth, transport)
 
-    async def __aenter__(self) -> "GitHubClient":
-        return self
-
-    async def __aexit__(self, *exc: object) -> None:
-        await self.revoke_token()
-
     async def revoke_token(self) -> None:
         """Revoke the installation token. Call at batch end."""
         await self._auth.revoke()
@@ -678,42 +714,30 @@ class GitHubClient:
     ) -> HttpResponse:
         """One authorized call; bounded transient retry iff idempotent."""
         token = await self._auth.token()
-        last: Exception | None = None
-        attempts = _MAX_ATTEMPTS if idempotent else 1
-        for attempt in range(attempts):
-            if attempt:
-                await self._sleep(_BACKOFF_SECONDS[attempt - 1])
-            try:
-                response = await self._transport.request(
-                    method,
-                    API_BASE + path,
-                    headers=_headers(token),
-                    json_body=json_body,
-                )
-            except TransportError as exc:
-                last = exc
-                continue
-            if 200 <= response.status < 300 or response.status in allow_statuses:
-                return response
-            error = _map_error(response, context)
-            if idempotent and isinstance(error, GitHubTransientError):
-                last = error
-                continue
-            raise error
-        raise GitHubTransientError(
-            f"{context}: transient failure after {attempts} attempt(s): {last}"
+        return await _send_with_retry(
+            self._transport,
+            self._sleep,
+            method,
+            API_BASE + path,
+            headers=_headers(token),
+            json_body=json_body,
+            idempotent=idempotent,
+            context=context,
+            ok=lambda status: 200 <= status < 300 or status in allow_statuses,
         )
 
     async def _graphql(
         self, query: str, variables: Mapping[str, Any], *, context: str
     ) -> dict[str, Any]:
-        # Arm/disarm are desired-state mutations; the fence verifies
-        # by reading regardless, so transient retry cannot mislead it.
+        # Not retried: arm is not idempotent (a lost response after a
+        # successful arm retries into "already armed", converting
+        # success to failure). The fence verifies by reading state;
+        # its reconciler is the retry for disarm.
         response = await self._request(
             "POST",
             "/graphql",
             json_body={"query": query, "variables": dict(variables)},
-            idempotent=True,
+            idempotent=False,
             context=context,
         )
         payload = response.json()
@@ -837,12 +861,12 @@ class GitHubClient:
         return PullRequest.model_validate(response.json())
 
     async def list_pull_requests_by_head(
-        self, repo: str, head_branch: str, *, state: str = "open"
+        self, repo: str, head_branch: str
     ) -> list[PullRequest]:
-        """PRs whose head is exactly ``head_branch`` (verify-only entry)."""
+        """Open PRs whose head is exactly ``head_branch`` (verify-only)."""
         owner, _ = _split_repo(repo)
         query = urllib.parse.urlencode(
-            {"state": state, "head": f"{owner}:{head_branch}", "per_page": 100}
+            {"state": "open", "head": f"{owner}:{head_branch}", "per_page": 100}
         )
         response = await self._request(
             "GET",
@@ -850,7 +874,15 @@ class GitHubClient:
             idempotent=True,
             context=f"list PRs {repo} head={head_branch}",
         )
-        prs = [PullRequest.model_validate(item) for item in response.json()]
+        payload = response.json()
+        if len(payload) >= 100:
+            # Full page: an exact-head match could sit on page 2.
+            # Raise rather than report "no PR" from a subset.
+            raise GitHubError(
+                f"list PRs {repo} head={head_branch}: full page of 100, "
+                "result may be truncated"
+            )
+        prs = [PullRequest.model_validate(item) for item in payload]
         # The API filter is trusted but verified: exact head match only.
         return [pr for pr in prs if pr.head_ref == head_branch]
 
@@ -884,7 +916,6 @@ class GitHubClient:
         number: int,
         *,
         head_sha: str,
-        method: MergeMethod = MergeMethod.MERGE,
     ) -> MergeResult:
         """Direct-merge pinned to ``head_sha``. Not retried.
 
@@ -895,22 +926,36 @@ class GitHubClient:
         response = await self._request(
             "PUT",
             f"/repos/{repo}/pulls/{number}/merge",
-            json_body={"sha": head_sha, "merge_method": method.value.lower()},
+            json_body={"sha": head_sha, "merge_method": "merge"},
             idempotent=False,
             context=f"merge PR {repo}#{number}",
         )
         return MergeResult.model_validate(response.json())
 
     async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]:
-        """Check runs (GitHub Actions) for a commit; CI-wait input."""
+        """Check runs (GitHub Actions) for a commit; CI-wait input.
+
+        Raises if GitHub reports more runs than the page holds: a
+        subset must never read as all-green on the ship path.
+        shortcut: check-runs only, no combined-status endpoint,
+        upgrade if a required check ever reports via the status API.
+        """
         _split_repo(repo)
+        quoted_sha = urllib.parse.quote(sha, safe="")
         response = await self._request(
             "GET",
-            f"/repos/{repo}/commits/{sha}/check-runs?per_page=100",
+            f"/repos/{repo}/commits/{quoted_sha}/check-runs?per_page=100",
             idempotent=True,
             context=f"check runs {repo}@{sha[:12]}",
         )
-        return _CheckRuns.model_validate(response.json()).check_runs
+        page = _CheckRuns.model_validate(response.json())
+        if page.total_count > len(page.check_runs):
+            raise GitHubError(
+                f"check runs {repo}@{sha[:12]}: {page.total_count} runs "
+                f"reported, page holds {len(page.check_runs)}; "
+                "refusing to judge CI from a subset"
+            )
+        return page.check_runs
 
     # -- branches ----------------------------------------------------------
 
@@ -950,8 +995,6 @@ class GitHubClient:
         repo: str,
         pr_number: int,
         head_sha: str,
-        *,
-        method: MergeMethod = MergeMethod.MERGE,
     ) -> None:
         """Arm auto-merge pinned to the approved head (expectedHeadOid).
 
@@ -962,7 +1005,7 @@ class GitHubClient:
         pr = await self.read_pull_request(repo, pr_number)
         await self._graphql(
             _ARM_MUTATION,
-            {"id": pr.node_id, "oid": head_sha, "method": method.value},
+            {"id": pr.node_id, "oid": head_sha},
             context=f"arm auto-merge {repo}#{pr_number}",
         )
 

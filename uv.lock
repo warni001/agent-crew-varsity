@@ -3,10 +3,10 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
-    "python_full_version < '3.14' and platform_python_implementation != 'PyPy'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy'",
+    "python_full_version < '3.14' and platform_python_implementation != 'PyPy'",
     "python_full_version < '3.14' and platform_python_implementation == 'PyPy'",
 ]
 
@@ -21,7 +21,6 @@ dependencies = [
     { name = "cryptography" },
     { name = "pydantic-ai" },
     { name = "pydantic-ai-harness" },
-    { name = "tenacity" },
 ]
 
 [package.dev-dependencies]
@@ -39,7 +38,6 @@ requires-dist = [
     { name = "cryptography", specifier = "==51.0.1" },
     { name = "pydantic-ai", specifier = "==2.81.0" },
     { name = "pydantic-ai-harness", specifier = "==0.81.0" },
-    { name = "tenacity", specifier = "==9.1.4" },
 ]
 
 [package.metadata.requires-dev]

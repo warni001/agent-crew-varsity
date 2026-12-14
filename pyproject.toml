@@ -6,8 +6,6 @@ requires-python = ">=3.12"
 dependencies = [
     "pydantic-ai==2.81.0",
     "pydantic-ai-harness==0.81.0",
-    # <9.2: pydantic-ai 2.81.0's google extra caps tenacity below 9.2.
-    "tenacity==9.1.4",
     "azure-data-tables==12.7.0",
     "azure-identity==1.27.1",
     "cryptography==51.0.1",

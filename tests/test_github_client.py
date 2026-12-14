@@ -24,6 +24,7 @@ from varsity.github import (
     GitHubAuthError,
     GitHubClient,
     GitHubConfigError,
+    GitHubError,
     GitHubGraphQLError,
     GitHubNotFoundError,
     GitHubPermissionError,
@@ -149,8 +150,53 @@ def test_config_from_env_escaped_pem_and_bad_installation() -> None:
     assert "\n" in config.private_key_pem
     assert PEM not in repr(config)  # PEM never reprs/logs
     env["VARSITY_GITHUB_INSTALLATION_ID"] = "seven"
-    with pytest.raises(GitHubConfigError, match="not an integer"):
+    with pytest.raises(GitHubConfigError, match="positive integer"):
         GitHubAppConfig.from_env(env)
+
+
+def test_config_rejects_non_positive_ids_and_bad_pem() -> None:
+    base = {
+        "VARSITY_GITHUB_APP_ID": "12345",
+        "VARSITY_GITHUB_INSTALLATION_ID": "7",
+        "VARSITY_GITHUB_APP_PRIVATE_KEY": PEM,
+    }
+    for name, bad in (
+        ("VARSITY_GITHUB_APP_ID", "0"),
+        ("VARSITY_GITHUB_APP_ID", "-1"),
+        ("VARSITY_GITHUB_APP_ID", "12a45"),
+        ("VARSITY_GITHUB_INSTALLATION_ID", "0"),
+        ("VARSITY_GITHUB_INSTALLATION_ID", "-3"),
+        ("VARSITY_GITHUB_INSTALLATION_ID", "7_0"),
+        ("VARSITY_GITHUB_INSTALLATION_ID", "+7"),
+    ):
+        with pytest.raises(GitHubConfigError, match="positive integer"):
+            GitHubAppConfig.from_env({**base, name: bad})
+    with pytest.raises(GitHubConfigError, match="PEM"):
+        GitHubAppConfig.from_env(
+            {**base, "VARSITY_GITHUB_APP_PRIVATE_KEY": "not a pem"}
+        )
+    # Direct construction validates too: one validator, every path.
+    with pytest.raises(GitHubConfigError, match="positive integer"):
+        GitHubAppConfig(app_id="0", installation_id=7, private_key_pem=PEM)
+    with pytest.raises(GitHubConfigError, match="positive integer"):
+        GitHubAppConfig(app_id="12345", installation_id=0, private_key_pem=PEM)
+
+
+async def test_encrypted_pem_is_typed_config_error() -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    encrypted = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(b"hunter2"),
+    ).decode()
+    config = GitHubAppConfig(
+        app_id="12345", installation_id=7, private_key_pem=encrypted
+    )
+    auth = GitHubAppAuth(
+        config, FakeTransport(lambda call: _mint_ok()), now=lambda: NOW
+    )
+    with pytest.raises(GitHubConfigError, match="not a loadable PEM"):
+        await auth.token()
 
 
 # -- JWT + token lifecycle --------------------------------------------------
@@ -511,3 +557,246 @@ async def test_kill_fence_over_real_client_hard_stop() -> None:
 
     state["requirements_met"] = True  # later CI-green must not merge
     assert not state["merged"]
+
+
+# -- audit fix pass: revoke, truncation, payloads, transport -----------------
+
+
+async def test_revoke_failure_keeps_handle_for_retry() -> None:
+    deletes = 0
+    mints = 0
+
+    def handler(call: Call) -> HttpResponse:
+        nonlocal deletes, mints
+        if call.method == "DELETE":
+            deletes += 1
+            if deletes == 1:
+                return _json(500, {"message": "boom"})
+            if deletes == 2:
+                raise TransportError("connection reset")
+            return HttpResponse(status=204, headers={}, body=b"")
+        mints += 1
+        return _mint_ok()
+
+    transport = FakeTransport(handler)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    auth = GitHubAppAuth(_config(), transport, now=lambda: NOW, sleep=no_sleep)
+    assert await auth.token() == TOKEN
+
+    # 5xx: typed transient, cache intact -- the handle survives.
+    with pytest.raises(GitHubTransientError):
+        await auth.revoke()
+    assert await auth.token() == TOKEN
+    assert mints == 1  # still the same cached token, not a fresh mint
+
+    # Network failure: wrapped as transient, cache still intact.
+    with pytest.raises(GitHubTransientError):
+        await auth.revoke()
+    assert await auth.token() == TOKEN
+    assert mints == 1
+
+    await auth.revoke()  # third attempt confirms; cache clears
+    assert deletes == 3
+    assert await auth.token() == TOKEN
+    assert mints == 2  # fresh mint only after confirmed revoke
+
+
+async def test_check_runs_truncation_raises() -> None:
+    def handler(call: Call) -> HttpResponse:
+        return _json(
+            200,
+            {
+                "total_count": 101,
+                "check_runs": [
+                    {"name": "test", "status": "completed", "conclusion": "success"}
+                ],
+            },
+        )
+
+    client, _ = _client(_with_mint(handler))
+    with pytest.raises(GitHubError, match="refusing to judge CI from a subset"):
+        await client.list_check_runs(REPO, "abc123")
+
+
+async def test_list_prs_full_page_raises() -> None:
+    def handler(call: Call) -> HttpResponse:
+        return _json(200, [_pr_payload(number=n) for n in range(100)])
+
+    client, _ = _client(_with_mint(handler))
+    with pytest.raises(GitHubError, match="may be truncated"):
+        await client.list_pull_requests_by_head(REPO, "crew/task-1")
+
+
+async def test_label_close_and_create_pr_payloads() -> None:
+    seen: list[Call] = []
+
+    def handler(call: Call) -> HttpResponse:
+        seen.append(call)
+        if call.url.endswith("/labels"):
+            return _json(200, [{"name": "crew-task"}, {"name": "stalled"}])
+        if call.method == "PATCH":
+            return _json(
+                200,
+                {
+                    "number": 1,
+                    "title": "t",
+                    "body": "b",
+                    "state": "closed",
+                    "labels": [],
+                },
+            )
+        if call.url.endswith("/pulls"):
+            return _json(201, _pr_payload())
+        raise AssertionError(call.url)
+
+    client, _ = _client(_with_mint(handler))
+    labels = await client.add_labels(REPO, 1, ["stalled"])
+    assert labels == ["crew-task", "stalled"]
+    assert seen[-1].json_body == {"labels": ["stalled"]}
+
+    issue = await client.close_issue(REPO, 1)
+    assert issue.state == "closed"
+    assert seen[-1].json_body == {"state": "closed"}
+
+    pr = await client.create_pull_request(
+        REPO, title="task", head="crew/task-1", base="main", body="body"
+    )
+    assert pr.number == 42
+    assert seen[-1].json_body == {
+        "title": "task",
+        "head": "crew/task-1",
+        "base": "main",
+        "body": "body",
+    }
+
+
+async def test_graphql_transient_never_retried() -> None:
+    graphql_posts = 0
+
+    def handler(call: Call) -> HttpResponse:
+        nonlocal graphql_posts
+        if call.url.endswith("/graphql"):
+            graphql_posts += 1
+            return _json(500, {"message": "boom"})
+        return _json(200, _pr_payload())
+
+    client, _ = _client(_with_mint(handler))
+    with pytest.raises(GitHubTransientError):
+        await client.arm_auto_merge(REPO, 42, "abc123")
+    # Arm is not idempotent: one attempt, fence verifies by reading.
+    assert graphql_posts == 1
+
+
+async def test_repo_charset_and_sha_quoting() -> None:
+    client, transport = _client(_with_mint(lambda call: _json(200, {})))
+    for bad in ("a/b?x=1", "a b/c", "a/..", "a/b/c", "a/b#frag", "a_b/c"):
+        with pytest.raises(ValueError, match="owner/name"):
+            await client.get_issue(bad, 1)
+    assert transport.calls == []
+
+    def handler(call: Call) -> HttpResponse:
+        assert "/commits/a%2Fb%3Fx/check-runs" in call.url
+        return _json(200, {"total_count": 0, "check_runs": []})
+
+    client, _ = _client(_with_mint(handler))
+    assert await client.list_check_runs(REPO, "a/b?x") == []
+
+
+# -- UrllibTransport (fake opener) --------------------------------------------
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+async def test_urllib_transport_success_and_json_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    from varsity.github import UrllibTransport
+
+    seen: dict[str, Any] = {}
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeHTTPResponse:
+        seen["url"] = request.full_url
+        seen["method"] = request.get_method()
+        seen["data"] = request.data
+        seen["headers"] = dict(request.header_items())
+        seen["timeout"] = timeout
+        return _FakeHTTPResponse(201, {"X-RateLimit-Remaining": "59"}, b"{}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    transport = UrllibTransport()
+    response = await transport.request(
+        "POST",
+        "https://api.github.com/x",
+        headers={"Authorization": "Bearer t"},
+        json_body={"a": 1},
+    )
+    assert response.status == 201
+    assert response.headers == {"x-ratelimit-remaining": "59"}  # lowercased
+    assert response.body == b"{}"
+    assert seen["method"] == "POST"
+    assert json.loads(seen["data"]) == {"a": 1}
+    assert seen["headers"]["Content-type"] == "application/json"
+    assert seen["timeout"] == 30.0
+
+
+async def test_urllib_transport_http_error_is_response_not_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    from varsity.github import UrllibTransport
+
+    def fake_urlopen(request: Any, timeout: float) -> Any:
+        headers = Message()
+        headers["Retry-After"] = "60"
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "rate limited", headers, io.BytesIO(b"slow down")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    response = await UrllibTransport().request(
+        "GET", "https://api.github.com/x", headers={}, json_body=None
+    )
+    assert response.status == 429
+    assert response.headers["retry-after"] == "60"
+    assert response.body == b"slow down"
+
+
+async def test_urllib_transport_network_failure_raises_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    from varsity.github import UrllibTransport
+
+    def fake_urlopen(request: Any, timeout: float) -> Any:
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(TransportError, match="connection refused"):
+        await UrllibTransport().request(
+            "GET", "https://api.github.com/x", headers={}, json_body=None
+        )

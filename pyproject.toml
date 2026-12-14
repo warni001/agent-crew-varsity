@@ -12,6 +12,9 @@ dependencies = [
     "azure-identity==1.27.1",
 ]
 
+[project.scripts]
+varsity-refresh-prices = "varsity.catalog:main"
+
 [dependency-groups]
 dev = [
     "pytest==9.2.0",

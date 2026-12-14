@@ -53,11 +53,21 @@ class DeploymentPrices(BaseModel):
 
 class PriceTable(BaseModel):
     deployments: dict[str, DeploymentPrices]
+    #: Deployment -> Azure Retail Prices catalog display name, when it
+    #: does not normalize to the deployment name (refresh matching).
+    catalog_names: dict[str, str] = Field(default_factory=dict)
+    #: Response model name -> deployment row (dated snapshots etc.).
+    aliases: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
     def load_default(cls) -> Self:
         text = resources.files("varsity").joinpath("model_prices.json").read_text()
         return cls.model_validate(json.loads(text))
+
+    def resolve(self, model_name: str | None) -> str:
+        """Deployment row key for a response model name, via aliases."""
+        name = model_name or ""
+        return self.aliases.get(name, name)
 
     def price_response(self, response: ModelResponse) -> Decimal:
         """PriceFunc for SpendLimits: Decimal cost, or raise (fail closed)."""
@@ -66,7 +76,7 @@ class PriceTable(BaseModel):
             raise MissingUsageError(
                 f"no usage on response from {response.model_name!r}; refusing to price at $0"
             )
-        prices = self.deployments.get(response.model_name or "")
+        prices = self.deployments.get(self.resolve(response.model_name))
         if prices is None:
             raise UnknownDeploymentError(
                 f"no price row for deployment {response.model_name!r}"

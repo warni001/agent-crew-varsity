@@ -140,13 +140,27 @@ def test_cache_token_pricing() -> None:
 
 
 def test_cache_tokens_without_rate_raise() -> None:
-    table = PriceTable.load_default()  # sol row has no cached rate yet
+    # Bundled sol/astra rows now carry cached rates (ported); a row
+    # without one must still fail closed on cache tokens.
+    table = PriceTable(
+        deployments={
+            "m": DeploymentPrices(
+                tiers=[
+                    PriceTier(
+                        min_input_tokens=0,
+                        input_per_million=Decimal("2"),
+                        output_per_million=Decimal("10"),
+                    )
+                ]
+            )
+        }
+    )
     response = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(
             input_tokens=1000, cache_read_tokens=500, output_tokens=10
         ),
-        model_name="gpt-6-2-sol",
+        model_name="m",
     )
     with pytest.raises(MissingUsageError):
         table.price_response(response)

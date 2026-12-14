@@ -13,6 +13,7 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.usage import RequestUsage
 
 _PER_MILLION = Decimal(1_000_000)
 
@@ -71,15 +72,18 @@ class PriceTable(BaseModel):
 
     def price_response(self, response: ModelResponse) -> Decimal:
         """PriceFunc for SpendLimits: Decimal cost, or raise (fail closed)."""
-        usage = response.usage
+        return self.price_usage(response.model_name, response.usage)
+
+    def price_usage(self, model_name: str | None, usage: RequestUsage | None) -> Decimal:
+        """Price one usage record; missing usage/unknown model raises."""
         if usage is None or usage.unmeasured_requests or (usage.input_tokens == 0 and usage.output_tokens == 0):
             raise MissingUsageError(
-                f"no usage on response from {response.model_name!r}; refusing to price at $0"
+                f"no usage on response from {model_name!r}; refusing to price at $0"
             )
-        prices = self.deployments.get(self.resolve(response.model_name))
+        prices = self.deployments.get(self.resolve(model_name))
         if prices is None:
             raise UnknownDeploymentError(
-                f"no price row for deployment {response.model_name!r}"
+                f"no price row for deployment {model_name!r}"
             )
         tier = prices.tier_for(usage.input_tokens)
         cache_read = usage.cache_read_tokens
@@ -87,12 +91,12 @@ class PriceTable(BaseModel):
         if cache_read and tier.cached_input_per_million is None:
             raise MissingUsageError(
                 f"{cache_read} cache-read tokens but no cached rate for "
-                f"{response.model_name!r}; refusing input-rate fallback"
+                f"{model_name!r}; refusing input-rate fallback"
             )
         if cache_write and tier.cache_write_per_million is None:
             raise MissingUsageError(
                 f"{cache_write} cache-write tokens but no cache-write rate for "
-                f"{response.model_name!r}; refusing input-rate fallback"
+                f"{model_name!r}; refusing input-rate fallback"
             )
         uncached = max(usage.input_tokens - cache_read - cache_write, 0)
         total = (

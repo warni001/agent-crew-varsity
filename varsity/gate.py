@@ -7,10 +7,16 @@ section 3). A store write that ultimately fails, or missing usage,
 blocks later admissions until reconciled -- never silent undercount.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import WrapModelRequestHandler
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
     Budget,
@@ -19,6 +25,7 @@ from pydantic_ai_harness.spend_limits import (
     Spent,
 )
 
+from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
 
@@ -54,18 +61,56 @@ class _BlockingStore:
             raise
 
 
+@dataclass
+class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
+    """SpendLimits + ledger recording after accrual.
+
+    Hooks wrap_model_request rather than the SpendRecordedEvent
+    stream: an event listener forces streamed model requests, and
+    streaming under budgets must not happen silently (FEATURE-MAP
+    section 2.2). Records the committed response and any billed
+    failed attempts it carries.
+    """
+
+    record: Callable[
+        [AdmissionDeps, str | None, RequestUsage, bool], Awaitable[None]
+    ] | None = field(default=None, repr=False, compare=False)
+
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[AdmissionDeps],
+        *,
+        request_context: ModelRequestContext,
+        handler: WrapModelRequestHandler,
+    ) -> ModelResponse:
+        response = await super().wrap_model_request(
+            ctx, request_context=request_context, handler=handler
+        )
+        if self.record is not None:
+            for attempt in response.failed_attempts or ():
+                if attempt.usage is not None:
+                    await self.record(ctx.deps, attempt.model_name, attempt.usage, True)
+            if response.usage is not None:
+                await self.record(ctx.deps, response.model_name, response.usage, False)
+        return response
+
+
 class SpendGate:
+    """Budgets + admission control + per-role/per-model cost ledger."""
+
     def __init__(
         self,
         store: BatchSpendStore,
         prices: PriceTable,
         *,
+        ledger: SpendLedger | None = None,
         task_cap_usd: Decimal = TASK_CAP_USD,
         total_stop_usd: Decimal = TOTAL_STOP_USD,
         deadline: datetime = DEADLINE,
     ) -> None:
         self._store = _BlockingStore(store, self)
         self._prices = prices
+        self.ledger: SpendLedger = ledger if ledger is not None else InMemorySpendLedger()
         self._task_cap = task_cap_usd
         self._total_stop = total_stop_usd
         self._deadline = deadline
@@ -87,7 +132,7 @@ class SpendGate:
                 self.block(f"unpriceable response: {exc}")
                 raise
 
-        return SpendLimits(
+        return _LedgerSpendLimits(
             budgets=[
                 Budget(
                     usd=self._task_cap,
@@ -106,7 +151,41 @@ class SpendGate:
             store=self._store,
             price=price,
             on_unpriced="raise",
+            record=self._record,
         )
+
+    async def _record(
+        self,
+        deps: AdmissionDeps,
+        model_name: str | None,
+        usage: RequestUsage,
+        failed_attempt: bool,
+    ) -> None:
+        """Ledger one accrued response with role/model attribution.
+
+        A ledger write that fails blocks admissions, same rule as a
+        failed counter write: never proceed on known-wrong accounting.
+        """
+        spend = SpendEvent(
+            admission_id=deps.admission_id,
+            role=deps.role,
+            model=self._prices.resolve(model_name),
+            input_tokens=usage.input_tokens,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            output_tokens=usage.output_tokens,
+            usd=self._prices.price_usage(model_name, usage),
+            failed_attempt=failed_attempt,
+        )
+        try:
+            await self.ledger.append(spend)
+        except Exception as exc:
+            self.block(f"spend ledger write failed: {exc!r}")
+            raise
+
+    async def cost_report(self, admission_id: str | None = None) -> CostReport:
+        """Queryable totals: overall, or one admission's rollup."""
+        return await self.ledger.report(admission_id)
 
     async def check_admission(self, *, now: datetime | None = None) -> None:
         """Refuse before admitting work: blocked, deadline, $190 total."""

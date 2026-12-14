@@ -47,18 +47,17 @@ from varsity.models import (
 from varsity.sandbox import BlobMailbox, RemoteSandboxBackend, SandboxLaunch, launch_sandbox
 from varsity.sandbox_worker import extract_tree_archive, make_checkout_archive
 
-_PROTECTED_PREFIXES = (".git/", ".github/workflows/", "secrets/")
-_PROTECTED_NAMES = frozenset({".env"})
+_PROTECTED_SEGMENTS = frozenset({".git", "secrets"})
 
 
 def is_protected_path(path: str) -> bool:
-    """Paths the crew may never plan, change, or stage."""
+    """Paths the crew may never plan, change, or stage, at any depth."""
     parts = PurePosixPath(path).parts
     return (
-        path in _PROTECTED_NAMES
-        or path.startswith(".env.")
-        or any(path.startswith(prefix) for prefix in _PROTECTED_PREFIXES)
-        or "secrets" in parts
+        any(part in _PROTECTED_SEGMENTS for part in parts)
+        or any(part == ".env" or part.startswith(".env.") for part in parts)
+        or path.startswith(".github/workflows/")
+        or "/.github/workflows/" in path
         or path.endswith((".pem", ".key"))
     )
 
@@ -73,16 +72,21 @@ class SyncConflict(PipelineStall):
         self.paths = list(paths)
 
 
+# Owner bound, not config: initial attempt + one repair, no round 3.
+MAX_CYCLES = 2
+# shortcut: reviewer judges diff-in-prompt capped at 120k chars and a
+# truncated diff stalls the task; upgrade to per-file review chunks
+# when a real task diff exceeds the cap.
+DIFF_MAX_CHARS = 120_000
+AUTHOR_NAME = "agent-crew-varsity[bot]"
+AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
+
+
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
     test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
     test_timeout_seconds: float = 1800.0
     task_timeout_seconds: float = 59 * 60
-    max_cycles: int = 2  # initial attempt + one repair; no round 3
-    audit_on_stall: bool = True
-    diff_max_chars: int = 120_000
-    author_name: str = "agent-crew-varsity[bot]"
-    author_email: str = "agent-crew-varsity[bot]@users.noreply.github.com"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "PipelineConfig":
@@ -115,7 +119,6 @@ class GitHubPipelineClient(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class WorkspaceState:
-    branch_existed: bool
     head_sha: str
 
 
@@ -178,10 +181,10 @@ class LocalGitWorkspace:
         }
         env.update(
             {
-                "GIT_AUTHOR_NAME": self._config.author_name,
-                "GIT_AUTHOR_EMAIL": self._config.author_email,
-                "GIT_COMMITTER_NAME": self._config.author_name,
-                "GIT_COMMITTER_EMAIL": self._config.author_email,
+                "GIT_AUTHOR_NAME": AUTHOR_NAME,
+                "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
+                "GIT_COMMITTER_NAME": AUTHOR_NAME,
+                "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
                 "GIT_TERMINAL_PROMPT": "0",
             }
         )
@@ -240,9 +243,11 @@ class LocalGitWorkspace:
             await self._git(
                 "checkout", "-B", admission.branch, f"origin/{admission.base_branch}"
             )
-        return WorkspaceState(branch_existed=existed, head_sha=await self.head_sha())
+        return WorkspaceState(head_sha=await self.head_sha())
 
     async def list_files(self, *, limit: int = 500) -> list[str]:
+        # shortcut: planner sees first 500 tracked files; upgrade to a
+        # tree summary when a repo outgrows it.
         result = await self._git("ls-files")
         return result.stdout.splitlines()[:limit]
 
@@ -513,7 +518,7 @@ class Pipeline:
         plan_needed = not verify_only
         findings: list[str] = []
 
-        for cycle in range(1, self.config.max_cycles + 1):
+        for cycle in range(1, MAX_CYCLES + 1):
             self._check_deadline(state)
             if plan_needed:
                 state.plan = await self._plan(state, workspace, findings)
@@ -536,7 +541,7 @@ class Pipeline:
             if test.exit_code != 0:
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
                 state.findings = findings
-                if cycle == self.config.max_cycles:
+                if cycle == MAX_CYCLES:
                     return await self._stall(
                         state, "second stall: test gate failed after repair"
                     )
@@ -551,7 +556,7 @@ class Pipeline:
             if verdict.approved:
                 return await self._ship(state, workspace)
             findings = list(verdict.findings) or ["reviewer rejected without findings"]
-            if cycle == self.config.max_cycles:
+            if cycle == MAX_CYCLES:
                 return await self._stall(
                     state, "second stall: reviewer rejected after repair"
                 )
@@ -682,8 +687,12 @@ class Pipeline:
         await self.gate.check_admission()
         assert state.issue is not None
         diff = await workspace.diff(
-            state.admission.base_branch, max_chars=self.config.diff_max_chars
+            state.admission.base_branch, max_chars=DIFF_MAX_CHARS
         )
+        if "[diff truncated by pipeline]" in diff:
+            raise PipelineStall(
+                "diff exceeds reviewer cap; refusing approval on a partial diff"
+            )
         plan_text = (
             state.plan.model_dump_json(indent=2)
             if state.plan is not None
@@ -777,7 +786,7 @@ class Pipeline:
         )
 
     async def _audit(self, state: _State, reason: str) -> Prescription | None:
-        if not self.config.audit_on_stall or state.issue is None:
+        if state.issue is None:
             return None
         try:
             await self.gate.check_admission()
@@ -822,8 +831,13 @@ class Pipeline:
                     for role, bucket in sorted(admission_cost.by_role.items())
                 }
                 total = admission_cost.usd
-        except Exception:
-            state.findings = [*state.findings, "cost report unavailable"]
+        except Exception as exc:
+            state.findings = [
+                *state.findings,
+                f"cost unknown: cost report unavailable "
+                f"({type(exc).__name__}: {exc}); "
+                "total_cost_usd is not evidence of zero spend",
+            ]
         return TaskOutcome(
             status=status,
             admission_id=state.admission.admission_id,

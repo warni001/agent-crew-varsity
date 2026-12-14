@@ -76,7 +76,7 @@ class FakeWorkspace:
 
     async def prepare(self, admission: Admission) -> WorkspaceState:
         self.events.append("prepare")
-        return WorkspaceState(branch_existed=False, head_sha=self.head)
+        return WorkspaceState(head_sha=self.head)
 
     async def list_files(self, *, limit: int = 500) -> list[str]:
         return ["varsity/x.py", "ponytail.md"][:limit]
@@ -375,8 +375,15 @@ async def test_tested_tree_gate_refuses_changed_tree(tmp_path: Path) -> None:
 
 
 def test_ponytail_vendored_and_in_role_instructions() -> None:
+    import hashlib
+
     root = Path(__file__).resolve().parents[1]
-    text = (root / "ponytail.md").read_text()
+    raw = (root / "ponytail.md").read_bytes()
+    # Byte-identical to agent-crew's ponytail.md; drift fails here.
+    assert hashlib.sha256(raw).hexdigest() == (
+        "11cf34e099b4940733cacc0fdbf36b4b6a784ff2f1c43e5dca23f597258e1c87"
+    )
+    text = raw.decode()
     assert load_ponytail_text() == text  # runtime load, identity by construction
 
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
@@ -394,6 +401,8 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
 
     builder_instructions = cast(str, agents.builder._instructions[0].instruction)  # noqa: SLF001
     reviewer_instructions = cast(str, agents.reviewer._instructions[0].instruction)  # noqa: SLF001
+    planner_instructions = cast(str, agents.planner._instructions[0].instruction)  # noqa: SLF001
+    auditor_instructions = cast(str, agents.auditor._instructions[0].instruction)  # noqa: SLF001
     for phrase in [
         "Does it need to exist?",
         "Reuse the codebase.",
@@ -401,14 +410,60 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
         "Installed dep.",
         "One line.",
         "Minimum that works.",
-        "trust-boundary validation",
-        "data-loss handling",
-        "accessibility",
-        "No building for later",
+        "Trust-boundary validation",
+        "Data-loss handling",
+        "Accessibility",
+        "No abstraction, config, or boilerplate",
         "shortcut: <limit>, <when to upgrade>",
         "What was skipped / not checked, plus the risk.",
+        "without Reviewer sign-off there is no merge",
     ]:
         assert phrase in builder_instructions
     assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
-    assert text in builder_instructions  # verbatim, not substance
+    # Verbatim in every role, not substance, not a reference.
+    assert text in builder_instructions
     assert text in reviewer_instructions
+    assert text in planner_instructions
+    assert text in auditor_instructions
+
+
+def test_protected_paths_at_any_depth() -> None:
+    from varsity.pipeline import is_protected_path
+
+    for path in [
+        ".env",
+        "sub/.env",
+        "sub/.env.local",
+        ".git/config",
+        "sub/.git/config",
+        "a/secrets/key.txt",
+        ".github/workflows/ci.yml",
+        "x/y.pem",
+    ]:
+        assert is_protected_path(path), path
+    for path in ["varsity/pipeline.py", "docs/env.md", "src/environment.py"]:
+        assert not is_protected_path(path), path
+
+
+def test_admission_refuses_base_or_protected_task_branch() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from varsity.models import Admission
+
+    for branch in ["main", "master", "HEAD"]:
+        with pytest.raises(ValidationError):
+            Admission(
+                admission_id="a",
+                repo="o/r",
+                issue_number=1,
+                task_branch=branch,
+            )
+    with pytest.raises(ValidationError):
+        Admission(
+            admission_id="a",
+            repo="o/r",
+            issue_number=1,
+            base_branch="develop",
+            task_branch="develop",
+        )

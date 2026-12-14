@@ -56,6 +56,21 @@ class Admission(_Contract):
     def branch(self) -> str:
         return self.task_branch or f"crew/task-{self.issue_number}"
 
+    @model_validator(mode="after")
+    def _task_branch_never_base_or_protected(self) -> "Admission":
+        # The pipeline pushes HEAD:refs/heads/{branch}; an admission
+        # naming the base branch would bypass PR, review, and fence.
+        if self.branch == self.base_branch or self.branch in {
+            "main",
+            "master",
+            "HEAD",
+        }:
+            raise ValueError(
+                f"task branch {self.branch!r} must not be the base "
+                "branch or a protected ref"
+            )
+        return self
+
 
 class ChangeKind(StrEnum):
     CREATE = "create"

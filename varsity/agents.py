@@ -11,7 +11,7 @@ the reviewer judges the diff and criteria in its prompt.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -36,20 +36,22 @@ PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 def load_ponytail_text(path: Path = PONYTAIL_PATH) -> str:
     """The vendored ponytail.md, read verbatim at runtime.
 
-    Single source of truth: builder/reviewer instructions embed
-    exactly these words, loaded from the file -- no embedded copy,
-    no paraphrase, identity by construction. Missing file fails
-    loud at agent construction, never silently without the rules.
+    Single source of truth: every role's instructions embed exactly
+    these words, loaded from the file -- no embedded copy, no
+    paraphrase, identity by construction. Missing file fails loud
+    at agent construction, never silently without the rules.
+    The vendored file is byte-identical to agent-crew's ponytail.md;
+    a test pins its sha256 so drift fails the suite.
     """
     return path.read_text(encoding="utf-8")
 
-_PLANNER = f"""You are the planner. Turn the issue into a typed Plan.
+_PLANNER = """You are the planner. Turn the issue into a typed Plan.
 files_touched is a staging/scope boundary: name every path the builder
 may create, modify, or delete, including tests and lockfiles.
 acceptance_criteria are observable outcomes the reviewer will judge.
 Scenarios are structured text, not a gate. Approach is prose.
 Do not plan protected paths (.git, .env, secrets, workflow files).
-Follow ponytail.md in the repo root."""
+{ponytail}"""
 
 _BUILDER = """You are the builder. Implement the plan in the sandbox workspace.
 Stay inside files_touched; if the plan is wrong, say so in the summary
@@ -64,24 +66,16 @@ Approve only if the diff satisfies the criteria at the stated head.
 Route defects in scope/approach/files to fault_target=plan and defects
 in implementation/tests to fault_target=build. Findings must be
 specific enough to repair without guessing.
-Check the diff against ponytail.md explicitly: did the builder stop
-at the first rung that fully works, or build past it (new code where
-deletion/reuse/stdlib/an installed dep/one line sufficed)? Any new
-dependency, abstraction, config, or boilerplate for later? Any cut
-from the never-cut list (trust-boundary validation, data-loss
-handling, security, accessibility, anything explicitly asked for)?
-Any unmarked shortcut, or a shortcut marked without its limit and
-upgrade trigger? Convention followed, existing pattern names reused?
-One small test left for non-trivial logic? Summary ends with skipped
-/ not checked plus risk? A ponytail violation is a finding: route
-scope/approach violations to plan, implementation violations to build.
+Check the diff against ponytail.md explicitly, exactly as written
+below. A ponytail violation is a finding: route scope/approach
+violations to plan, implementation violations to build.
 {ponytail}"""
 
-_AUDITOR = f"""You are the auditor. Given deterministic evidence about a stall,
+_AUDITOR = """You are the auditor. Given deterministic evidence about a stall,
 decide whether the test, the plan, or the implementation should change.
 Return null unless the evidence supports a concrete prescription.
 Do not invent facts not in the evidence.
-Follow ponytail.md in the repo root."""
+{ponytail}"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -93,7 +87,6 @@ class RoleModelConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     foundry_endpoint: str
-    api_version: str = "preview"
     planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
     builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
     reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
@@ -123,8 +116,6 @@ class AgentConfig:
 
         return cls(
             foundry_endpoint=endpoint,
-            api_version=values.get("VARSITY_AZURE_API_VERSION", "preview").strip()
-            or "preview",
             planner=role_config(Role.PLANNER),
             builder=role_config(Role.BUILDER),
             reviewer=role_config(Role.REVIEWER),
@@ -168,7 +159,7 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
 
     client = AsyncAzureOpenAI(
         azure_endpoint=config.foundry_endpoint,
-        api_version=config.api_version,
+        api_version="preview",
         azure_ad_token_provider=token_provider,
         max_retries=0,
     )
@@ -210,7 +201,7 @@ def build_role_agents(
             resolved[Role.PLANNER],
             deps_type=AdmissionDeps,
             output_type=Plan,
-            instructions=_PLANNER,
+            instructions=_PLANNER.format(ponytail=ponytail),
             model_settings=settings(Role.PLANNER),
             capabilities=[gate.capability()],
         ),
@@ -239,12 +230,8 @@ def build_role_agents(
             resolved[Role.AUDITOR],
             deps_type=AdmissionDeps,
             output_type=[Prescription, type(None)],
-            instructions=_AUDITOR,
+            instructions=_AUDITOR.format(ponytail=ponytail),
             model_settings=settings(Role.AUDITOR),
             capabilities=[gate.capability()],
         ),
     )
-
-
-# A model factory seam for entrypoints that prefer explicit wiring.
-ModelFactory = Callable[[AgentConfig], Mapping[Role, Model]]

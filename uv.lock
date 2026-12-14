@@ -15,6 +15,7 @@ source = { editable = "." }
 dependencies = [
     { name = "azure-data-tables" },
     { name = "azure-identity" },
+    { name = "cryptography" },
     { name = "pydantic-ai" },
     { name = "pydantic-ai-harness" },
     { name = "tenacity" },
@@ -31,6 +32,7 @@ dev = [
 requires-dist = [
     { name = "azure-data-tables", specifier = "==12.7.0" },
     { name = "azure-identity", specifier = "==1.27.1" },
+    { name = "cryptography", specifier = "==51.0.1" },
     { name = "pydantic-ai", specifier = "==2.81.0" },
     { name = "pydantic-ai-harness", specifier = "==0.81.0" },
     { name = "tenacity", specifier = "==9.1.4" },

@@ -74,11 +74,11 @@ param deploySol bool = true
 @description('Set false to skip the gpt-6-2-astra deployment only. deployModels still gates both models.')
 param deployAstra bool = true
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. OWNER NUMBER: default 10 is a conservative floor, not the agent-crew live value (500); raise on his word once quota on the new account is known.')
-param solCapacity int = 10
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
+param solCapacity int = 500
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-astra. OWNER NUMBER: default 10, same reasoning as solCapacity.')
-param astraCapacity int = 10
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-astra. Owner number: 500 (John, Dec 13).')
+param astraCapacity int = 500
 
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'

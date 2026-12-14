@@ -32,11 +32,10 @@ param deploySol = true
 param deployAstra = true
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
-// Default 10 each is a conservative floor for a new account with
-// unverified quota — not the agent-crew live values. A capacity
+// 500 each, matching agent-crew live values (John, Dec 13). A capacity
 // raised only live by CLI is reset by the next deploy run;
 // export VARSITY_SOL_CAPACITY / VARSITY_ASTRA_CAPACITY to keep a
 // raised value. readEnvironmentVariable returns strings, hence
 // int() around string defaults.
-param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '10'))
-param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '10'))
+param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '500'))
+param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500'))

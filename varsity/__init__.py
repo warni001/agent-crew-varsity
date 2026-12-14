@@ -11,6 +11,7 @@ from varsity.fence import (
     KillFence,
 )
 from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.github import GitHubAppConfig, GitHubClient, GitHubError
 from varsity.ledger import (
     AzureTableSpendLedger,
     CostReport,
@@ -33,6 +34,9 @@ __all__ = [
     "AdmissionsBlockedError",
     "AzureTableSpendLedger",
     "CatalogError",
+    "GitHubAppConfig",
+    "GitHubClient",
+    "GitHubError",
     "CostReport",
     "InMemorySpendLedger",
     "PriceTable",

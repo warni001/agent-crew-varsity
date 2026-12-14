@@ -19,6 +19,12 @@
 //   Storage account (LRS) with the VarsitySpend table for the
 //     spend counters ($3 admission cap, $190 stop line — enforced
 //     in code, counters durable here).
+//   Separate mailbox storage account (LRS) with one private blob
+//     container for the sandbox RPC mailbox. Separate from the
+//     spend account, as in agent-crew: user-delegation SAS
+//     minting needs account-scope blob rights, and that grant
+//     must not reach the spend counters. This template creates
+//     the account and container — no manual step in deploy.sh.
 //   Key Vault (RBAC, purge protection) for the GitHub App
 //     private key (PEM) and the webhook secret. No secret values
 //     in this template; deploy.sh stores them. Receiver and task
@@ -103,11 +109,14 @@ var taskJobName = 'ca-${baseName}-task'
 var sandboxJobName = 'ca-${baseName}-sandbox'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
+var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
+var mailboxContainerName = 'sandbox-mailbox'
 var githubAppPemSecretName = 'github-app-private-key'
 var webhookSecretName = 'github-webhook-secret'
 
 // Built-in role definition IDs.
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
+var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
 var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c' // Contributor (job start/stop is not a narrower built-in role)
@@ -216,6 +225,44 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
 
 resource spendTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
   name: '${storage.name}/default/${spendTableName}'
+}
+
+// --- Storage: sandbox mailbox --------------------------------------
+
+// Separate account from the spend counters, following the proven
+// agent-crew pattern. Reason is scope, not tidiness: minting
+// user-delegation SAS for the sandbox worker requires blob data
+// rights at account scope (the delegation-key operation lives on
+// the account, above any container), so a container-scoped grant
+// alone cannot mint. Account scope on the spend account would
+// hand the task identity blob rights over the money path's
+// account; account scope here reaches only this mailbox. The
+// account holds nothing else — no ledger, no secrets. Shared-key
+// access off: the task identity reaches it via Entra ID and the
+// sandbox worker only ever sees single-blob, direction-scoped,
+// short-TTL SAS URLs minted by the task (slice D). Declared
+// here so the owner's deploy.sh run creates it; no manual step.
+resource mailboxStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: mailboxStorageAccountName
+  location: location
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource mailboxContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${mailboxStorage.name}/default/${mailboxContainerName}'
+  properties: {
+    publicAccess: 'None'
+  }
 }
 
 // --- Foundry + models ----------------------------------------------
@@ -354,6 +401,20 @@ var sharedEnv = [
   {
     name: 'VARSITY_SPEND_TABLE_URL'
     value: spendTableUrl
+  }
+  {
+    // Sandbox mailbox location (not secret). Wave 2 builds
+    // BlobServiceClient(VARSITY_MAILBOX_BLOB_URL, task-identity
+    // credential) and passes VARSITY_MAILBOX_CONTAINER to
+    // BlobMailbox.create. Names only: the receiver carries them
+    // but has no mailbox role assignment — admission never
+    // touches the mailbox; only the task identity does.
+    name: 'VARSITY_MAILBOX_BLOB_URL'
+    value: mailboxStorage.properties.primaryEndpoints.blob
+  }
+  {
+    name: 'VARSITY_MAILBOX_CONTAINER'
+    value: mailboxContainerName
   }
   {
     name: 'FOUNDRY_ENDPOINT'
@@ -646,9 +707,11 @@ resource receiverTaskJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-
   }
 }
 
-// Task job: GitHub App PEM secret, spend table, models, starting
-// the sandbox job, and starting itself (next-task handoff).
-// Deliberately no webhook secret.
+// Task job: GitHub App PEM secret, spend table, sandbox mailbox,
+// models, starting the sandbox job, and starting itself
+// (next-task handoff). Deliberately no webhook secret. The
+// receiver gets no mailbox grant: BlobMailbox.create runs as the
+// task identity only, and admission never touches the mailbox.
 resource taskGithubAppPemAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(githubAppPemSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
   scope: githubAppPemSecret
@@ -664,6 +727,22 @@ resource taskSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-0
   scope: spendTable
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Account scope, not container scope: user-delegation SAS
+// minting (get_user_delegation_key in slice D) is an account-
+// level operation, so a container-scoped grant cannot mint.
+// Narrow in effect because this account contains only the
+// mailbox container — no spend table, nothing else to reach.
+// Same shape agent-crew proved live.
+resource taskMailboxAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(mailboxStorage.id, taskIdentity.id, storageBlobDataContributorRoleId)
+  scope: mailboxStorage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -715,6 +794,9 @@ output sandboxJobName string = sandboxJob.name
 output storageAccountName string = storage.name
 output spendTableName string = spendTableName
 output spendTableUrl string = spendTableUrl
+output mailboxStorageAccountName string = mailboxStorage.name
+output mailboxContainerName string = mailboxContainerName
+output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint

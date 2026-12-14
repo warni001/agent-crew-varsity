@@ -609,6 +609,12 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               value: mailboxContainerName
             }
             {
+              // Digest-pinned sandbox image the task starts per
+              // execution; same value as the sandbox job template.
+              name: 'VARSITY_SANDBOX_IMAGE'
+              value: sandboxImage
+            }
+            {
               name: 'AZURE_CLIENT_ID'
               value: taskIdentity.properties.clientId
             }

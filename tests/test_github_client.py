@@ -807,3 +807,39 @@ async def test_urllib_transport_network_failure_raises_transport_error(
         await UrllibTransport().request(
             "GET", "https://api.github.com/x", headers={}, json_body=None
         )
+async def test_list_issues_and_comments_for_settlement() -> None:
+    def handler(call: Call) -> HttpResponse:
+        if "/comments" in call.url:
+            return _json(
+                200,
+                [
+                    {
+                        "id": 1,
+                        "body": "done <!-- marker -->",
+                        "html_url": "https://example.invalid/c1",
+                        "created_at": NOW.isoformat(),
+                    }
+                ],
+            )
+        return _json(
+            200,
+            [
+                {
+                    "number": 7,
+                    "title": "Task",
+                    "body": "Body",
+                    "state": "open",
+                    "labels": [{"name": "crew-task"}],
+                    "html_url": "https://example.invalid/issues/7",
+                    "updated_at": NOW.isoformat(),
+                }
+            ],
+        )
+
+    client, transport = _client(_with_mint(handler))
+    issues = await client.list_issues(REPO, label="crew-task")
+    comments = await client.list_issue_comments(REPO, 7)
+    assert [issue.number for issue in issues] == [7]
+    assert issues[0].labels == ["crew-task"]
+    assert "marker" in comments[0].body
+    assert "labels=crew-task" in transport.calls[1].url

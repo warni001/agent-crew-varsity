@@ -1,0 +1,730 @@
+"""Durable control-plane journal: deliveries, admissions, outcomes, effects.
+
+One Azure Table partition (``control``) in the spend table holds every
+row the receiver/settlement path needs, so a delivery, its admission,
+and the issue pointer can commit in one Entity Group Transaction.
+That atomicity is the dedup mechanism: a delivery is recorded exactly
+once, an issue has exactly one current admission, and an outcome row
+is written once. GitHub side effects are journaled as separate effect
+rows and reconciled independently (FEATURE-MAP.md section 2.3) --
+an outcome row cannot atomically commit with a comment or a close,
+so settlement state is recoverable by construction, never inferred.
+
+Rows carry a JSON payload plus an explicit ``version``; writes are
+compare-and-swap on version (ETag If-Match in Table storage), the
+same discipline as the kill fence. ``InMemoryControlStore`` carries
+identical semantics for offline tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Protocol, cast
+from urllib.parse import quote
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from varsity.models import TaskOutcome, TaskStatus
+
+__all__ = [
+    "AdmissionRecord",
+    "AdmissionStatus",
+    "AzureTableControlStore",
+    "ControlJournal",
+    "ControlStore",
+    "DeliveryRecord",
+    "EffectKind",
+    "EffectRecord",
+    "EffectStatus",
+    "InMemoryControlStore",
+    "IssueState",
+    "JournalConflictError",
+    "SettlementRecord",
+    "SettlementStatus",
+    "StoredRow",
+    "desired_effects",
+    "validate_outcome_payload",
+]
+
+PARTITION_KEY = "control"
+
+
+class JournalConflictError(RuntimeError):
+    """A CAS/create lost to a concurrent writer; re-read and decide."""
+
+
+class AdmissionStatus(StrEnum):
+    PENDING_FENCE = "pending_fence"  # journaled; fence not yet consulted
+    ADMITTED = "admitted"  # fence admitted; task not yet started
+    STARTING = "starting"  # start attempt claimed; ARM call in flight
+    RUNNING = "running"  # task execution claimed the admission
+    START_FAILED = "start_failed"  # start attempt failed; liveness retries
+    REFUSED = "refused"  # fence/global-stop refused; terminal for this id
+    OUTCOME_RECORDED = "outcome_recorded"  # attempt returned; settling
+    SETTLED = "settled"  # every settlement effect verified on GitHub
+
+
+# Statuses in which an issue already has work in flight: a second
+# admission for the same issue would double-run it.
+ACTIVE_ADMISSION_STATUSES = frozenset(
+    {
+        AdmissionStatus.PENDING_FENCE,
+        AdmissionStatus.ADMITTED,
+        AdmissionStatus.STARTING,
+        AdmissionStatus.RUNNING,
+        AdmissionStatus.START_FAILED,
+        AdmissionStatus.OUTCOME_RECORDED,
+    }
+)
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class AdmissionRecord(_Model):
+    """One admitted attempt. The id is minted once, at admission."""
+
+    admission_id: str
+    repo: str
+    issue_number: int
+    delivery_id: str
+    generation: str  # digest of title+body as admitted
+    trigger: str = "webhook"  # labeled | edited | opened | reopened | pull
+    status: AdmissionStatus = AdmissionStatus.PENDING_FENCE
+    start_attempt: str | None = None
+    execution_id: str | None = None
+    # Task-execution claim (CAS): exactly one execution runs the
+    # pipeline for an admission; see run_admission.
+    claim_id: str | None = None
+    claimed_at: datetime | None = None
+    refusal_reason: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    version: int = 0
+
+
+class DeliveryRecord(_Model):
+    """One webhook delivery, recorded once. Admission != delivery."""
+
+    delivery_id: str
+    repo: str
+    issue_number: int
+    generation: str
+    disposition: str  # admitted | duplicate | blocked | refused | ignored
+    admission_id: str | None = None
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    version: int = 0
+
+
+class IssueState(_Model):
+    """Current-admission pointer for one issue; the dedup anchor."""
+
+    repo: str
+    issue_number: int
+    current_admission_id: str | None = None
+    generation: str | None = None
+    status: str = "idle"  # mirrors AdmissionStatus, or idle/stalled
+    version: int = 0
+
+
+# The pipeline outcome is varsity.models.TaskOutcome (slice B). It is
+# journaled as its exact JSON payload -- no consumer-side copy, no
+# alias adapter. Field/status sets derive from the model itself so
+# they cannot drift from models.TaskOutcome.
+TASK_OUTCOME_FIELDS = frozenset(TaskOutcome.model_fields)
+TASK_OUTCOME_STATUSES = frozenset(status.value for status in TaskStatus)
+
+
+def validate_outcome_payload(outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact models.TaskOutcome payload, or fail loud. No aliases."""
+    keys = set(outcome)
+    if keys != TASK_OUTCOME_FIELDS:
+        raise ValueError(
+            "outcome payload fields differ from models.TaskOutcome: "
+            f"missing={sorted(TASK_OUTCOME_FIELDS - keys)} "
+            f"extra={sorted(keys - TASK_OUTCOME_FIELDS)}"
+        )
+    if outcome["status"] not in TASK_OUTCOME_STATUSES:
+        raise ValueError(f"unknown task outcome status {outcome['status']!r}")
+    for name in ("admission_id", "repo", "task_branch"):
+        if not isinstance(outcome[name], str) or not outcome[name]:
+            raise ValueError(f"outcome {name} must be a non-empty string")
+    if not isinstance(outcome["issue_number"], int) or outcome["issue_number"] <= 0:
+        raise ValueError("outcome issue_number must be a positive int")
+    if not isinstance(outcome["cost_by_role"], Mapping):
+        raise ValueError("outcome cost_by_role must be a mapping")
+    if not isinstance(outcome["findings"], list):
+        raise ValueError("outcome findings must be a list")
+    return dict(outcome)
+
+
+class SettlementStatus(StrEnum):
+    PENDING = "pending"
+    SETTLED = "settled"
+
+
+class SettlementRecord(_Model):
+    """Outcome row + settlement completion, kept distinct on purpose."""
+
+    admission_id: str
+    outcome: dict[str, Any]  # exact models.TaskOutcome JSON payload
+    status: SettlementStatus = SettlementStatus.PENDING
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    settled_at: datetime | None = None
+    version: int = 0
+
+
+class EffectKind(StrEnum):
+    COMMENT = "comment"
+    ADD_STALLED = "add_stalled"
+    REMOVE_STALLED = "remove_stalled"
+    CLOSE_ISSUE = "close_issue"
+
+
+class EffectStatus(StrEnum):
+    PENDING = "pending"
+    VERIFIED = "verified"
+    FAILED = "failed"  # attempted, not verified; reconciler retries
+
+
+class EffectRecord(_Model):
+    """One GitHub side effect, journaled and verified independently."""
+
+    admission_id: str
+    kind: EffectKind
+    marker: str
+    status: EffectStatus = EffectStatus.PENDING
+    attempts: int = 0
+    last_error: str | None = None
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    version: int = 0
+
+
+def effect_marker(admission_id: str, kind: EffectKind) -> str:
+    return f"<!-- varsity-settlement:{admission_id}:{kind.value} -->"
+
+
+def desired_effects(outcome: Mapping[str, Any]) -> list[EffectKind]:
+    """The deterministic effect set for an outcome, in apply order.
+
+    Merged (or already merged in the kill race): done-note, clear
+    any stall tag, close. Armed: done-note and clear the tag, but
+    the issue stays open -- armed is not merged, and closing here
+    would bury a PR that has not landed. Anything else: summary
+    note and the stalled hold tag; the issue stays open for
+    explicit re-admission by body edit.
+    """
+    status = outcome["status"]
+    if status in ("merged", "already_merged"):
+        return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED, EffectKind.CLOSE_ISSUE]
+    if status == "armed":
+        return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED]
+    return [EffectKind.COMMENT, EffectKind.ADD_STALLED]
+
+
+# -- row store -----------------------------------------------------------
+
+
+class StoredRow(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    key: str
+    payload: dict[str, Any]
+    version: int
+    etag: str | None = None
+
+
+class RowOperation(BaseModel):
+    """One create/update inside an atomic journal transaction."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    key: str
+    payload: dict[str, Any]
+    expected_version: int | None = None  # None = create; else CAS update
+    etag: str | None = None
+
+
+class ControlStore(Protocol):
+    async def get_row(self, key: str) -> StoredRow | None: ...
+
+    async def list_rows(self, prefix: str) -> list[StoredRow]: ...
+
+    async def transact(self, operations: Sequence[RowOperation]) -> list[StoredRow]:
+        """Apply all operations atomically or raise JournalConflictError."""
+        ...
+
+
+class InMemoryControlStore:
+    """ControlStore with Table-identical CAS/transaction semantics."""
+
+    def __init__(self) -> None:
+        self._rows: dict[str, StoredRow] = {}
+        self._lock = asyncio.Lock()
+
+    async def get_row(self, key: str) -> StoredRow | None:
+        return self._rows.get(key)
+
+    async def list_rows(self, prefix: str) -> list[StoredRow]:
+        return [row for key, row in sorted(self._rows.items()) if key.startswith(prefix)]
+
+    async def transact(self, operations: Sequence[RowOperation]) -> list[StoredRow]:
+        async with self._lock:
+            for op in operations:
+                current = self._rows.get(op.key)
+                if op.expected_version is None:
+                    if current is not None:
+                        raise JournalConflictError(op.key)
+                elif current is None or current.version != op.expected_version:
+                    raise JournalConflictError(op.key)
+            stored: list[StoredRow] = []
+            for op in operations:
+                version = 1 if op.expected_version is None else op.expected_version + 1
+                row = StoredRow(key=op.key, payload=dict(op.payload), version=version)
+                self._rows[op.key] = row
+                stored.append(row)
+            return stored
+
+
+class ControlTableClientLike(Protocol):
+    """The slice of azure.data.tables.aio.TableClient the store uses."""
+
+    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]: ...
+
+    async def list_entities(self, query_filter: str) -> Any: ...
+
+    async def submit_transaction(self, operations: list[Any]) -> list[Any]: ...
+
+
+def _row_key(key: str) -> str:
+    # Table RowKeys forbid / \ # ? and control chars; quote the rest.
+    return quote(key, safe=":.-_")
+
+
+class AzureTableControlStore:
+    """ControlStore over Azure Table storage. Fake-tested, not live-tested."""
+
+    def __init__(self, client: ControlTableClientLike) -> None:
+        self._client = client
+
+    @classmethod
+    def from_table_url(cls, table_url: str) -> "AzureTableControlStore":
+        from azure.data.tables.aio import TableClient
+        from azure.identity.aio import DefaultAzureCredential
+
+        credential: Any = DefaultAzureCredential()
+        client = TableClient.from_table_url(table_url, credential=credential)
+        return cls(cast(ControlTableClientLike, client))
+
+    @staticmethod
+    def _entity(op: RowOperation, version: int) -> dict[str, Any]:
+        return {
+            "PartitionKey": PARTITION_KEY,
+            "RowKey": _row_key(op.key),
+            "journal_key": op.key,
+            "version": version,
+            "payload": json.dumps(op.payload, sort_keys=True),
+        }
+
+    @staticmethod
+    def _from_entity(entity: Mapping[str, Any]) -> StoredRow:
+        return StoredRow(
+            key=str(entity["journal_key"]),
+            payload=dict(json.loads(str(entity["payload"]))),
+            version=int(entity["version"]),
+            etag=str(entity["etag"]) if entity.get("etag") is not None else None,
+        )
+
+    async def get_row(self, key: str) -> StoredRow | None:
+        from azure.core.exceptions import ResourceNotFoundError
+
+        try:
+            entity = await self._client.get_entity(PARTITION_KEY, _row_key(key))
+        except ResourceNotFoundError:
+            return None
+        return self._from_entity(entity)
+
+    async def list_rows(self, prefix: str) -> list[StoredRow]:
+        # shortcut: partition scan at crew volume; add a RowKey
+        # range query if control history grows past a few thousand.
+        rows: list[StoredRow] = []
+        async for entity in await self._client.list_entities(
+            f"PartitionKey eq '{PARTITION_KEY}'"
+        ):
+            row = self._from_entity(entity)
+            if row.key.startswith(prefix):
+                rows.append(row)
+        return sorted(rows, key=lambda row: row.key)
+
+    async def transact(self, operations: Sequence[RowOperation]) -> list[StoredRow]:
+        from azure.core import MatchConditions
+        from azure.data.tables import (
+            TableErrorCode,
+            TableTransactionError,
+            TransactionOperation,
+            UpdateMode,
+        )
+
+        azure_ops: list[Any] = []
+        stored: list[StoredRow] = []
+        for op in operations:
+            version = 1 if op.expected_version is None else op.expected_version + 1
+            entity = self._entity(op, version)
+            if op.expected_version is None:
+                azure_ops.append((TransactionOperation.CREATE, entity))
+            else:
+                if op.etag is None:
+                    raise JournalConflictError(f"{op.key}: CAS update without etag")
+                azure_ops.append(
+                    (
+                        TransactionOperation.UPDATE,
+                        entity,
+                        {
+                            "mode": UpdateMode.REPLACE,
+                            "etag": op.etag,
+                            "match_condition": MatchConditions.IfNotModified,
+                        },
+                    )
+                )
+            stored.append(StoredRow(key=op.key, payload=dict(op.payload), version=version))
+        try:
+            await self._client.submit_transaction(azure_ops)
+        except TableTransactionError as exc:
+            code = getattr(exc, "error_code", None)
+            if code in (
+                TableErrorCode.ENTITY_ALREADY_EXISTS,
+                TableErrorCode.RESOURCE_ALREADY_EXISTS,
+                TableErrorCode.UPDATE_CONDITION_NOT_SATISFIED,
+                TableErrorCode.CONDITION_NOT_MET,
+            ):
+                raise JournalConflictError(str(code)) from exc
+            raise
+        # ETags from the transaction response are not relied on: the
+        # next CAS re-reads the row. Versions are authoritative here.
+        return stored
+
+
+# -- journal -------------------------------------------------------------
+
+
+def _delivery_key(delivery_id: str) -> str:
+    return f"delivery:{delivery_id}"
+
+
+def _admission_key(admission_id: str) -> str:
+    return f"admission:{admission_id}"
+
+
+def _issue_key(repo: str, issue_number: int) -> str:
+    return f"issue:{repo}#{issue_number}"
+
+
+def _outcome_key(admission_id: str) -> str:
+    return f"outcome:{admission_id}"
+
+
+def _effect_key(admission_id: str, kind: EffectKind) -> str:
+    return f"effect:{admission_id}:{kind.value}"
+
+
+def generation_digest(title: str, body: str) -> str:
+    """Authorized task text digest: same text, same generation."""
+    return hashlib.sha256(f"{title}\x00{body}".encode()).hexdigest()
+
+
+class ControlJournal:
+    """Typed journal over a ControlStore. All writes are CAS."""
+
+    def __init__(self, store: ControlStore) -> None:
+        self._store = store
+
+    # deliveries / admissions / issue pointer
+
+    async def get_delivery(self, delivery_id: str) -> DeliveryRecord | None:
+        row = await self._store.get_row(_delivery_key(delivery_id))
+        return _hydrate(DeliveryRecord, row) if row else None
+
+    async def record_delivery(self, delivery: DeliveryRecord) -> DeliveryRecord:
+        stored = await self._store.transact(
+            [RowOperation(key=_delivery_key(delivery.delivery_id), payload=_dump(delivery))]
+        )
+        return delivery.model_copy(update={"version": stored[0].version})
+
+    async def get_issue_state(self, repo: str, issue_number: int) -> IssueState | None:
+        row = await self._store.get_row(_issue_key(repo, issue_number))
+        return _hydrate(IssueState, row) if row else None
+
+    async def get_admission(self, admission_id: str) -> AdmissionRecord | None:
+        row = await self._store.get_row(_admission_key(admission_id))
+        return _hydrate(AdmissionRecord, row) if row else None
+
+    async def list_admissions(self) -> list[AdmissionRecord]:
+        rows = await self._store.list_rows("admission:")
+        return [_hydrate(AdmissionRecord, row) for row in rows]
+
+    async def claim_admission(
+        self,
+        admission: AdmissionRecord,
+        delivery: DeliveryRecord,
+        *,
+        expected_issue: IssueState | None,
+    ) -> AdmissionRecord:
+        """Atomically record delivery + admission + issue pointer.
+
+        Raises JournalConflictError if the delivery was already
+        recorded or the issue pointer moved under us; the caller
+        re-reads and classifies (duplicate vs. active admission).
+        """
+        issue = IssueState(
+            repo=admission.repo,
+            issue_number=admission.issue_number,
+            current_admission_id=admission.admission_id,
+            generation=admission.generation,
+            status=admission.status.value,
+            version=expected_issue.version if expected_issue else 0,
+        )
+        issue_row = await self._store.get_row(_issue_key(admission.repo, admission.issue_number))
+        operations = [
+            RowOperation(key=_delivery_key(delivery.delivery_id), payload=_dump(delivery)),
+            RowOperation(key=_admission_key(admission.admission_id), payload=_dump(admission)),
+            RowOperation(
+                key=_issue_key(admission.repo, admission.issue_number),
+                payload=_dump(issue),
+                expected_version=expected_issue.version if expected_issue else None,
+                etag=issue_row.etag if issue_row else None,
+            ),
+        ]
+        stored = await self._store.transact(operations)
+        return admission.model_copy(update={"version": stored[1].version})
+
+    async def update_admission(
+        self, admission: AdmissionRecord, **changes: Any
+    ) -> AdmissionRecord:
+        """CAS-update an admission and mirror status onto the issue row."""
+        updated = admission.model_copy(
+            update={**changes, "updated_at": datetime.now(UTC)}
+        )
+        row = await self._store.get_row(_admission_key(admission.admission_id))
+        if row is None or row.version != admission.version:
+            raise JournalConflictError(admission.admission_id)
+        operations = [
+            RowOperation(
+                key=_admission_key(admission.admission_id),
+                payload=_dump(updated),
+                expected_version=admission.version,
+                etag=row.etag,
+            )
+        ]
+        issue = await self.get_issue_state(admission.repo, admission.issue_number)
+        if issue is not None and issue.current_admission_id == admission.admission_id:
+            issue_row = await self._store.get_row(
+                _issue_key(admission.repo, admission.issue_number)
+            )
+            mirrored = issue.model_copy(update={"status": updated.status.value})
+            operations.append(
+                RowOperation(
+                    key=_issue_key(admission.repo, admission.issue_number),
+                    payload=_dump(mirrored),
+                    expected_version=issue.version,
+                    etag=issue_row.etag if issue_row else None,
+                )
+            )
+        stored = await self._store.transact(operations)
+        return updated.model_copy(update={"version": stored[0].version})
+
+    async def update_admission_retry(
+        self, admission_id: str, **changes: Any
+    ) -> AdmissionRecord:
+        """update_admission with CAS retry against the fresh row."""
+        for _ in range(5):
+            current = await self.get_admission(admission_id)
+            if current is None:
+                raise JournalConflictError(f"unknown admission {admission_id}")
+            try:
+                return await self.update_admission(current, **changes)
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"admission {admission_id} kept moving")
+
+    async def transition_admission(
+        self,
+        admission_id: str,
+        condition: Callable[[AdmissionRecord], bool],
+        **changes: Any,
+    ) -> AdmissionRecord | None:
+        """CAS transition guarded by a condition on the fresh row.
+
+        Returns None when the condition does not hold (another
+        execution already claimed/started/settled it); retries only
+        on version conflicts, re-checking the condition each time.
+        This is the claim primitive: check and write cannot split.
+        """
+        for _ in range(5):
+            current = await self.get_admission(admission_id)
+            if current is None or not condition(current):
+                return None
+            try:
+                return await self.update_admission(current, **changes)
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"admission {admission_id} kept moving")
+
+    # outcomes / effects
+
+    async def get_outcome(self, admission_id: str) -> SettlementRecord | None:
+        row = await self._store.get_row(_outcome_key(admission_id))
+        return _hydrate(SettlementRecord, row) if row else None
+
+    async def list_outcomes(self) -> list[SettlementRecord]:
+        rows = await self._store.list_rows("outcome:")
+        return [_hydrate(SettlementRecord, row) for row in rows]
+
+    async def record_outcome(
+        self, outcome: Mapping[str, Any]
+    ) -> SettlementRecord:
+        """Write the outcome row once. A replay returns the stored row.
+
+        The outcome is the settlement input; a second, different
+        outcome for the same admission is a bug and fails loud
+        rather than silently replacing what settlement already read.
+        """
+        payload = validate_outcome_payload(outcome)
+        admission_id = str(payload["admission_id"])
+        existing = await self.get_outcome(admission_id)
+        if existing is not None:
+            if existing.outcome != payload:
+                raise JournalConflictError(
+                    f"outcome for {admission_id} already recorded differently"
+                )
+            return existing
+        record = SettlementRecord(admission_id=admission_id, outcome=payload)
+        try:
+            stored = await self._store.transact(
+                [RowOperation(key=_outcome_key(admission_id), payload=_dump(record))]
+            )
+        except JournalConflictError:
+            raced = await self.get_outcome(admission_id)
+            if raced is not None and raced.outcome == payload:
+                return raced
+            raise
+        record = record.model_copy(update={"version": stored[0].version})
+        admission = await self.get_admission(admission_id)
+        if admission is not None and admission.status is not AdmissionStatus.SETTLED:
+            await self.update_admission_retry(
+                admission_id, status=AdmissionStatus.OUTCOME_RECORDED
+            )
+        return record
+
+    async def ensure_effects(
+        self, outcome: Mapping[str, Any]
+    ) -> list[EffectRecord]:
+        """Create any missing effect rows for the outcome's effect set."""
+        admission_id = str(outcome["admission_id"])
+        effects: list[EffectRecord] = []
+        for kind in desired_effects(outcome):
+            key = _effect_key(admission_id, kind)
+            row = await self._store.get_row(key)
+            if row is not None:
+                effects.append(_hydrate(EffectRecord, row))
+                continue
+            effect = EffectRecord(
+                admission_id=admission_id,
+                kind=kind,
+                marker=effect_marker(admission_id, kind),
+            )
+            try:
+                stored = await self._store.transact(
+                    [RowOperation(key=key, payload=_dump(effect))]
+                )
+                effects.append(effect.model_copy(update={"version": stored[0].version}))
+            except JournalConflictError:
+                raced = await self._store.get_row(key)
+                assert raced is not None
+                effects.append(_hydrate(EffectRecord, raced))
+        return effects
+
+    async def list_effects(self, admission_id: str) -> list[EffectRecord]:
+        rows = await self._store.list_rows(f"effect:{admission_id}:")
+        return [_hydrate(EffectRecord, row) for row in rows]
+
+    async def update_effect(self, effect: EffectRecord, **changes: Any) -> EffectRecord:
+        updated = effect.model_copy(update={**changes, "updated_at": datetime.now(UTC)})
+        key = _effect_key(effect.admission_id, effect.kind)
+        row = await self._store.get_row(key)
+        if row is None or row.version != effect.version:
+            raise JournalConflictError(key)
+        stored = await self._store.transact(
+            [
+                RowOperation(
+                    key=key,
+                    payload=_dump(updated),
+                    expected_version=effect.version,
+                    etag=row.etag,
+                )
+            ]
+        )
+        return updated.model_copy(update={"version": stored[0].version})
+
+    async def get_effect(
+        self, admission_id: str, kind: EffectKind
+    ) -> EffectRecord | None:
+        row = await self._store.get_row(_effect_key(admission_id, kind))
+        return _hydrate(EffectRecord, row) if row else None
+
+    async def update_effect_retry(
+        self, admission_id: str, kind: EffectKind, **changes: Any
+    ) -> EffectRecord:
+        """update_effect with CAS retry against the fresh row."""
+        for _ in range(5):
+            current = await self.get_effect(admission_id, kind)
+            if current is None:
+                raise JournalConflictError(f"unknown effect {admission_id}:{kind}")
+            try:
+                return await self.update_effect(current, **changes)
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"effect {admission_id}:{kind} kept moving")
+
+    async def mark_settled(self, record: SettlementRecord) -> SettlementRecord:
+        """Settlement complete: outcome, admission, and issue agree."""
+        if record.status is SettlementStatus.SETTLED:
+            return record
+        updated = record.model_copy(
+            update={"status": SettlementStatus.SETTLED, "settled_at": datetime.now(UTC)}
+        )
+        row = await self._store.get_row(_outcome_key(record.admission_id))
+        if row is None or row.version != record.version:
+            raise JournalConflictError(record.admission_id)
+        stored = await self._store.transact(
+            [
+                RowOperation(
+                    key=_outcome_key(record.admission_id),
+                    payload=_dump(updated),
+                    expected_version=record.version,
+                    etag=row.etag,
+                )
+            ]
+        )
+        await self.update_admission_retry(
+            record.admission_id, status=AdmissionStatus.SETTLED
+        )
+        return updated.model_copy(update={"version": stored[0].version})
+
+
+def _hydrate(model_type: Any, row: StoredRow) -> Any:
+    """Row version is authoritative; payload version is a snapshot."""
+    return model_type.model_validate(row.payload).model_copy(
+        update={"version": row.version}
+    )
+
+
+def _dump(model: BaseModel) -> dict[str, Any]:
+    data: dict[str, Any] = model.model_dump(mode="json")
+    return data
+

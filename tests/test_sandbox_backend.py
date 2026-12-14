@@ -736,9 +736,9 @@ async def test_blob_mailbox_create_sas_scoping_and_expiry(
             self.key_window: tuple[datetime, datetime] | None = None
 
         def get_user_delegation_key(
-            self, start: datetime, expiry: datetime
+            self, key_start_time: datetime, key_expiry_time: datetime
         ) -> UserDelegationKey:
-            self.key_window = (start, expiry)
+            self.key_window = (key_start_time, key_expiry_time)
             return cast(UserDelegationKey, object())
 
         def get_blob_client(self, container: str, blob: str) -> FakeBlob:

@@ -1,0 +1,932 @@
+"""Receiver admission, ARM job start, reconcile, and task execution.
+
+Admission != delivery (old crew lesson, ported): a 202 means the
+delivery is journaled and due to run, not that a Job started. GitHub
+does not redeliver a failed delivery, so the journal commit comes
+first and the Job start after; a failed start leaves the admission
+for the liveness reconcile, never turns it into a rejection.
+
+Label-as-admission: ``crew-task`` admits, ``stalled`` blocks. Resume
+is explicit re-admission by body edit -- one action, not the old
+two-step ritual (remove label AND edit body): an edited event on a
+stalled crew-task issue mints a fresh admission and the receiver
+clears the hold tag before starting. Same generation already active
+is a duplicate; a new generation while one is active is deferred to
+the startup-pull reconcile rather than double-run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from varsity.control import (
+    ACTIVE_ADMISSION_STATUSES,
+    AdmissionRecord,
+    AdmissionStatus,
+    ControlJournal,
+    DeliveryRecord,
+    JournalConflictError,
+    generation_digest,
+    validate_outcome_payload,
+)
+from varsity.fence import AdmissionRefusedError, KillFence
+from varsity.github import Issue
+from varsity.isolation import SandboxSpec, validate_sandbox_spec
+from varsity.settlement import SettlementService
+
+__all__ = [
+    "AdmissionContext",
+    "ArmJobClient",
+    "ReceiverService",
+    "ReconcileSummary",
+    "Reconciler",
+    "TaskRunResult",
+    "TaskStarter",
+    "WebhookResult",
+    "run_admission",
+    "verify_signature",
+]
+
+_LOG = logging.getLogger(__name__)
+_ARM_API_VERSION = "2024-03-01"
+_ARM_SCOPE = "https://management.azure.com/.default"
+_ADMISSION_ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
+# shortcut: a STARTING admission younger than this is assumed to have
+# an ARM start in flight and is never re-driven; older than this the
+# start is presumed lost and liveness may claim a fresh attempt.
+# Upgrade to ARM execution lookup if starts routinely run longer.
+_STARTING_STALE_AFTER = timedelta(minutes=5)
+# shortcut: a task claim older than the 59-minute task limit plus
+# margin may be reclaimed by a retry execution; upgrade to a lease
+# heartbeat if task limits grow.
+_CLAIM_STALE_AFTER = timedelta(minutes=65)
+
+
+def verify_signature(secret: str, body: bytes, signature: str) -> bool:
+    if not secret or not signature:
+        return False
+    expected = (
+        "sha256=" + hmac.digest(secret.encode(), body, hashlib.sha256).hex()
+    )
+    return hmac.compare_digest(expected, signature)
+
+
+class _Payload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class _Label(_Payload):
+    name: str
+
+
+class _IssuePayload(_Payload):
+    number: int
+    title: str = ""
+    body: str | None = ""
+    state: str
+    labels: list[_Label] = Field(default_factory=list)
+
+
+class _Repository(_Payload):
+    full_name: str
+
+
+class _Changes(_Payload):
+    body: dict[str, Any] | None = None
+
+
+class _WebhookPayload(_Payload):
+    action: str
+    issue: _IssuePayload
+    repository: _Repository
+    label: _Label | None = None
+    changes: _Changes | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class WebhookResult:
+    status: HTTPStatus
+    disposition: str
+    admission_id: str | None = None
+
+
+class ReceiverGitHub(Protocol):
+    async def get_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def list_issues(
+        self, repo: str, *, label: str, state: str = "open"
+    ) -> list[Issue]: ...
+
+    async def remove_label(self, repo: str, number: int, label: str) -> None: ...
+
+
+class TaskStarter(Protocol):
+    async def start_task(self, admission: AdmissionRecord) -> str:
+        """Start one task execution; return the ARM execution name."""
+        ...
+
+
+class ReceiverService:
+    """Webhook admission + pending-start driving. Fake-tested offline."""
+
+    def __init__(
+        self,
+        journal: ControlJournal,
+        fence: KillFence,
+        github: ReceiverGitHub,
+        starter: TaskStarter,
+        *,
+        repo: str,
+        webhook_secret: str,
+        id_factory: Callable[[], str] | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._journal = journal
+        self._fence = fence
+        self._github = github
+        self._starter = starter
+        self._repo = repo
+        self._secret = webhook_secret
+        self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
+        self._now = now or (lambda: datetime.now(UTC))
+
+    async def handle_delivery(
+        self, body: bytes, *, signature: str, event: str, delivery_id: str
+    ) -> WebhookResult:
+        if not self._secret:
+            return WebhookResult(
+                status=HTTPStatus.SERVICE_UNAVAILABLE, disposition="unconfigured"
+            )
+        if not verify_signature(self._secret, body, signature):
+            _LOG.warning("GitHub webhook signature rejected")
+            return WebhookResult(status=HTTPStatus.FORBIDDEN, disposition="bad_signature")
+        if event == "ping":
+            return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ping")
+        if event != "issues":
+            return WebhookResult(
+                status=HTTPStatus.UNPROCESSABLE_ENTITY, disposition="wrong_event"
+            )
+        try:
+            uuid.UUID(delivery_id)
+            payload = _WebhookPayload.model_validate(json.loads(body))
+        except Exception:
+            return WebhookResult(status=HTTPStatus.BAD_REQUEST, disposition="malformed")
+        if payload.repository.full_name != self._repo:
+            return WebhookResult(status=HTTPStatus.FORBIDDEN, disposition="wrong_repo")
+        if payload.action not in _ADMISSION_ACTIONS:
+            return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
+        if payload.action == "labeled" and (
+            payload.label is None or payload.label.name != "crew-task"
+        ):
+            return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
+        if payload.action == "edited" and (
+            payload.changes is None or payload.changes.body is None
+        ):
+            # Title/label edits are not the explicit resume signal.
+            return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
+        try:
+            issue = await self._github.get_issue(self._repo, payload.issue.number)
+        except Exception:
+            # Nothing journaled yet, so a redelivery/pull can retry.
+            _LOG.exception("webhook issue verification failed")
+            return WebhookResult(
+                status=HTTPStatus.SERVICE_UNAVAILABLE, disposition="verify_failed"
+            )
+        return await self.admit_issue(
+            issue, delivery_id=delivery_id, trigger=payload.action
+        )
+
+    async def admit_issue(
+        self, issue: Issue, *, delivery_id: str, trigger: str
+    ) -> WebhookResult:
+        """Journal one admission for a verified issue, then drive it."""
+        generation = generation_digest(issue.title, issue.body)
+        existing_delivery = await self._journal.get_delivery(delivery_id)
+        if existing_delivery is not None:
+            return WebhookResult(
+                status=HTTPStatus.ACCEPTED,
+                disposition="duplicate_delivery",
+                admission_id=existing_delivery.admission_id,
+            )
+        if issue.state != "open" or "crew-task" not in issue.labels:
+            await self._record_quietly(
+                delivery_id, issue, generation, "ignored", None
+            )
+            return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
+        if "stalled" in issue.labels and trigger != "edited":
+            await self._record_quietly(
+                delivery_id, issue, generation, "blocked_stalled", None
+            )
+            return WebhookResult(
+                status=HTTPStatus.ACCEPTED, disposition="blocked_stalled"
+            )
+        issue_state = await self._journal.get_issue_state(self._repo, issue.number)
+        if issue_state is not None and issue_state.current_admission_id is not None:
+            current = await self._journal.get_admission(
+                issue_state.current_admission_id
+            )
+            if current is not None and current.status in ACTIVE_ADMISSION_STATUSES:
+                disposition = (
+                    "duplicate_active"
+                    if current.generation == generation
+                    else "deferred_active"
+                )
+                await self._record_quietly(
+                    delivery_id, issue, generation, disposition, current.admission_id
+                )
+                return WebhookResult(
+                    status=HTTPStatus.ACCEPTED,
+                    disposition=disposition,
+                    admission_id=current.admission_id,
+                )
+            if (
+                trigger == "pull"
+                and current is not None
+                and current.generation == generation
+            ):
+                # The pull is a guarantee against lost deliveries, not
+                # an explicit resume signal: same generation already
+                # settled/stalled stays settled until a human edits.
+                return WebhookResult(
+                    status=HTTPStatus.ACCEPTED,
+                    disposition="duplicate_settled",
+                    admission_id=current.admission_id,
+                )
+        admission = AdmissionRecord(
+            admission_id=self._id_factory(),
+            repo=self._repo,
+            issue_number=issue.number,
+            delivery_id=delivery_id,
+            generation=generation,
+            trigger=trigger,
+        )
+        delivery = DeliveryRecord(
+            delivery_id=delivery_id,
+            repo=self._repo,
+            issue_number=issue.number,
+            generation=generation,
+            disposition="admitted",
+            admission_id=admission.admission_id,
+        )
+        try:
+            admission = await self._journal.claim_admission(
+                admission, delivery, expected_issue=issue_state
+            )
+        except JournalConflictError:
+            raced = await self._journal.get_delivery(delivery_id)
+            if raced is not None:
+                return WebhookResult(
+                    status=HTTPStatus.ACCEPTED,
+                    disposition="duplicate_delivery",
+                    admission_id=raced.admission_id,
+                )
+            state = await self._journal.get_issue_state(self._repo, issue.number)
+            return WebhookResult(
+                status=HTTPStatus.ACCEPTED,
+                disposition="duplicate_active",
+                admission_id=state.current_admission_id if state else None,
+            )
+        disposition = await self.drive_admission(admission)
+        return WebhookResult(
+            status=HTTPStatus.ACCEPTED,
+            disposition=disposition,
+            admission_id=admission.admission_id,
+        )
+
+    def _starting_is_fresh(self, admission: AdmissionRecord) -> bool:
+        return (
+            admission.status is AdmissionStatus.STARTING
+            and self._now() - admission.updated_at < _STARTING_STALE_AFTER
+        )
+
+    async def _refuse(self, admission_id: str, reason: str) -> None:
+        # Only a not-yet-started admission can be refused; a row that
+        # moved to STARTING/RUNNING under us is left alone.
+        now = self._now()
+        await self._journal.transition_admission(
+            admission_id,
+            lambda current: current.status
+            in (
+                AdmissionStatus.PENDING_FENCE,
+                AdmissionStatus.ADMITTED,
+                AdmissionStatus.START_FAILED,
+            )
+            or (
+                current.status is AdmissionStatus.STARTING
+                and now - current.updated_at >= _STARTING_STALE_AFTER
+            ),
+            status=AdmissionStatus.REFUSED,
+            refusal_reason=reason,
+        )
+
+    async def drive_admission(self, admission: AdmissionRecord) -> str:
+        """Fence-check and start one journaled admission. Idempotent."""
+        current = await self._journal.get_admission(admission.admission_id)
+        if current is None:
+            return "unknown_admission"
+        admission = current
+        if admission.status in (
+            AdmissionStatus.RUNNING,
+            AdmissionStatus.OUTCOME_RECORDED,
+            AdmissionStatus.SETTLED,
+            AdmissionStatus.REFUSED,
+        ):
+            return admission.status.value
+        if self._starting_is_fresh(admission):
+            # An ARM start is in flight; re-driving here is how a
+            # second execution (and second spend) gets minted.
+            return "starting"
+        # Hold semantics are re-checked live: a stall tag landing
+        # after the webhook still blocks; an edited-trigger admission
+        # is the explicit resume and clears the tag itself.
+        try:
+            issue = await self._github.get_issue(admission.repo, admission.issue_number)
+        except Exception:
+            _LOG.exception("admission %s hold check failed", admission.admission_id)
+            return "pending_verify"
+        if issue.state != "open" or "crew-task" not in issue.labels:
+            await self._refuse(
+                admission.admission_id,
+                "issue closed or crew-task label removed",
+            )
+            return "refused"
+        if "stalled" in issue.labels:
+            if admission.trigger != "edited":
+                await self._refuse(admission.admission_id, "stalled label blocks admission")
+                return "blocked_stalled"
+            try:
+                await self._github.remove_label(
+                    admission.repo, admission.issue_number, "stalled"
+                )
+                issue = await self._github.get_issue(
+                    admission.repo, admission.issue_number
+                )
+            except Exception:
+                _LOG.exception("admission %s unstall failed", admission.admission_id)
+                return "pending_unstall"
+            if "stalled" in issue.labels:
+                return "pending_unstall"
+        if admission.status is AdmissionStatus.PENDING_FENCE:
+            try:
+                await self._fence.admit(admission.admission_id)
+            except AdmissionRefusedError as exc:
+                await self._refuse(admission.admission_id, str(exc))
+                return "refused"
+            except Exception:
+                _LOG.exception("admission %s fence check failed", admission.admission_id)
+                return "pending_fence"
+            moved = await self._journal.transition_admission(
+                admission.admission_id,
+                lambda current: current.status is AdmissionStatus.PENDING_FENCE,
+                status=AdmissionStatus.ADMITTED,
+            )
+            if moved is not None:
+                admission = moved
+            else:
+                current = await self._journal.get_admission(admission.admission_id)
+                if current is None:
+                    return "unknown_admission"
+                admission = current
+                if admission.status in (
+                    AdmissionStatus.RUNNING,
+                    AdmissionStatus.OUTCOME_RECORDED,
+                    AdmissionStatus.SETTLED,
+                    AdmissionStatus.REFUSED,
+                ):
+                    return admission.status.value
+                if self._starting_is_fresh(admission):
+                    return "starting"
+        return await self._start(admission)
+
+    async def _start(self, admission: AdmissionRecord) -> str:
+        """Claim one start attempt by CAS, then call ARM exactly once."""
+        attempt = uuid.uuid4().hex
+        now = self._now()
+        claimed = await self._journal.transition_admission(
+            admission.admission_id,
+            lambda current: current.status
+            in (AdmissionStatus.ADMITTED, AdmissionStatus.START_FAILED)
+            or (
+                current.status is AdmissionStatus.STARTING
+                and now - current.updated_at >= _STARTING_STALE_AFTER
+            ),
+            status=AdmissionStatus.STARTING,
+            start_attempt=attempt,
+            execution_id=None,
+            claim_id=None,
+            claimed_at=None,
+        )
+        if claimed is None:
+            return "duplicate_start"
+        try:
+            execution_id = await self._starter.start_task(claimed)
+        except Exception:
+            _LOG.exception("admission %s task start failed", admission.admission_id)
+            # Only this attempt may mark itself failed; a task that
+            # claimed itself running in the meantime keeps its row.
+            await self._journal.transition_admission(
+                admission.admission_id,
+                lambda current: current.status is AdmissionStatus.STARTING
+                and current.start_attempt == attempt
+                and current.claim_id is None,
+                status=AdmissionStatus.START_FAILED,
+            )
+            return "start_failed"
+        # The task may already have claimed itself running; only fill
+        # the execution name if this attempt still owns the row.
+        await self._journal.transition_admission(
+            admission.admission_id,
+            lambda current: current.status is AdmissionStatus.STARTING
+            and current.start_attempt == attempt,
+            status=AdmissionStatus.RUNNING,
+            execution_id=execution_id,
+        )
+        return "started"
+
+    async def reconcile_pending(self) -> list[str]:
+        """Drive every admission that has not reached the task job.
+
+        Fresh STARTING rows are skipped: their ARM start is in
+        flight, and driving them is the double-start race.
+        """
+        dispositions: list[str] = []
+        for admission in await self._journal.list_admissions():
+            if admission.status in (
+                AdmissionStatus.PENDING_FENCE,
+                AdmissionStatus.ADMITTED,
+                AdmissionStatus.START_FAILED,
+            ) or (
+                admission.status is AdmissionStatus.STARTING
+                and not self._starting_is_fresh(admission)
+            ):
+                dispositions.append(await self.drive_admission(admission))
+        return dispositions
+
+    async def pull_open_issues(self) -> list[WebhookResult]:
+        """Startup/liveness pull: lost deliveries still admit.
+
+        A delivery to a cold receiver can be lost (GitHub disconnects
+        before the container wakes); the webhook is the wake-up, this
+        pull is the guarantee. Synthetic delivery ids are keyed by
+        generation so the same text pulls once.
+        """
+        results: list[WebhookResult] = []
+        for issue in await self._github.list_issues(self._repo, label="crew-task"):
+            generation = generation_digest(issue.title, issue.body)
+            delivery_id = f"pull:{self._repo}#{issue.number}:{generation}"
+            results.append(
+                await self.admit_issue(issue, delivery_id=delivery_id, trigger="pull")
+            )
+        return results
+
+    async def _record_quietly(
+        self,
+        delivery_id: str,
+        issue: Issue,
+        generation: str,
+        disposition: str,
+        admission_id: str | None,
+    ) -> None:
+        try:
+            await self._journal.record_delivery(
+                DeliveryRecord(
+                    delivery_id=delivery_id,
+                    repo=self._repo,
+                    issue_number=issue.number,
+                    generation=generation,
+                    disposition=disposition,
+                    admission_id=admission_id,
+                )
+            )
+        except JournalConflictError:
+            pass  # already recorded; dedup already achieved
+
+
+# -- ARM Container Apps Jobs ----------------------------------------------
+
+
+class ArmError(RuntimeError):
+    """The ARM Jobs API could not start/stop/report an execution."""
+
+
+# (method, url, json_body, headers) -> parsed JSON body
+ArmTransport = Callable[
+    [str, str, Mapping[str, Any] | None, Mapping[str, str]], dict[str, Any]
+]
+
+
+def _urllib_arm_transport(
+    method: str,
+    url: str,
+    body: Mapping[str, Any] | None,
+    headers: Mapping[str, str],
+) -> dict[str, Any]:
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, method=method, data=data)
+    for name, value in headers.items():
+        request.add_header(name, value)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        raise ArmError(f"ARM {method} failed: {exc.code} {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise ArmError(f"ARM {method} unreachable: {exc.reason}") from exc
+    if not isinstance(payload, dict):
+        raise ArmError(f"ARM {method} returned a non-object body")
+    return payload
+
+
+def _default_arm_token() -> str:
+    from azure.identity import DefaultAzureCredential
+
+    return str(DefaultAzureCredential().get_token(_ARM_SCOPE).token)
+
+
+class ArmJobClient:
+    """Start/stop Container Apps Job executions via ARM (old crew shape)."""
+
+    def __init__(
+        self,
+        *,
+        subscription_id: str,
+        resource_group: str,
+        task_job_name: str,
+        sandbox_job_name: str,
+        token_provider: Callable[[], str] | None = None,
+        transport: ArmTransport | None = None,
+    ) -> None:
+        self._subscription_id = subscription_id
+        self._resource_group = resource_group
+        self._task_job_name = task_job_name
+        self._sandbox_job_name = sandbox_job_name
+        self._token_provider = token_provider or _default_arm_token
+        self._transport = transport or _urllib_arm_transport
+
+    def _job_url(self, job_name: str, suffix: str = "") -> str:
+        return (
+            "https://management.azure.com/subscriptions/"
+            f"{self._subscription_id}/resourceGroups/{self._resource_group}"
+            f"/providers/Microsoft.App/jobs/{job_name}{suffix}"
+            f"?api-version={_ARM_API_VERSION}"
+        )
+
+    async def _request(
+        self, method: str, url: str, body: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        def call() -> dict[str, Any]:
+            headers = {
+                "Authorization": f"Bearer {self._token_provider()}",
+                "Content-Type": "application/json",
+            }
+            return self._transport(method, url, body, headers)
+
+        return await asyncio.to_thread(call)
+
+    async def start_task(self, admission: AdmissionRecord) -> str:
+        """Start the task job with admission identity injected as env.
+
+        The live template container is copied and env merged, so the
+        override cannot silently drop the PEM secretRef or shared
+        env the bicep wired.
+        """
+        job = await self._request("GET", self._job_url(self._task_job_name))
+        containers = (
+            job.get("properties", {}).get("template", {}).get("containers", [])
+        )
+        container = next(
+            (dict(c) for c in containers if c.get("name") == "task"), None
+        )
+        if container is None:
+            raise ArmError(f"task job {self._task_job_name} has no 'task' container")
+        env = {
+            str(item["name"]): item
+            for item in container.get("env", [])
+            if isinstance(item, Mapping) and "name" in item
+        }
+        for name, value in {
+            "VARSITY_ADMISSION_ID": admission.admission_id,
+            "VARSITY_REPO": admission.repo,
+            "VARSITY_ISSUE_NUMBER": str(admission.issue_number),
+            "VARSITY_GENERATION": admission.generation,
+            "VARSITY_START_ATTEMPT": admission.start_attempt or "",
+            "VARSITY_TASK_MODE": "run",
+        }.items():
+            env[name] = {"name": name, "value": value}
+        container["env"] = list(env.values())
+        return await self._start(self._task_job_name, {"containers": [container]})
+
+    async def start_sandbox(self, spec: SandboxSpec) -> str:
+        """Start the sandbox job from a validated spec, nothing else."""
+        validate_sandbox_spec(spec)
+        container = {
+            "name": "sandbox",
+            "image": spec.image,
+            "command": list(spec.command),
+            "env": [
+                {"name": name, "value": value} for name, value in spec.env.items()
+            ],
+            "resources": {"cpu": 0.5, "memory": "1Gi"},
+        }
+        return await self._start(self._sandbox_job_name, {"containers": [container]})
+
+    async def _start(self, job_name: str, template: Mapping[str, Any]) -> str:
+        body = await self._request(
+            "POST", self._job_url(job_name, "/start"), template
+        )
+        name = body.get("name")
+        if not isinstance(name, str) or not name:
+            raise ArmError("job start accepted but returned no execution name")
+        return name
+
+    async def stop_execution(self, job_name: str, execution_id: str) -> None:
+        await self._request(
+            "POST", self._job_url(job_name, f"/executions/{execution_id}/stop")
+        )
+
+
+# -- reconcile -------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReconcileSummary:
+    fence_outcomes: int
+    settlements_pending: int
+    admissions_driven: int
+    pulled: int
+
+
+class Reconciler:
+    """One liveness pass: fence, settlement, admissions, pull.
+
+    Idempotent and safe to run from the receiver timer or a task-mode
+    reconcile execution. Stages are isolated: one raising stage is
+    logged and the later stages still run, so a poisoned settlement
+    cannot block admission starts every minute.
+
+    shortcut: mailbox blobs orphaned by a hard task death are not
+    swept here (the pipeline deletes its mailbox on every finally
+    path; SAS expiry bounds access to orphans); upgrade to a
+    prefix sweep if orphan storage ever matters.
+    """
+
+    def __init__(
+        self,
+        fence: KillFence,
+        settlement: SettlementService,
+        receiver: ReceiverService,
+    ) -> None:
+        self._fence = fence
+        self._settlement = settlement
+        self._receiver = receiver
+
+    async def reconcile_once(self, *, pull: bool = True) -> ReconcileSummary:
+        fence_outcomes = 0
+        try:
+            fence_outcomes = len(await self._fence.reconcile())
+        except Exception:
+            _LOG.exception("reconcile stage failed: fence")
+        settlements_pending = 0
+        try:
+            settlements = await self._settlement.reconcile_all()
+            settlements_pending = sum(
+                1 for result in settlements if not result.settled
+            )
+        except Exception:
+            _LOG.exception("reconcile stage failed: settlement")
+        admissions_driven = 0
+        try:
+            admissions_driven = len(await self._receiver.reconcile_pending())
+        except Exception:
+            _LOG.exception("reconcile stage failed: admissions")
+        pulled = 0
+        if pull:
+            try:
+                pulled = len(await self._receiver.pull_open_issues())
+            except Exception:
+                _LOG.exception("reconcile stage failed: pull")
+        return ReconcileSummary(
+            fence_outcomes=fence_outcomes,
+            settlements_pending=settlements_pending,
+            admissions_driven=admissions_driven,
+            pulled=pulled,
+        )
+
+
+# -- task execution --------------------------------------------------------
+
+
+@dataclass
+class AdmissionContext:
+    """Everything one task execution carries.
+
+    The pipeline itself is constructed by task main (entrypoints)
+    and injected into run_admission as a runner taking the journaled
+    AdmissionRecord and returning varsity.models.TaskOutcome.
+    ``sandbox_executions`` is filled by task main's ARM starter
+    wrapper so cleanup can stop every sandbox this execution
+    started; the pipeline registers nothing.
+    """
+
+    admission: AdmissionRecord
+    journal: ControlJournal
+    github: Any
+    settlement: SettlementService
+    arm: ArmJobClient | None
+    sandbox_executions: list[str] = field(default_factory=list)
+
+    @property
+    def admission_id(self) -> str:
+        return self.admission.admission_id
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskRunResult:
+    code: int
+    disposition: str
+    admission_id: str
+
+
+# Returns varsity.models.TaskOutcome (or its exact JSON payload in
+# tests). No alias adaptation: anything else is a pipeline failure.
+PipelineRunner = Callable[[AdmissionRecord], Awaitable[Any]]
+
+
+def _outcome_payload(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return validate_outcome_payload(raw)
+    model_dump = getattr(raw, "model_dump", None)
+    if callable(model_dump):
+        return validate_outcome_payload(model_dump(mode="json"))
+    raise TypeError(f"pipeline returned {type(raw).__name__}, not a TaskOutcome")
+
+
+def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
+    """Exact models.TaskOutcome payload for a pipeline that crashed."""
+    return {
+        "status": "stalled",
+        "admission_id": admission.admission_id,
+        "repo": admission.repo,
+        "issue_number": admission.issue_number,
+        "task_branch": f"crew/task-{admission.issue_number}",
+        "pr_number": None,
+        "pr_url": None,
+        "head_sha": None,
+        "tree_sha": None,
+        "tested_tree_sha": None,
+        "cost_by_role": {},
+        "total_cost_usd": "0",
+        "findings": [],
+        "stall_reason": reason[:1000],
+        "prescription": None,
+        "fence_state": None,
+    }
+
+
+async def run_admission(
+    context: AdmissionContext,
+    pipeline_runner: PipelineRunner,
+    *,
+    start_attempt: str,
+    execution_id: str | None,
+    sandbox_job_name: str | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> TaskRunResult:
+    """Claim, run, settle, clean up. One admission, end to end.
+
+    The claim is a CAS transition on the admission row: two
+    executions sharing a start attempt cannot both run the pipeline
+    (and cannot both spend). A claim older than the task limit may
+    be reclaimed by a retry.
+    """
+    clock = now or (lambda: datetime.now(UTC))
+    admission = await context.journal.get_admission(context.admission_id)
+    if admission is None:
+        return TaskRunResult(
+            code=2, disposition="unknown_admission", admission_id=context.admission_id
+        )
+    context.admission = admission
+    if admission.status is AdmissionStatus.SETTLED:
+        return TaskRunResult(
+            code=0, disposition="already_settled", admission_id=admission.admission_id
+        )
+    if admission.start_attempt != start_attempt:
+        # A retry superseded this execution; only one claim wins.
+        return TaskRunResult(
+            code=0, disposition="duplicate_execution", admission_id=admission.admission_id
+        )
+    existing_outcome = await context.journal.get_outcome(admission.admission_id)
+    if existing_outcome is not None:
+        try:
+            result = await context.settlement.settle(existing_outcome)
+        finally:
+            await _cleanup(context, sandbox_job_name)
+        return TaskRunResult(
+            code=0 if result.settled else 1,
+            disposition="settled" if result.settled else "settlement_pending",
+            admission_id=admission.admission_id,
+        )
+    claimed_at = clock()
+    claimed = await context.journal.transition_admission(
+        admission.admission_id,
+        lambda current: current.start_attempt == start_attempt
+        and current.status
+        in (
+            AdmissionStatus.STARTING,
+            AdmissionStatus.RUNNING,
+            AdmissionStatus.START_FAILED,
+        )
+        and (
+            current.claim_id is None
+            or current.claimed_at is None
+            or claimed_at - current.claimed_at >= _CLAIM_STALE_AFTER
+        ),
+        status=AdmissionStatus.RUNNING,
+        execution_id=execution_id or admission.execution_id,
+        claim_id=uuid.uuid4().hex,
+        claimed_at=claimed_at,
+    )
+    if claimed is None:
+        # Lost the claim; if the winner already journaled an
+        # outcome, settling it is idempotent and safe.
+        existing_outcome = await context.journal.get_outcome(admission.admission_id)
+        if existing_outcome is not None:
+            result = await context.settlement.settle(existing_outcome)
+            return TaskRunResult(
+                code=0 if result.settled else 1,
+                disposition="settled" if result.settled else "settlement_pending",
+                admission_id=admission.admission_id,
+            )
+        return TaskRunResult(
+            code=0,
+            disposition="duplicate_execution",
+            admission_id=admission.admission_id,
+        )
+    context.admission = claimed
+    code = 1
+    disposition = "failed"
+    try:
+        try:
+            outcome = _outcome_payload(await pipeline_runner(claimed))
+            if (
+                outcome["admission_id"] != admission.admission_id
+                or outcome["repo"] != admission.repo
+                or outcome["issue_number"] != admission.issue_number
+            ):
+                raise ValueError(
+                    "pipeline outcome identity does not match the "
+                    f"journaled admission ({outcome['admission_id']!r} "
+                    f"{outcome['repo']}#{outcome['issue_number']})"
+                )
+        except Exception as exc:
+            # Attempt returned (badly) is still an outcome: journal it
+            # and let settlement tag the hold. Never vanish silently.
+            _LOG.exception("pipeline failed for %s", admission.admission_id)
+            outcome = _stalled_outcome(
+                admission, f"{type(exc).__name__}: {exc}"
+            )
+        result = await context.settlement.record_and_settle(outcome)
+        disposition = "settled" if result.settled else "settlement_pending"
+        code = 0 if result.settled else 1
+    finally:
+        await _cleanup(context, sandbox_job_name)
+    return TaskRunResult(
+        code=code, disposition=disposition, admission_id=admission.admission_id
+    )
+
+
+async def _cleanup(
+    context: AdmissionContext,
+    sandbox_job_name: str | None,
+) -> None:
+    """Finally-block cleanup; token revoke last, expiry is the bound."""
+    if context.arm is not None and sandbox_job_name:
+        for execution_id in context.sandbox_executions:
+            try:
+                await context.arm.stop_execution(sandbox_job_name, execution_id)
+            except Exception:
+                _LOG.exception(
+                    "could not stop sandbox %s for %s",
+                    execution_id,
+                    context.admission_id,
+                )
+    revoke = getattr(context.github, "revoke_token", None)
+    if revoke is not None:
+        try:
+            await revoke()
+        except Exception:
+            _LOG.exception("could not revoke installation token; expiry is the bound")

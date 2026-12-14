@@ -529,6 +529,7 @@ class _Model(BaseModel):
 
 class Issue(_Model):
     number: int
+    pull_request: dict[str, Any] | None = None
     title: str
     body: str = ""
     state: str
@@ -776,6 +777,40 @@ class GitHubClient:
             context=f"get issue {repo}#{number}",
         )
         return Issue.model_validate(response.json())
+
+    async def list_issues(
+        self, repo: str, *, label: str, state: str = "open"
+    ) -> list[Issue]:
+        """Issues carrying ``label`` (receiver startup-pull / liveness)."""
+        # shortcut: first 100 only, pagination not followed; upgrade
+        # to paginated listing if open crew-task issues pass 100.
+        _split_repo(repo)
+        query = urllib.parse.urlencode(
+            {"labels": label, "state": state, "per_page": 100}
+        )
+        response = await self._request(
+            "GET",
+            f"/repos/{repo}/issues?{query}",
+            idempotent=True,
+            context=f"list issues {repo} label={label}",
+        )
+        issues = [Issue.model_validate(item) for item in response.json()]
+        return [issue for issue in issues if issue.pull_request is None]
+
+    async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
+        """Issue comments, oldest first (settlement marker check)."""
+        # shortcut: first 100 comments only; a settlement marker
+        # past page one would be missed and the comment duplicated.
+        # Upgrade to paginated listing if crew issues pass 100
+        # comments.
+        _split_repo(repo)
+        response = await self._request(
+            "GET",
+            f"/repos/{repo}/issues/{number}/comments?per_page=100",
+            idempotent=True,
+            context=f"list comments {repo}#{number}",
+        )
+        return [Comment.model_validate(item) for item in response.json()]
 
     async def create_issue_comment(
         self, repo: str, number: int, body: str

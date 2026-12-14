@@ -149,10 +149,10 @@ class BlobServiceLike(Protocol):
     """The slice of BlobServiceClient BlobMailbox.create uses."""
 
     @property
-    def account_name(self) -> str: ...
+    def account_name(self) -> str | None: ...
 
     def get_user_delegation_key(
-        self, start: datetime, expiry: datetime
+        self, key_start_time: datetime, key_expiry_time: datetime
     ) -> "UserDelegationKey": ...
 
     def get_blob_client(self, container: str, blob: str) -> BlobLike: ...
@@ -304,6 +304,8 @@ class BlobMailbox:
                 expiry = now + (ttl if ttl is not None else DEFAULT_MAILBOX_TTL)
             if expiry <= now:
                 raise ValueError("mailbox expiry must be in the future")
+            if not service.account_name:
+                raise ValueError("blob service has no account name")
             key = service.get_user_delegation_key(now - timedelta(minutes=5), expiry)
             prefix = uuid4().hex
             blobs: dict[str, BlobLike] = {}

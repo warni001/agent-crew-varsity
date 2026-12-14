@@ -44,7 +44,13 @@ from varsity.models import (
     TaskStatus,
     Verdict,
 )
-from varsity.sandbox import BlobMailbox, RemoteSandboxBackend, SandboxLaunch, launch_sandbox
+from varsity.sandbox import (
+    BlobMailbox,
+    BlobServiceLike,
+    RemoteSandboxBackend,
+    SandboxLaunch,
+    launch_sandbox,
+)
 from varsity.sandbox_worker import extract_tree_archive, make_checkout_archive
 
 _PROTECTED_SEGMENTS = frozenset({".git", "secrets"})
@@ -432,7 +438,7 @@ def make_local_workspace_factory(
 
 def make_remote_sandbox_factory(
     *,
-    blob_service: object,
+    blob_service: BlobServiceLike,
     container: str,
     image: str,
     env_source: Mapping[str, str],

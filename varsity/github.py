@@ -53,12 +53,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from varsity.fence import PullRequestState
 
 __all__ = [
+    "CheckRun",
     "Comment",
     "GitHubAppConfig",
     "GitHubClient",
     "GitHubError",
     "Issue",
+    "MergeResult",
     "PullRequest",
+    "Review",
 ]
 
 API_BASE = "https://api.github.com"
@@ -563,10 +566,21 @@ class _AutoMerge(_Model):
     merge_method: str | None = None
 
 
+class _User(_Model):
+    login: str
+    type: str | None = None
+
+
 class PullRequest(_Model):
     number: int
     state: str
     draft: bool = False
+    user: _User | None = None
+    base: _Ref | None = None
+    # Single-PR reads carry mergeability; list reads may not.
+    # None means GitHub has not computed it yet, never "mergeable".
+    mergeable: bool | None = None
+    mergeable_state: str | None = None
     # ``merged`` is present on single-PR reads, absent on list reads;
     # ``merged_at`` covers both. Use the ``is_merged`` property.
     merged: bool = False
@@ -596,11 +610,25 @@ class PullRequest(_Model):
     def head_sha(self) -> str:
         return self.head.sha
 
+    @property
+    def base_ref(self) -> str | None:
+        return self.base.ref if self.base is not None else None
+
+    @property
+    def author_login(self) -> str | None:
+        return self.user.login if self.user is not None else None
+
 
 class Review(_Model):
     id: int
     state: str
     commit_id: str | None = None
+    user: _User | None = None
+    submitted_at: datetime | None = None
+
+    @property
+    def author_login(self) -> str | None:
+        return self.user.login if self.user is not None else None
 
 
 class CheckRun(_Model):
@@ -642,6 +670,22 @@ mutation ArmAutoMerge($id: ID!, $oid: GitObjectID!) {
   enablePullRequestAutoMerge(input: {
     pullRequestId: $id, expectedHeadOid: $oid, mergeMethod: MERGE
   }) { pullRequest { number } }
+}
+"""
+
+_READY_MUTATION = """
+mutation MarkReady($id: ID!) {
+  markPullRequestReadyForReview(input: {pullRequestId: $id}) {
+    pullRequest { number isDraft }
+  }
+}
+"""
+
+_DRAFT_MUTATION = """
+mutation ConvertToDraft($id: ID!) {
+  convertPullRequestToDraft(input: {pullRequestId: $id}) {
+    pullRequest { number isDraft }
+  }
 }
 """
 
@@ -892,17 +936,27 @@ class GitHubClient:
         head: str,
         base: str,
         body: str,
+        draft: bool = True,
     ) -> PullRequest:
-        """Open a ready (never draft) PR. Not retried.
+        """Open a PR, draft by default (issue #10). Not retried.
 
-        422 usually means a PR already exists for ``head``; list by
-        head branch to find it instead of retrying the create.
+        The pipeline opens the draft only after its test gate
+        passes and marks it ready only after the reviewer verdict;
+        a ready PR must never precede either. 422 usually means a
+        PR already exists for ``head``; list by head branch to
+        find it instead of retrying the create.
         """
         _split_repo(repo)
         response = await self._request(
             "POST",
             f"/repos/{repo}/pulls",
-            json_body={"title": title, "head": head, "base": base, "body": body},
+            json_body={
+                "title": title,
+                "head": head,
+                "base": base,
+                "body": body,
+                "draft": draft,
+            },
             idempotent=False,
             context=f"create PR {repo} {head}->{base}",
         )
@@ -948,6 +1002,90 @@ class GitHubClient:
         prs = [PullRequest.model_validate(item) for item in payload]
         # The API filter is trusted but verified: exact head match only.
         return [pr for pr in prs if pr.head_ref == head_branch]
+
+    async def mark_pull_request_ready(
+        self, repo: str, number: int
+    ) -> PullRequest:
+        """Mark a draft ready for review (GraphQL; no REST field).
+
+        Not retried and not proof: the caller re-reads the PR and
+        verifies draft/head/base before shipping (issue #10).
+        """
+        pr = await self.read_pull_request(repo, number)
+        await self._graphql(
+            _READY_MUTATION,
+            {"id": pr.node_id},
+            context=f"mark PR ready {repo}#{number}",
+        )
+        return await self.read_pull_request(repo, number)
+
+    async def convert_pull_request_to_draft(
+        self, repo: str, number: int
+    ) -> PullRequest:
+        """Convert a ready PR back to draft before a repair cycle.
+
+        A ready PR at a superseded head stays mergeable while the
+        builder repairs; draft closes that window. Caller re-reads
+        and verifies, same as mark-ready.
+        """
+        pr = await self.read_pull_request(repo, number)
+        await self._graphql(
+            _DRAFT_MUTATION,
+            {"id": pr.node_id},
+            context=f"convert PR to draft {repo}#{number}",
+        )
+        return await self.read_pull_request(repo, number)
+
+    async def list_reviews(self, repo: str, number: int) -> list[Review]:
+        """All reviews on a PR, oldest first.
+
+        Paginated to exhaustion, like issue comments: the decisive
+        collaborator approval (or changes-requested) past page one
+        missed here would ship or stall on a subset (issue #10).
+        """
+        _split_repo(repo)
+        reviews: list[Review] = []
+        page = 1
+        while True:
+            response = await self._request(
+                "GET",
+                f"/repos/{repo}/pulls/{number}/reviews"
+                f"?per_page=100&page={page}",
+                idempotent=True,
+                context=f"list reviews {repo}#{number}",
+            )
+            batch = [Review.model_validate(item) for item in response.json()]
+            reviews.extend(batch)
+            if len(batch) < 100:
+                return reviews
+            page += 1
+
+    async def collaborator_permission(self, repo: str, login: str) -> str:
+        """Repo permission for ``login``: admin/write/read/none.
+
+        The ship step verifies an approval's author is a write
+        collaborator at ship time, not merely that some account
+        approved (issue #10). A non-collaborator reads as "none",
+        whether GitHub answers permission=none or 404.
+        """
+        _split_repo(repo)
+        quoted = urllib.parse.quote(login, safe="")
+        try:
+            response = await self._request(
+                "GET",
+                f"/repos/{repo}/collaborators/{quoted}/permission",
+                idempotent=True,
+                context=f"collaborator permission {repo} {login}",
+            )
+        except GitHubNotFoundError:
+            return "none"
+        payload = response.json()
+        permission = payload.get("permission") if isinstance(payload, dict) else None
+        if not isinstance(permission, str) or not permission:
+            raise GitHubError(
+                f"collaborator permission {repo} {login}: malformed response"
+            )
+        return permission
 
     async def submit_review(
         self,

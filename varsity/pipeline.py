@@ -2,10 +2,18 @@
 
 Fixed order, no router: budget/fence admission -> plan -> sandbox
 build -> explicit-stage commit -> sync base -> independent test
-gate in a fresh sandbox -> review pinned to head -> bounded fault
-routing -> kill-fence ship. Builder claims are never evidence: git
-decides changed paths, the pipeline reruns the suite, and ship
-requires the tested tree to be the reviewed tree.
+gate in a fresh sandbox -> push + draft PR -> review pinned to
+head -> bounded fault routing -> ship. Ship marks the PR ready,
+then either hands off for collaborator approval/manual merge
+(arming off, the deliberate default) or, with arming on, verifies
+a write collaborator's approval at the exact head, watches CI to
+green, arms through the kill fence (direct-merge fallback when
+GitHub already considers the PR eligible), and watches to a
+verified merged/closed/armed-pending outcome (issue #10). The
+reviewer LLM's verdict is never the collaborator approval.
+Builder claims are never evidence: git decides changed paths, the
+pipeline reruns the suite, and ship requires the tested tree to
+be the reviewed tree.
 
 shortcut: production sandbox/workspace factories are injected
 (ARM starter + blob service belong to entrypoint wiring), upgrade
@@ -32,7 +40,7 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 from varsity.agents import RoleAgents
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
-from varsity.github import Issue, PullRequest
+from varsity.github import CheckRun, Issue, MergeResult, PullRequest, Review
 from varsity.models import (
     Admission,
     AdmissionDeps,
@@ -94,6 +102,14 @@ class PipelineConfig:
     # exact env value "on" enables; anything else ships to a
     # ready PR awaiting manual merge.
     auto_merge_arming: bool = False
+    # CI/armed watch poll. The old crew polled checks every 30s
+    # (orchestration._wait_for_checks); the watch itself is bounded
+    # by the remaining task time, not by a second owner number.
+    ship_poll_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        if self.ship_poll_seconds < 0:
+            raise ValueError("ship_poll_seconds must not be negative")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "PipelineConfig":
@@ -115,10 +131,35 @@ class GitHubPipelineClient(Protocol):
     ) -> list[PullRequest]: ...
 
     async def create_pull_request(
-        self, repo: str, *, title: str, head: str, base: str, body: str
+        self,
+        repo: str,
+        *,
+        title: str,
+        head: str,
+        base: str,
+        body: str,
+        draft: bool = True,
     ) -> PullRequest: ...
 
     async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def mark_pull_request_ready(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def convert_pull_request_to_draft(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def list_reviews(self, repo: str, number: int) -> list[Review]: ...
+
+    async def collaborator_permission(self, repo: str, login: str) -> str: ...
+
+    async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]: ...
+
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str
+    ) -> MergeResult: ...
 
     async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState: ...
 
@@ -659,13 +700,17 @@ class Pipeline:
             state.tree_sha = await workspace.tree_sha()
             state.tested_tree_sha = None
             state.tested_fingerprint = None
-            await workspace.push(admission.branch)
-            await self._ensure_pr(state)
 
+            # Issue #10 ordering: the test gate runs before any
+            # push or PR exists for this head. A ready (or draft)
+            # PR must never precede the suite it claims to pass,
+            # and a repair head must not land on an existing PR
+            # until it has passed either.
             test = await self._test_gate(state, workspace)
             if test.exit_code != 0:
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
                 state.findings = findings
+                await self._ensure_draft(state)
                 if cycle == MAX_CYCLES:
                     return await self._stall(
                         state, "second stall: test gate failed after repair"
@@ -677,11 +722,33 @@ class Pipeline:
             state.tested_tree_sha = state.tree_sha
             state.tested_fingerprint = test.tested_fingerprint
 
+            await workspace.push(admission.branch)
+            await self._ensure_pr(state)
+
             verdict = await self._review(state, workspace)
             state.findings = list(verdict.findings)
             if verdict.approved:
-                return await self._ship(state, workspace)
+                shipped = await self._ship(state, workspace)
+                if not isinstance(shipped, list):
+                    return shipped
+                # Ship blockers the builder can repair (CI red,
+                # merge conflict): same bounded repair loop as a
+                # reviewer rejection, fresh approval required at
+                # the new head before any later ship.
+                findings = shipped
+                state.findings = findings
+                await self._ensure_draft(state)
+                if cycle == MAX_CYCLES:
+                    return await self._stall(
+                        state, "second stall: ship blockers after repair"
+                    )
+                if state.plan is None:
+                    plan_needed = True
+                build_needed = True
+                continue
             findings = list(verdict.findings) or ["reviewer rejected without findings"]
+            state.findings = findings
+            await self._ensure_draft(state)
             if cycle == MAX_CYCLES:
                 return await self._stall(
                     state, "second stall: reviewer rejected after repair"
@@ -763,11 +830,31 @@ class Pipeline:
             f"Crew task #{state.admission.issue_number}: {state.issue.title}"[:120],
         )
 
+    def _verify_pr_shape(self, state: _State, pr: PullRequest) -> None:
+        """PR is the admission's branch into the admission's base.
+
+        Re-read before every ship decision (issue #10): a PR
+        retargeted to another base, or whose head ref is not the
+        task branch, is not the PR the reviewer approved.
+        """
+        if pr.head_ref != state.admission.branch:
+            raise PipelineStall(
+                f"PR #{pr.number} head ref {pr.head_ref!r} is not the "
+                f"task branch {state.admission.branch!r}"
+            )
+        if pr.base_ref != state.admission.base_branch:
+            raise PipelineStall(
+                f"PR #{pr.number} base {pr.base_ref!r} is not "
+                f"{state.admission.base_branch!r}; refusing to ship"
+            )
+
     async def _ensure_pr(self, state: _State) -> None:
+        """Open/update the draft PR. Called only after tests pass."""
         if state.pr is not None:
             state.pr = await self.github.read_pull_request(
                 state.admission.repo, state.pr.number
             )
+            self._verify_pr_shape(state, state.pr)
             return
         assert state.issue is not None
         body = (
@@ -782,6 +869,7 @@ class Pipeline:
                 head=state.admission.branch,
                 base=state.admission.base_branch,
                 body=body,
+                draft=True,
             )
         except Exception:
             existing = await self.github.list_pull_requests_by_head(
@@ -789,7 +877,47 @@ class Pipeline:
             )
             if not existing:
                 raise
-            state.pr = existing[0]
+            state.pr = await self.github.read_pull_request(
+                state.admission.repo, existing[0].number
+            )
+        self._verify_pr_shape(state, state.pr)
+        if state.pr.head_sha != state.head_sha:
+            raise PipelineStall(
+                "PR head is not the tested head after push; "
+                "refusing to review an untested head"
+            )
+
+    async def _ensure_draft(self, state: _State) -> None:
+        """A PR needing repair goes (back) to draft, verified.
+
+        Best-effort on the stall path: a convert failure must not
+        mask the findings that caused the repair, so it is
+        recorded as a finding instead of raised.
+        """
+        if state.pr is None:
+            return
+        try:
+            pr = await self.github.read_pull_request(
+                state.admission.repo, state.pr.number
+            )
+            state.pr = pr
+            if pr.is_merged or pr.is_closed or pr.draft:
+                return
+            state.pr = await self.github.convert_pull_request_to_draft(
+                state.admission.repo, pr.number
+            )
+            if not state.pr.draft:
+                state.findings = [
+                    *state.findings,
+                    f"PR #{pr.number} could not be verified draft "
+                    "before repair; it may still be ready at the "
+                    "superseded head",
+                ]
+        except Exception as exc:
+            state.findings = [
+                *state.findings,
+                f"converting PR to draft before repair failed: {exc}",
+            ]
 
     async def _test_gate(
         self, state: _State, workspace: GitWorkspace
@@ -854,9 +982,213 @@ class Pipeline:
         )
         return result.output
 
+    async def _read_pr(self, state: _State) -> PullRequest:
+        assert state.pr is not None
+        pr = await self.github.read_pull_request(
+            state.admission.repo, state.pr.number
+        )
+        self._verify_pr_shape(state, pr)
+        state.pr = pr
+        return pr
+
+    async def _approval_blocker(
+        self, state: _State, pr: PullRequest, head: str
+    ) -> str | None:
+        """None iff a write collaborator approved this exact head.
+
+        The reviewer LLM's verdict is not this approval (issue
+        #10): crew PRs are App-authored and approved by a write
+        collaborator (muse-code-agent, FEATURE-MAP.md approval
+        model). Latest decisive review per account decides;
+        COMMENTED/PENDING reviews decide nothing. An approval on
+        another head, by the PR author, or by an account without
+        write permission at ship time does not count, and a write
+        collaborator's outstanding changes-requested blocks even
+        alongside someone else's approval.
+        """
+        assert state.pr is not None
+        reviews = await self.github.list_reviews(
+            state.admission.repo, state.pr.number
+        )
+        latest: dict[str, Review] = {}
+        for review in reviews:
+            login = review.author_login
+            if login is None or login == pr.author_login:
+                continue
+            if review.state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[login] = review
+        approved: list[str] = []
+        stale: list[str] = []
+        for login, review in sorted(latest.items()):
+            permission = await self.github.collaborator_permission(
+                state.admission.repo, login
+            )
+            if permission not in ("admin", "write"):
+                continue
+            if review.state == "CHANGES_REQUESTED":
+                return (
+                    f"collaborator {login} requested changes; PR is "
+                    "ready awaiting collaborator re-review, not armed"
+                )
+            if review.state == "APPROVED":
+                if review.commit_id == head:
+                    approved.append(login)
+                else:
+                    stale.append(login)
+        if approved:
+            return None
+        if stale:
+            return (
+                "collaborator approval is for a superseded head "
+                f"({', '.join(stale)}), not {head}; PR is ready "
+                "awaiting collaborator approval of the reviewed "
+                "head, not armed"
+            )
+        return (
+            "no write-collaborator approval of the reviewed head "
+            f"{head} on PR #{pr.number}; PR is ready awaiting "
+            "collaborator approval, not armed. After approval, "
+            "re-admit the issue to ship, or merge manually"
+        )
+
+    @staticmethod
+    def _check_state(
+        pr: PullRequest, runs: list[CheckRun]
+    ) -> tuple[list[str], list[str]]:
+        """(blockers, waiting) for CI + mergeability at this head.
+
+        Conclusion sets ported from the old crew's
+        tools._pr_check_state: success/skipped/neutral pass;
+        failure/error/cancelled/timed_out/action_required/
+        startup_failure/stale block; anything else waits. No
+        checks reported yet waits -- a subset or an empty list
+        must never read as green on the ship path.
+        """
+        blockers: list[str] = []
+        waiting: list[str] = []
+        if pr.mergeable is False or pr.mergeable_state == "dirty":
+            blockers.append("merge conflict with the base branch")
+        elif pr.mergeable is None:
+            waiting.append("GitHub has not confirmed mergeability")
+        if not runs:
+            waiting.append("no CI checks reported yet")
+        for run in runs:
+            conclusion = (run.conclusion or "").lower()
+            if run.status == "completed" and conclusion in (
+                "failure",
+                "error",
+                "cancelled",
+                "timed_out",
+                "action_required",
+                "startup_failure",
+                "stale",
+            ):
+                blockers.append(f"CI {conclusion}: {run.name}")
+            elif run.status != "completed" or conclusion not in (
+                "success",
+                "skipped",
+                "neutral",
+            ):
+                waiting.append(f"CI {run.status}: {run.name}")
+        return blockers, waiting
+
+    async def _sleep_watch(self, state: _State) -> bool:
+        """Sleep one poll; False when the watch bound is spent.
+
+        The bound is the remaining task time and the hard
+        deadline, whichever ends first. Expiry is a pending
+        outcome (READY/ARMED, journaled, issue open), never a
+        blind arm and never a stall tag on delivered work.
+        """
+        try:
+            self.gate.check_deadline()
+        except AdmissionsBlockedError:
+            return False
+        remaining = _TASK_TIMEOUT_SECONDS - (time.monotonic() - state.started)
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(self.config.ship_poll_seconds, remaining))
+        return True
+
+    async def _watch_checks(
+        self, state: _State, head: str
+    ) -> tuple[str, list[str]]:
+        """Watch CI at the approved head: green/blocked/pending/
+        merged/closed. Port of the old crew's _wait_for_checks,
+        which waited for the exact pushed head to turn green
+        before arming, bounded by the delivery limits."""
+        while True:
+            pr = await self._read_pr(state)
+            if pr.head_sha != head:
+                raise PipelineStall(
+                    "PR head moved during CI watch; refusing to "
+                    "ship an unreviewed head"
+                )
+            if pr.is_merged:
+                return "merged", []
+            if pr.is_closed:
+                return "closed", []
+            runs = await self.github.list_check_runs(
+                state.admission.repo, head
+            )
+            blockers, waiting = self._check_state(pr, runs)
+            if blockers:
+                return "blocked", blockers
+            if not waiting:
+                return "green", []
+            if not await self._sleep_watch(state):
+                return "pending", waiting
+
+    async def _watch_armed(
+        self, state: _State, head: str
+    ) -> TaskOutcome:
+        """Watch an armed PR to merged/closed, or report ARMED
+        pending when the watch bound is spent. Armed is journaled
+        as armed, never as merged; the issue stays open and the
+        fence record owns the arm for kill/reconcile."""
+        while True:
+            pr = await self._read_pr(state)
+            if pr.head_sha != head:
+                return await self._stall(
+                    state,
+                    "PR head moved after arming; review the new head",
+                )
+            if pr.is_merged:
+                return await self._outcome(state, TaskStatus.MERGED)
+            if pr.is_closed:
+                return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+            if not pr.auto_merge_armed:
+                return await self._stall(
+                    state,
+                    "auto-merge is no longer armed and the PR is "
+                    "not merged; refusing to re-arm over a disarm",
+                )
+            if not await self._sleep_watch(state):
+                state.findings = [
+                    *state.findings,
+                    "auto-merge armed at the approved head; merge "
+                    "not yet verified when the watch bound expired. "
+                    "Pending delivery: revisit until merged, "
+                    "closed, or disarmed; the issue stays open",
+                ]
+                return await self._outcome(state, TaskStatus.ARMED)
+
     async def _ship(
         self, state: _State, workspace: GitWorkspace
-    ) -> TaskOutcome:
+    ) -> TaskOutcome | list[str]:
+        """Ship, or return builder-repairable ship blockers.
+
+        Deliberate choice (issue #10): with arming off, delivery
+        is a human/collaborator merge handoff (READY). With
+        arming on, delivery is verified fenced shipping: mark
+        ready -> verify collaborator approval at head -> watch
+        CI green -> fence-arm -> watch to merged, with a
+        direct-merge fallback when GitHub rejects the arm
+        because the PR is already eligible. Pending approval/CI
+        is READY, pending merge is ARMED; both are journaled
+        outcomes with the issue left open for revisit, and
+        `Closes #...` in the PR body is never the verification.
+        """
         assert state.pr is not None
         head = await workspace.head_sha()
         tree = await workspace.tree_sha()
@@ -874,43 +1206,141 @@ class Pipeline:
             return await self._stall(
                 state, "tested-tree gate: reviewed/tested tree is not the ship tree"
             )
-        pr_state = await self.github.get_pull_request(
-            state.admission.repo, state.pr.number
-        )
-        if pr_state.head_sha != head:
+        pr = await self._read_pr(state)
+        if pr.head_sha != head:
             return await self._stall(
                 state, "PR head moved after review; refusing to arm unreviewed head"
             )
-        if pr_state.merged:
+        if pr.is_merged:
             return await self._outcome(state, TaskStatus.MERGED)
-        if pr_state.closed:
+        if pr.is_closed:
             return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        already_armed = pr.auto_merge_armed
+
+        if self.config.auto_merge_arming:
+            # Past the hard deadline, refuse to ship: outcome is
+            # REFUSED via run_task, PR stays open and unarmed for
+            # the owner (issue #19). Already-merged/closed above
+            # are not shipping, so they stand.
+            self._check_deadline(state)
+        else:
+            try:
+                self.gate.check_deadline()
+            except AdmissionsBlockedError:
+                state.findings = [
+                    *state.findings,
+                    "hard deadline passed; PR left as-is at the "
+                    "reviewed head, awaiting manual merge",
+                ]
+                return await self._outcome(state, TaskStatus.READY)
+
+        # Mark ready only now: tests passed and the reviewer
+        # verdict approved this head. The old crew marked ready
+        # in record_sign_off after approval; here the LLM verdict
+        # and the collaborator approval are separate, and ready
+        # is what asks the collaborator to approve.
+        if pr.draft:
+            try:
+                pr = await self.github.mark_pull_request_ready(
+                    state.admission.repo, pr.number
+                )
+                state.pr = pr
+                self._verify_pr_shape(state, pr)
+            except Exception:
+                pr = await self._read_pr(state)
+                if pr.draft:
+                    raise
+            if pr.head_sha != head or pr.draft:
+                return await self._stall(
+                    state,
+                    "mark-ready verification failed: PR is not "
+                    "ready at the reviewed head",
+                )
+
         if not self.config.auto_merge_arming:
             state.findings = [
                 *state.findings,
                 "auto-merge arming is off "
                 "(VARSITY_AUTO_MERGE_ARMING is not 'on'); PR is ready "
-                "at the reviewed head, awaiting manual merge",
+                "at the reviewed head, awaiting collaborator "
+                "approval and manual merge",
             ]
             return await self._outcome(state, TaskStatus.READY)
-        # Past the hard deadline, refuse to arm: outcome is
-        # REFUSED via run_task, PR stays open and unarmed for
-        # the owner. Already-merged/closed and arming-off
-        # READY above are not shipping, so they stand.
+
+        blocker = await self._approval_blocker(state, pr, head)
+        if blocker is not None:
+            state.findings = [*state.findings, blocker]
+            if already_armed:
+                state.findings = [
+                    *state.findings,
+                    "PR is already armed without verified "
+                    "collaborator approval; disarm it through the "
+                    "kill fence or manually -- not repaired over "
+                    "a live arm",
+                ]
+                return await self._outcome(state, TaskStatus.ARMED)
+            return await self._outcome(state, TaskStatus.READY)
+
+        kind, detail = await self._watch_checks(state, head)
+        if kind == "merged":
+            return await self._outcome(state, TaskStatus.MERGED)
+        if kind == "closed":
+            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        if kind == "blocked":
+            if already_armed:
+                state.findings = [
+                    *state.findings,
+                    *detail,
+                    "PR is already armed with CI/merge blockers; "
+                    "it will not merge until they clear or it is "
+                    "disarmed -- not repaired over a live arm",
+                ]
+                return await self._outcome(state, TaskStatus.ARMED)
+            return detail
+        if kind == "pending":
+            state.findings = [
+                *state.findings,
+                "collaborator approval verified at the reviewed "
+                "head; CI still pending when the watch bound "
+                f"expired ({'; '.join(detail)}). PR is ready, "
+                "not armed; re-admit the issue to revisit "
+                "shipping, or merge manually",
+            ]
+            status = TaskStatus.ARMED if already_armed else TaskStatus.READY
+            return await self._outcome(state, status)
+
+        # CI green at the approved head. Re-verify approval and
+        # PR shape: an approval dismissed or a base retargeted
+        # during the CI watch must not ship.
+        pr = await self._read_pr(state)
+        if pr.head_sha != head or pr.draft:
+            return await self._stall(
+                state, "PR changed during CI watch; refusing to ship"
+            )
+        if pr.is_merged:
+            return await self._outcome(state, TaskStatus.MERGED)
+        if pr.is_closed:
+            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        blocker = await self._approval_blocker(state, pr, head)
+        if blocker is not None:
+            state.findings = [*state.findings, blocker]
+            status = TaskStatus.ARMED if already_armed else TaskStatus.READY
+            return await self._outcome(state, status)
+        if already_armed or pr.auto_merge_armed:
+            return await self._watch_armed(state, head)
+
         self._check_deadline(state)
         try:
             record = await self.fence.arm_auto_merge(
                 state.admission.admission_id,
                 repo=state.admission.repo,
-                pr_number=state.pr.number,
+                pr_number=pr.number,
                 head_sha=head,
             )
             state.fence_state = record.state.value
         except AdmissionRefusedError as exc:
-            pr_state = await self.github.get_pull_request(
-                state.admission.repo, state.pr.number
-            )
-            if pr_state.merged:
+            pr = await self._read_pr(state)
+            if pr.is_merged:
                 state.fence_state = FenceState.ALREADY_MERGED.value
                 return await self._outcome(
                     state,
@@ -919,25 +1349,57 @@ class Pipeline:
                 )
             raise
         except Exception as exc:
-            pr_state = await self.github.get_pull_request(
-                state.admission.repo, state.pr.number
-            )
-            if pr_state.merged:
+            # Arm refused or response lost. The fence record is
+            # ARMING with the PR recorded, so ship intent is
+            # durable either way; state reads decide. Already
+            # eligible (CI green + approval, the old crew's
+            # AutoMergeAlreadyEligible) falls back to a direct
+            # merge pinned to the head, after re-verification.
+            pr = await self._read_pr(state)
+            if pr.is_merged:
                 return await self._outcome(state, TaskStatus.MERGED)
-            if not pr_state.auto_merge_armed:
-                return await self._stall(state, f"arm auto-merge failed: {exc}")
-        pr_state = await self.github.get_pull_request(
-            state.admission.repo, state.pr.number
-        )
-        if pr_state.merged:
-            return await self._outcome(state, TaskStatus.MERGED)
-        if pr_state.closed:
-            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
-        if pr_state.auto_merge_armed:
-            return await self._outcome(state, TaskStatus.ARMED)
-        return await self._stall(
-            state, "ship verification failed: PR neither armed nor merged"
-        )
+            if pr.auto_merge_armed:
+                return await self._watch_armed(state, head)
+            blocker = await self._approval_blocker(state, pr, head)
+            runs = await self.github.list_check_runs(
+                state.admission.repo, head
+            )
+            blockers, waiting = self._check_state(pr, runs)
+            if blockers:
+                return blockers
+            if blocker is not None or waiting or pr.draft or pr.head_sha != head:
+                return await self._stall(
+                    state,
+                    f"arm auto-merge failed: {exc}; direct merge "
+                    "refused, approval/CI/PR state no longer "
+                    "verified green at the reviewed head",
+                )
+            self._check_deadline(state)
+            try:
+                await self.github.merge_pull_request(
+                    state.admission.repo, pr.number, head_sha=head
+                )
+            except Exception as merge_exc:
+                pr = await self._read_pr(state)
+                if pr.is_merged:
+                    return await self._outcome(state, TaskStatus.MERGED)
+                if pr.auto_merge_armed:
+                    return await self._watch_armed(state, head)
+                return await self._stall(
+                    state,
+                    f"arm auto-merge failed: {exc}; direct merge "
+                    f"failed: {merge_exc}",
+                )
+            pr = await self._read_pr(state)
+            if pr.is_merged:
+                return await self._outcome(state, TaskStatus.MERGED)
+            if pr.auto_merge_armed:
+                return await self._watch_armed(state, head)
+            return await self._stall(
+                state,
+                "direct merge was not verified merged on re-read",
+            )
+        return await self._watch_armed(state, head)
 
     async def _stall(self, state: _State, reason: str) -> TaskOutcome:
         prescription = await self._audit(state, reason)

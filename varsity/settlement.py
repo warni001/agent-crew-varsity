@@ -99,9 +99,10 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         )
     elif status == "ready":
         lines.append(
-            "Crew task PR is ready at the reviewed head; auto-merge "
-            "arming is off, so it awaits manual merge. Not armed, "
-            "not merged; the issue stays open."
+            "Crew task PR is ready at the reviewed head, pending "
+            "delivery: awaiting collaborator approval, CI, or "
+            "manual merge (see findings). Not armed, not merged; "
+            "the issue stays open for revisit."
         )
     elif status == "armed":
         lines.append(

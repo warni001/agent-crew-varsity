@@ -39,6 +39,8 @@ jobs:
           load: true
           provenance: false
           tags: varsity-${{ matrix.target }}:ci
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
       # Built is not wired: run the image default and require the
       # honest refusal. This is the check that would have caught
       # the sandbox CMD pointing at a module with no __main__.
@@ -95,6 +97,8 @@ jobs:
           push: true
           provenance: false
           tags: ${{ matrix.image }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
       - name: Deploy values
         env:
           TARGET: ${{ matrix.target }}

@@ -47,11 +47,15 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 _MAX_MESSAGE = 500
 
 
-def redact(text: str) -> str:
-    """Strip secret-shaped substrings; truncate to a log-sized line."""
+def redact(text: str, *, max_message: int | None = _MAX_MESSAGE) -> str:
+    """Strip secret-shaped substrings; truncate unless told not to.
+
+    Reviewer findings pass ``max_message=None``: the full text is
+    the diagnostic record, redaction still applies.
+    """
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
-    return text[:_MAX_MESSAGE]
+    return text if max_message is None else text[:max_message]
 
 
 def log_failure(

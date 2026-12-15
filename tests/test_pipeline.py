@@ -199,6 +199,7 @@ class FakeGitHub:
         # CI knobs: a deque of per-read check lists, else green.
         self.check_sequence: deque[list[CheckRun]] = deque()
         self.comments: list[Comment] = []
+        self.posted_comments: list[tuple[int, str]] = []
         self.checks: list[CheckRun] = [
             CheckRun(name="test", status="completed", conclusion="success")
         ]
@@ -235,6 +236,13 @@ class FakeGitHub:
 
     async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
         return list(self.comments)
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: str
+    ) -> Comment:
+        self.events.append("verdict-comment")
+        self.posted_comments.append((number, body))
+        return Comment.model_validate({"body": body})
 
     async def list_pull_requests_by_head(
         self, repo: str, head_branch: str
@@ -484,6 +492,50 @@ async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "reviewer", "planner", "builder", "reviewer"]
+
+
+async def test_verdict_findings_logged_and_posted_to_pr(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    long_finding = "wrong scope " + "detail " * 200 + "GITHUB_TOKEN=sekrit"
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path,
+        plans=[PLAN, PLAN],
+        verdicts=[
+            {
+                "approved": False,
+                "findings": [long_finding],
+                "fault_target": "plan",
+            },
+            APPROVE,
+        ],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    with caplog.at_level(logging.INFO):
+        outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    github = _fake_github(pipeline)
+    # Plan on issue #1 each cycle, verdict on PR #7 each cycle.
+    assert [number for number, _ in github.posted_comments] == [1, 7, 1, 7]
+    plan1, rejected, _, approved = (
+        body for _, body in github.posted_comments
+    )
+    assert "Crew plan — cycle 1" in plan1
+    assert "modify: varsity/x.py" in plan1
+    assert "Given g" in plan1 and "x works" in plan1
+    assert "cycle 1" in rejected and "approved: false" in rejected
+    assert "fault_target: plan" in rejected and "head: `" in rejected
+    assert "detail " * 200 in rejected  # full finding, not truncated
+    assert "cycle 2" in approved and "approved: true" in approved
+    assert "- none" in approved
+    for text in (caplog.text, rejected):
+        assert "sekrit" not in text
+        assert "GITHUB_TOKEN=[redacted]" in text
+    assert "detail " * 200 in caplog.text
+    # Stage visibility: plan, test tail, ship PR link in logs.
+    assert "Approach: smallest change" in caplog.text
+    assert "output_tail=" in caplog.text
+    assert "pr=https://github.com/o/r/pull/7" in caplog.text
 
 
 async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:

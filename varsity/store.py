@@ -147,7 +147,10 @@ class TableClientLike(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class UnresolvedRequest:
-    """One billable model request issued but not yet reconciled."""
+    """Accounting flag for a model request that is not yet reconciled.
+
+    The flag can stand even if the request was refused before issuance.
+    """
 
     request_id: str
     admission_id: str
@@ -159,10 +162,11 @@ class UnresolvedRequestStore(Protocol):
     """The single durable unresolved-request flag (issue #4).
 
     ``mark`` is create-or-conflict: False means a request is already
-    unresolved and the caller must not issue another. ``clear``
-    deletes only the caller's own flag (request_id match), so a
-    late clear can never unblock a successor's request; False
-    means the flag present is not the caller's.
+    unresolved and the caller must not issue another. After an ambiguous
+    write error, ``mark`` can be used again to leave a block without
+    overwriting any standing flag. ``clear`` deletes only the caller's
+    own flag (request_id match), so a late clear can never unblock a
+    successor's request; False means the flag present is not the caller's.
     """
 
     async def mark(self, request: UnresolvedRequest) -> bool: ...

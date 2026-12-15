@@ -184,14 +184,9 @@ class AzureTableSpendLedger:
 
     @classmethod
     def from_table_url(cls, table_url: str) -> "AzureTableSpendLedger":
-        from azure.data.tables.aio import TableClient
-        from azure.identity.aio import DefaultAzureCredential
+        from varsity.store import table_client_from_url
 
-        # SDK typing for credential/client is narrower than runtime;
-        # cast at this boundary only.
-        credential: Any = DefaultAzureCredential()
-        client = TableClient.from_table_url(table_url, credential=credential)
-        return cls(cast(LedgerTableClientLike, client))
+        return cls(cast(LedgerTableClientLike, table_client_from_url(table_url)))
 
     async def append(self, event: SpendEvent) -> None:
         # Single producer per process; monotonic even across clock steps.

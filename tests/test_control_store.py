@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError
-from azure.data.tables import TableEntity, TableErrorCode, TableTransactionError
+from azure.data.tables import TableEntity, TableErrorCode, TableTransactionError, UpdateMode
 
 from varsity.control import (
     AdmissionRecord,
@@ -83,6 +83,15 @@ class FakeControlTable:
                 raise AssertionError(op[0])
         for op in operations:
             props = dict(op[1])
+            # Azure caps a string property at 64 KiB UTF-16
+            # (32768 code units); unchunked payloads must fail here.
+            for value in props.values():
+                if isinstance(value, str) and len(value) > 32768:
+                    raise ValueError("string property exceeds 64 KiB")
+            kwargs = op[2] if len(op) > 2 else {}
+            if op[0].name == "UPDATE" and kwargs.get("mode") is not UpdateMode.REPLACE:
+                # SDK default MERGE keeps omitted properties.
+                props = {**self.entities[props["RowKey"]][0], **props}
             self.entities[props["RowKey"]] = (props, self._mint())
         return []
 

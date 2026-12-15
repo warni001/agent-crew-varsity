@@ -34,11 +34,9 @@ from varsity.store import AzureTableUnresolvedRequestStore
 
 
 def _table_client(table_url: str) -> Any:
-    from azure.data.tables.aio import TableClient
-    from azure.identity.aio import DefaultAzureCredential
+    from varsity.store import table_client_from_url
 
-    credential: Any = DefaultAzureCredential()
-    return TableClient.from_table_url(table_url, credential=credential)
+    return table_client_from_url(table_url)
 
 
 async def clear_unresolved(

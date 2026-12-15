@@ -158,11 +158,27 @@ def _validate_gate_env(env: Mapping[str, str]) -> GateConfig:
 
 
 def _table_client(table_url: str) -> Any:
-    from azure.data.tables.aio import TableClient
-    from azure.identity.aio import DefaultAzureCredential
+    from varsity.store import table_client_from_url
 
-    credential: Any = DefaultAzureCredential()
-    return TableClient.from_table_url(table_url, credential=credential)
+    return table_client_from_url(table_url)
+
+
+def _blob_service_client(blob_url: str) -> Any:
+    # Agent-crew crew/sandbox.py:187 proven construction: no SDK
+    # retries (the mailbox transport owns retry), 5s connect/read
+    # bounds so a hung blob call cannot stall a ping past its
+    # deadline. Varsity omitted these; SDK defaults retry for
+    # minutes inside one download_blob call.
+    from azure.identity import DefaultAzureCredential
+    from azure.storage.blob import BlobServiceClient
+
+    return BlobServiceClient(
+        blob_url,
+        DefaultAzureCredential(),
+        retry_total=0,
+        connection_timeout=5,
+        read_timeout=5,
+    )
 
 
 @dataclass
@@ -568,12 +584,7 @@ def _build_pipeline_runner(
         if execution_id in sandbox_executions:
             sandbox_executions.remove(execution_id)
 
-    from azure.identity import DefaultAzureCredential
-    from azure.storage.blob import BlobServiceClient
-
-    blob_service = BlobServiceClient(
-        env["VARSITY_MAILBOX_BLOB_URL"], DefaultAzureCredential()
-    )
+    blob_service = _blob_service_client(env["VARSITY_MAILBOX_BLOB_URL"])
     pipeline = Pipeline(
         github=services.github,
         gate=gate,
@@ -591,6 +602,9 @@ def _build_pipeline_runner(
             env_source=_sandbox_env_source(env),
             starter=starter,
             stopper=stopper,
+            status_checker=lambda execution_id: services.arm.execution_status(
+                env["VARSITY_SANDBOX_JOB_NAME"], execution_id
+            ),
         ),
         config=config,
     )

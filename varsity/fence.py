@@ -213,7 +213,7 @@ class FenceTableClientLike(Protocol):
     async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]: ...
 
     async def update_entity(
-        self, entity: dict[str, Any], *, etag: str, match_condition: Any
+        self, entity: dict[str, Any], *, mode: Any, etag: str, match_condition: Any
     ) -> dict[str, Any]: ...
 
     # SDK: plain def returning AsyncItemPaged; list_entities has
@@ -293,6 +293,7 @@ class AzureTableFenceStore:
     async def put(self, record: FenceRecord, *, expected_version: int) -> FenceRecord:
         from azure.core import MatchConditions
         from azure.core.exceptions import ResourceModifiedError
+        from azure.data.tables import UpdateMode
 
         current = await self.get(record.admission_id)
         if current is None or current.version != expected_version:
@@ -304,8 +305,13 @@ class AzureTableFenceStore:
             # honored, so this is a conflict, never a blind write.
             raise VersionConflictError(record.admission_id)
         try:
+            # REPLACE, agent-crew dispatch commit shape: SDK default
+            # is MERGE, which would leave stale repo/pr_number/
+            # head_sha properties standing when a record clears them
+            # (_to_entity omits None fields).
             result = await self._client.update_entity(
                 _to_entity(stored),
+                mode=UpdateMode.REPLACE,
                 etag=etag,
                 match_condition=MatchConditions.IfNotModified,
             )

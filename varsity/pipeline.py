@@ -41,7 +41,7 @@ from varsity.agents import RoleAgents
 from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
-from varsity.github import CheckRun, Issue, MergeResult, PullRequest, Review
+from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
 from varsity.models import (
     Admission,
     AdmissionDeps,
@@ -87,6 +87,11 @@ MAX_CYCLES = 2
 # truncated diff stalls the task; upgrade to per-file review chunks
 # when a real task diff exceeds the cap.
 _DIFF_MAX_CHARS = 120_000
+# Planner sees latest issue comments (resume notes, auditor
+# prescriptions live there across runs); capped so a long thread
+# cannot crowd out the issue. Builder gets plan + findings only.
+_PLANNER_COMMENTS_MAX = 20
+_PLANNER_COMMENT_MAX_CHARS = 4_000
 _AUTHOR_NAME = "agent-crew-varsity[bot]"
 _AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
 
@@ -126,6 +131,10 @@ class PipelineConfig:
 
 class GitHubPipelineClient(Protocol):
     async def get_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def list_issue_comments(
+        self, repo: str, number: int
+    ) -> list[Comment]: ...
 
     async def list_pull_requests_by_head(
         self, repo: str, head_branch: str
@@ -645,6 +654,27 @@ def make_remote_sandbox_factory(
     return factory
 
 
+def _format_issue_comments(comments: list[Comment]) -> str:
+    """Latest comments for the planner prompt, capped and marked."""
+    if not comments:
+        return ""
+    latest = comments[-_PLANNER_COMMENTS_MAX:]
+    lines = [
+        f"Issue comments (latest {len(latest)} of {len(comments)}; "
+        "context and prescriptions here shape the plan):"
+    ]
+    if len(latest) < len(comments):
+        lines.append(f"[{len(comments) - len(latest)} older comment(s) omitted]")
+    for comment in latest:
+        author = comment.user.login if comment.user else "unknown"
+        when = comment.created_at.isoformat() if comment.created_at else "unknown date"
+        body = comment.body
+        if len(body) > _PLANNER_COMMENT_MAX_CHARS:
+            body = body[:_PLANNER_COMMENT_MAX_CHARS] + "\n[comment truncated]"
+        lines.append(f"--- {author} @ {when}\n{body}")
+    return "\n".join(lines)
+
+
 @dataclass
 class _State:
     admission: Admission
@@ -803,11 +833,19 @@ class Pipeline:
         await self.gate.check_admission()
         assert state.issue is not None
         files = await workspace.list_files()
+        # Fail loud on fetch error: planning blind to comments is
+        # the resume-after-stall hole this feed closes.
+        comments = await self.github.list_issue_comments(
+            state.admission.repo, state.issue.number
+        )
         prompt = (
             f"Issue {state.admission.repo}#{state.issue.number}: {state.issue.title}\n\n"
             f"{state.issue.body}\n\nRepository files (first {len(files)}):\n"
             + "\n".join(files)
         )
+        formatted = _format_issue_comments(comments)
+        if formatted:
+            prompt += "\n\n" + formatted
         if findings:
             prompt += "\n\nRepair findings to address:\n" + "\n".join(findings)
         result = await self.agents.planner.run(

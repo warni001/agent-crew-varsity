@@ -195,13 +195,16 @@ async def test_concurrent_admissions_cannot_both_pass_spent_budget() -> None:
         try:
             await agent.run("x", deps=deps(Role.BUILDER, admission=admission))
             return "ran"
-        except SpendLimitExceeded:
+        except (SpendLimitExceeded, AdmissionsBlockedError):
             return "refused"
 
     results = await asyncio.gather(attempt("a"), attempt("b"), attempt("c"))
-    # Stop-line semantics: crossing call(s) may complete, but once the
-    # total is recorded over the line, later admissions refuse -- and
-    # every completed call is recorded (no silent undercount).
+    # Stop-line semantics: the crossing call completes, but the
+    # unresolved-request flag (issue #4) serializes billable
+    # requests, so concurrent attempts refuse while one is in
+    # flight and, once the total is recorded over the line, later
+    # admissions refuse on budget -- every completed call is
+    # recorded (no silent undercount).
     totals = await store.get_many(["total|total|*|total"])
     assert totals["total|total|*|total"].usd == Decimal("189") + Decimal("1.5") * len(calls)
     assert results.count("ran") == len(calls)

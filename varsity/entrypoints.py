@@ -54,7 +54,7 @@ from varsity.isolation import (
 from varsity.ledger import AzureTableSpendLedger
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
-from varsity.store import AzureTableSpendStore
+from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -402,6 +402,10 @@ def _build_pipeline_runner(
         AzureTableSpendStore(services.table_client),
         PriceTable.load_default(),
         ledger=AzureTableSpendLedger(services.table_client),
+        # Durable unresolved-request flag on the same spend table
+        # (issue #4): without this the gate falls back to an
+        # in-memory flag and the block dies with the task process.
+        unresolved=AzureTableUnresolvedRequestStore(services.table_client),
     )
     agents = build_role_agents(gate, AgentConfig.from_env(env))
     config = PipelineConfig.from_env(env)

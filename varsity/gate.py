@@ -5,8 +5,23 @@ count-only per-role counters, hard deadline. Stop lines, not hard
 maxima: the crossing call completes (owner decision, FEATURE-MAP.md
 section 3). A store write that ultimately fails, or missing usage,
 blocks later admissions until reconciled -- never silent undercount.
+
+The block is durable (issue #4): before a billable model request
+is issued, the gate creates the unresolved-request flag in the
+spend table and refuses the request if the flag cannot be written
+or one already exists. The flag is cleared only after the
+response's counter accrual and ledger record both succeed, so
+process death, a failed accrual, missing usage, or a failed
+ledger write all leave it standing and the next admission -- in
+any process -- is refused rather than proceeding on an
+undercount. No dollars are reserved; the flag tracks uncertainty
+only. A model request that raises also leaves the flag: without
+usage evidence the gate cannot prove the provider did not bill
+it, and clearing on a guess is the silent-undercount path.
 """
 
+import logging
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,6 +36,7 @@ from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
     Budget,
     SpendEntry,
+    SpendLimitExceeded,
     SpendLimits,
     Spent,
 )
@@ -28,6 +44,13 @@ from pydantic_ai_harness.spend_limits import (
 from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
+from varsity.store import (
+    InMemoryUnresolvedRequestStore,
+    UnresolvedRequest,
+    UnresolvedRequestStore,
+)
+
+_LOG = logging.getLogger(__name__)
 
 TASK_CAP_USD = Decimal("3")
 TOTAL_STOP_USD = Decimal("190")
@@ -42,7 +65,10 @@ class _BlockingStore:
     """Wraps a store; an ultimately-failed write blocks admissions.
 
     Transient failures are the inner store's problem (SDK retry). If add_many still raises, the total may be wrong, so the
-    gate refuses new work until a human reconciles.
+    gate refuses new work until a human reconciles. The in-memory
+    block is the fast path; the unresolved-request flag, left
+    standing because the accrual never reconciled, is the durable
+    one that survives this process.
     """
 
     def __init__(self, inner: BatchSpendStore, gate: "SpendGate") -> None:
@@ -74,6 +100,16 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
     record: Callable[
         [AdmissionDeps, str | None, RequestUsage, bool], Awaitable[None]
     ] | None = field(default=None, repr=False, compare=False)
+    # Durable unresolved-request flag (issue #4): begin marks before
+    # the handler issues the request and raises to refuse it; finish
+    # clears after accrual + ledger reconcile. Any raise between
+    # them -- handler, accrual, pricing, ledger -- leaves the flag.
+    begin: Callable[[AdmissionDeps], Awaitable[str]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    finish: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     async def wrap_model_request(
         self,
@@ -82,15 +118,29 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
         request_context: ModelRequestContext,
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
-        response = await super().wrap_model_request(
-            ctx, request_context=request_context, handler=handler
-        )
+        request_id = await self.begin(ctx.deps) if self.begin is not None else None
+        try:
+            response = await super().wrap_model_request(
+                ctx, request_context=request_context, handler=handler
+            )
+        except SpendLimitExceeded:
+            # The harness raises this only from its before_model_request
+            # budget check, which wrap_model_request encloses: the
+            # request was refused before issuance, nothing was billed
+            # or accrued, so the flag clears instead of blocking the
+            # crew on every routine cap hit. Every other failure
+            # leaves the flag standing.
+            if self.finish is not None and request_id is not None:
+                await self.finish(request_id)
+            raise
         if self.record is not None:
             for attempt in response.failed_attempts or ():
                 if attempt.usage is not None:
                     await self.record(ctx.deps, attempt.model_name, attempt.usage, True)
             if response.usage is not None:
                 await self.record(ctx.deps, response.model_name, response.usage, False)
+        if self.finish is not None and request_id is not None:
+            await self.finish(request_id)
         return response
 
 
@@ -103,6 +153,7 @@ class SpendGate:
         prices: PriceTable,
         *,
         ledger: SpendLedger | None = None,
+        unresolved: UnresolvedRequestStore | None = None,
         task_cap_usd: Decimal = TASK_CAP_USD,
         total_stop_usd: Decimal = TOTAL_STOP_USD,
         deadline: datetime = DEADLINE,
@@ -110,6 +161,13 @@ class SpendGate:
         self._store = _BlockingStore(store, self)
         self._prices = prices
         self.ledger: SpendLedger = ledger if ledger is not None else InMemorySpendLedger()
+        # Same convention as the ledger: in-memory unless the caller
+        # wires the Table store. Production wiring (entrypoints)
+        # passes AzureTableUnresolvedRequestStore on the spend
+        # table; an in-memory flag here would re-open issue #4.
+        self._unresolved: UnresolvedRequestStore = (
+            unresolved if unresolved is not None else InMemoryUnresolvedRequestStore()
+        )
         self._task_cap = task_cap_usd
         self._total_stop = total_stop_usd
         self._deadline = deadline
@@ -151,7 +209,89 @@ class SpendGate:
             price=price,
             on_unpriced="raise",
             record=self._record,
+            begin=self._begin_request,
+            finish=self._finish_request,
         )
+
+    @staticmethod
+    def _unresolved_detail(request: UnresolvedRequest) -> str:
+        return (
+            f"unresolved model request {request.request_id} "
+            f"(admission {request.admission_id}, role {request.role}, "
+            f"since {request.created_at.isoformat()}); accounting is "
+            "not reconciled -- reconcile it and clear the "
+            "spend-unresolved/current flag before admitting work"
+        )
+
+    async def _begin_request(self, deps: AdmissionDeps) -> str:
+        """Durably mark this request unresolved, or refuse to issue it.
+
+        Runs at the top of wrap_model_request, before the handler
+        lifecycle (which encloses the harness before_model_request
+        budget check and the model attempt): a request refused
+        here was never issued and spends nothing.
+        """
+        if self._blocked_reason is not None:
+            raise AdmissionsBlockedError(
+                f"admissions blocked: {self._blocked_reason}"
+            )
+        if datetime.now(UTC) >= self._deadline:
+            raise AdmissionsBlockedError(
+                f"past deadline {self._deadline.isoformat()}"
+            )
+        request = UnresolvedRequest(
+            request_id=uuid.uuid4().hex,
+            admission_id=deps.admission_id,
+            role=deps.role.value,
+            created_at=datetime.now(UTC),
+        )
+        try:
+            marked = await self._unresolved.mark(request)
+        except Exception as exc:
+            # The mark may or may not have landed; either way this
+            # request is not issued. If it landed, the flag blocks
+            # later admissions until reconciled.
+            raise AdmissionsBlockedError(
+                f"cannot durably mark model request unresolved, "
+                f"refusing to issue it: {exc!r}"
+            ) from exc
+        if not marked:
+            try:
+                current = await self._unresolved.current()
+            except Exception:
+                current = None  # detail is best-effort; refusal stands
+            detail = (
+                self._unresolved_detail(current)
+                if current is not None
+                else "unresolved model request already in flight"
+            )
+            raise AdmissionsBlockedError(f"admissions blocked: {detail}")
+        return request.request_id
+
+    async def _finish_request(self, request_id: str) -> None:
+        """Clear the flag after accrual + ledger reconciled.
+
+        A clear that fails or finds a successor's flag does not
+        fail the completed response -- its accounting is already
+        reconciled -- but it blocks this gate, and the standing
+        flag blocks every later admission and billable request
+        until a human reconciles it.
+        """
+        try:
+            cleared = await self._unresolved.clear(request_id)
+        except Exception as exc:
+            self.block(f"unresolved-request flag clear failed: {exc!r}")
+            _LOG.exception("could not clear unresolved-request flag %s", request_id)
+            return
+        if not cleared:
+            self.block(
+                "unresolved-request flag was replaced before it could "
+                f"be cleared (request {request_id})"
+            )
+            _LOG.warning(
+                "unresolved-request flag %s was replaced before clear",
+                request_id,
+            )
 
     async def _record(
         self,
@@ -187,12 +327,23 @@ class SpendGate:
         return await self.ledger.report(admission_id)
 
     async def check_admission(self, *, now: datetime | None = None) -> None:
-        """Refuse before admitting work: blocked, deadline, $190 total."""
+        """Refuse before admitting work: blocked, deadline, flag, total.
+
+        The unresolved-request flag is read from durable storage on
+        every check, so a fresh gate in a fresh process refuses
+        work a dead process left unreconciled (issue #4). A flag
+        read that fails propagates: refuse, never read as clear.
+        """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(f"admissions blocked: {self._blocked_reason}")
         moment = now or datetime.now(UTC)
         if moment >= self._deadline:
             raise AdmissionsBlockedError(f"past deadline {self._deadline.isoformat()}")
+        unresolved = await self._unresolved.current()
+        if unresolved is not None:
+            raise AdmissionsBlockedError(
+                f"admissions blocked: {self._unresolved_detail(unresolved)}"
+            )
         totals = await self._store.get_many([self._total_key()])
         spent = totals.get(self._total_key(), Spent())
         if spent.usd >= self._total_stop:

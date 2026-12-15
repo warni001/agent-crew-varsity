@@ -9,12 +9,13 @@ blocks later admissions until reconciled -- never silent undercount.
 The block is durable (issue #4): before a billable model request
 is issued, the gate creates the unresolved-request flag in the
 spend table and refuses the request if the flag cannot be written
-or one already exists. The flag is cleared only after the
-response's counter accrual and ledger record both succeed, so
-process death, a failed accrual, missing usage, or a failed
-ledger write all leave it standing and the next admission -- in
-any process -- is refused rather than proceeding on an
-undercount. No dollars are reserved; the flag tracks uncertainty
+or one already exists. On a mark error, the gate latches and tries
+another conditional create solely to leave a flag for reconciliation.
+After issuance, the flag clears only when counter accrual and
+ledger recording both succeed. Process death, a failed accrual,
+missing usage, or a failed ledger write leave it standing; the
+next admission -- in any process -- refuses rather than proceeding
+on an undercount. No dollars are reserved; the flag tracks uncertainty
 only. A model request that raises also leaves the flag: without
 usage evidence the gate cannot prove the provider did not bill
 it, and clearing on a guess is the silent-undercount path.
@@ -362,9 +363,20 @@ class SpendGate:
         try:
             marked = await self._unresolved.mark(request)
         except Exception as exc:
-            # The mark may or may not have landed; either way this
-            # request is not issued. If it landed, the flag blocks
-            # later admissions until reconciled.
+            self.block(f"unresolved-request flag mark failed: {exc!r}")
+            try:
+                # Create-or-conflict: leave a durable block if absent,
+                # without changing an existing flag or issuing the request.
+                await self._unresolved.mark(request)
+            except Exception as recovery_exc:
+                # shortcut: only the local latch is guaranteed if neither
+                # write lands; use an independent durable stop if fresh
+                # gates must fail closed during Table write outages.
+                _LOG.error(
+                    "could not confirm shared accounting block for request %s: %s",
+                    request.request_id,
+                    redact(str(recovery_exc)),
+                )
             raise AdmissionsBlockedError(
                 f"cannot durably mark model request unresolved, "
                 f"refusing to issue it: {exc!r}"

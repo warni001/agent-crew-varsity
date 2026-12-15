@@ -66,6 +66,7 @@ from varsity.isolation import (
     is_digest_pinned_image,
 )
 from varsity.ledger import AzureTableSpendLedger
+from varsity.logsetup import configure_logging
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
 from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
@@ -490,6 +491,7 @@ def receiver_main(
     *,
     _serve: Callable[[Mapping[str, str]], int] | None = None,
 ) -> int:
+    configure_logging()
     env = dict(os.environ if environ is None else environ)
     try:
         values = require_env(RECEIVER_REQUIRED_ENV, env)
@@ -667,6 +669,7 @@ def task_main(
     *,
     _run: Callable[[Mapping[str, str]], int] | None = None,
 ) -> int:
+    configure_logging()
     env = dict(os.environ if environ is None else environ)
     # Reconcile mode is started by hand/liveness without an admission;
     # it still needs every other piece of configuration.
@@ -722,6 +725,7 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
     The worker itself lives in varsity.sandbox_worker; this shell is
     the boundary check in front of it (spike #3).
     """
+    configure_logging()
     env = os.environ if environ is None else environ
     leaked = [
         name

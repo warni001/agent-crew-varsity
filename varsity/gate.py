@@ -51,6 +51,7 @@ from pydantic_ai_harness.spend_limits import (
     Spent,
 )
 
+from varsity.failures import redact
 from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
@@ -223,6 +224,15 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
             if self.finish is not None and request_id is not None:
                 await self.finish(request_id)
             raise
+        except Exception as exc:
+            _LOG.warning(
+                "model request failed role=%s admission=%s error=%s: %s",
+                ctx.deps.role.value,
+                ctx.deps.admission_id,
+                type(exc).__name__,
+                redact(str(exc)),
+            )
+            raise
         if self.record is not None:
             for attempt in response.failed_attempts or ():
                 if attempt.usage is not None:
@@ -359,6 +369,13 @@ class SpendGate:
                 f"cannot durably mark model request unresolved, "
                 f"refusing to issue it: {exc!r}"
             ) from exc
+        if marked:
+            _LOG.info(
+                "model request start role=%s admission=%s request=%s",
+                deps.role.value,
+                deps.admission_id,
+                request.request_id,
+            )
         if not marked:
             try:
                 current = await self._unresolved.current()
@@ -425,6 +442,19 @@ class SpendGate:
         except Exception as exc:
             self.block(f"spend ledger write failed: {exc!r}")
             raise
+        _LOG.info(
+            "model request finish role=%s admission=%s model=%s "
+            "cost_usd=%s input_tokens=%d output_tokens=%d "
+            "cache_read_tokens=%d failed_attempt=%s",
+            deps.role.value,
+            deps.admission_id,
+            spend.model,
+            spend.usd,
+            spend.input_tokens,
+            spend.output_tokens,
+            spend.cache_read_tokens,
+            failed_attempt,
+        )
 
     async def cost_report(self, admission_id: str | None = None) -> CostReport:
         """Queryable totals: overall, or one admission's rollup."""

@@ -375,3 +375,32 @@ def test_bicep_scheduled_reconcile_job_shape() -> None:
     # deliveries, so it must not gain that credential.
     assert "taskIdentity.id" in block
     assert "webhook" not in block.lower()
+
+
+def test_receiver_gate_wires_durable_flag_and_configured_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Merge of issues #4/#8/#13: the receiver gate must consult
+    # the durable unresolved-request flag and the configured
+    # stop/cutoff -- not an in-memory flag or the $190/deadline
+    # defaults -- or it admits work the task gate would refuse
+    # (and refuses work an operator deliberately un-capped).
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    import varsity.entrypoints as entrypoints
+    from varsity.github import GitHubClient
+    from varsity.store import AzureTableUnresolvedRequestStore
+
+    monkeypatch.setattr(entrypoints, "_table_client", lambda _url: object())
+    monkeypatch.setattr(
+        GitHubClient, "from_env", classmethod(lambda cls, env: object())
+    )
+    env = _configured(RECEIVER_REQUIRED_ENV)
+    env["VARSITY_BUDGET_USD"] = "80"
+    env["VARSITY_CUTOFF_AT"] = "2027-01-01T00:00:00Z"
+    services = entrypoints._build_services(env)
+    gate = services.receiver._gate
+    assert isinstance(gate._unresolved, AzureTableUnresolvedRequestStore)
+    assert gate._total_stop == Decimal("80")
+    assert gate._deadline == datetime(2027, 1, 1, tzinfo=UTC)

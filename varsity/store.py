@@ -22,18 +22,31 @@ its spend is silently dropped. Transport failures retry only when
 every entry carries a dedup token, which makes a retry after an
 ambiguous (applied-but-unacknowledged) write safe: the marker
 proves the spend landed exactly once.
+
+The unresolved-request flag (issue #4) also lives here: one row,
+own partition, created before a billable model request is issued
+and deleted only after its accrual and ledger record reconcile.
+Process death anywhere between leaves the row, so the next
+admission sees a blocked state rather than an undercount. The row
+carries no ``expires_at``: the sweep must never clear it. Creating
+the row is the atomic claim -- a second billable request while one
+is unresolved conflicts and refuses, which also serializes model
+calls crew-wide until admission serialization lands separately.
 """
 
 import asyncio
 import hashlib
 import random
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, cast
 
 from azure.core import MatchConditions
 from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
     ResourceNotFoundError,
     ServiceRequestError,
     ServiceResponseError,
@@ -52,9 +65,21 @@ from pydantic_ai_harness.spend_limits import (
     Spent,
 )
 
-__all__ = ["AzureTableSpendStore", "BatchSpendStore", "InMemorySpendStore", "SpendEntry", "Spent"]
+__all__ = [
+    "AzureTableSpendStore",
+    "AzureTableUnresolvedRequestStore",
+    "BatchSpendStore",
+    "InMemorySpendStore",
+    "InMemoryUnresolvedRequestStore",
+    "SpendEntry",
+    "Spent",
+    "UnresolvedRequest",
+    "UnresolvedRequestStore",
+]
 
 PARTITION_KEY = "spend"
+UNRESOLVED_PARTITION_KEY = "spend-unresolved"
+_UNRESOLVED_ROW_KEY = "current"
 _NANOS = Decimal(10) ** 9
 _DEDUP_RETAIN = timedelta(hours=1)
 _MAX_ATTEMPTS = 8
@@ -92,11 +117,140 @@ class TableClientLike(Protocol):
     """The slice of azure.data.tables.aio.TableClient this store uses."""
 
     async def get_entity(self, partition_key: str, row_key: str) -> TableEntity: ...
+    async def create_entity(self, entity: dict[str, Any]) -> Any: ...
     async def submit_transaction(self, operations: list[Any]) -> list[Any]: ...
     # SDK: query_entities is a plain def returning AsyncItemPaged;
     # list_entities takes no filter at all (kwargs-only).
     def query_entities(self, query_filter: str) -> Any: ...
-    async def delete_entity(self, partition_key: str, row_key: str) -> None: ...
+    async def delete_entity(
+        self, partition_key: str, row_key: str, **kwargs: Any
+    ) -> None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnresolvedRequest:
+    """One billable model request issued but not yet reconciled."""
+
+    request_id: str
+    admission_id: str
+    role: str
+    created_at: datetime
+
+
+class UnresolvedRequestStore(Protocol):
+    """The single durable unresolved-request flag (issue #4).
+
+    ``mark`` is create-or-conflict: False means a request is already
+    unresolved and the caller must not issue another. ``clear``
+    deletes only the caller's own flag (request_id match), so a
+    late clear can never unblock a successor's request; False
+    means the flag present is not the caller's.
+    """
+
+    async def mark(self, request: UnresolvedRequest) -> bool: ...
+
+    async def current(self) -> UnresolvedRequest | None: ...
+
+    async def clear(self, request_id: str) -> bool: ...
+
+
+class InMemoryUnresolvedRequestStore:
+    """Local/test flag. The Table store is the durable one."""
+
+    def __init__(self) -> None:
+        self._current: UnresolvedRequest | None = None
+
+    async def mark(self, request: UnresolvedRequest) -> bool:
+        if self._current is not None:
+            return False
+        self._current = request
+        return True
+
+    async def current(self) -> UnresolvedRequest | None:
+        return self._current
+
+    async def clear(self, request_id: str) -> bool:
+        if self._current is None:
+            return True
+        if self._current.request_id != request_id:
+            return False
+        self._current = None
+        return True
+
+
+class AzureTableUnresolvedRequestStore:
+    """Unresolved-request flag in Azure Table storage. Not live-tested.
+
+    Same table as the spend counters, own partition, one row:
+    ``spend-unresolved`` / ``current``. An operator reconciling a
+    stuck flag reads that row (admission, role, since) and deletes
+    it by hand once the accounting is proven; nothing in code
+    clears another request's flag.
+    """
+
+    def __init__(self, client: TableClientLike) -> None:
+        self._client = client
+
+    async def mark(self, request: UnresolvedRequest) -> bool:
+        try:
+            await self._client.create_entity(
+                {
+                    "PartitionKey": UNRESOLVED_PARTITION_KEY,
+                    "RowKey": _UNRESOLVED_ROW_KEY,
+                    "request_id": request.request_id,
+                    "admission_id": request.admission_id,
+                    "role": request.role,
+                    "created_at": request.created_at,
+                }
+            )
+        except ResourceExistsError:
+            return False
+        return True
+
+    async def _read(self) -> tuple[UnresolvedRequest, str | None] | None:
+        try:
+            entity = await self._client.get_entity(
+                UNRESOLVED_PARTITION_KEY, _UNRESOLVED_ROW_KEY
+            )
+        except ResourceNotFoundError:
+            return None
+        created_at = entity["created_at"]
+        request = UnresolvedRequest(
+            request_id=str(entity["request_id"]),
+            admission_id=str(entity["admission_id"]),
+            role=str(entity["role"]),
+            created_at=(
+                created_at
+                if isinstance(created_at, datetime)
+                else datetime.fromisoformat(str(created_at))
+            ),
+        )
+        etag = entity.metadata.get("etag")
+        return request, str(etag) if etag is not None else None
+
+    async def current(self) -> UnresolvedRequest | None:
+        read = await self._read()
+        return read[0] if read is not None else None
+
+    async def clear(self, request_id: str) -> bool:
+        read = await self._read()
+        if read is None:
+            return True  # already gone; nothing left blocking
+        request, etag = read
+        if request.request_id != request_id or etag is None:
+            # Not ours, or no etag to guard the delete with: never
+            # blind-delete a flag that may be a successor's.
+            return False
+        try:
+            await self._client.delete_entity(
+                UNRESOLVED_PARTITION_KEY,
+                _UNRESOLVED_ROW_KEY,
+                etag=etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except ResourceModifiedError:
+            return False
+        return True
 
 
 class AzureTableSpendStore:

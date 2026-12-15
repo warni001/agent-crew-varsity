@@ -27,10 +27,14 @@ authority is brokered, ever. The worker strips them from shell env.
   message cap, 1 MiB per-stream shell output cap.
 - `varsity/sandbox_worker.py` -- serves RPC in the sandbox job:
   workspace-scoped file ops (escape via `..`, absolute path, or
-  symlink refused), protected paths (`.git`, `.env*`, `secrets`)
-  read-only, unrestricted shell inside the container with
-  allowlisted env, checkout archive extraction with credential
-  verification, tree export excluding `.git`/protected paths.
+  symlink refused), protected paths (`is_protected_path`: `.git`,
+  `.env*`, `.envrc`, `secrets`/`.secrets`, `.github/workflows/*`,
+  `*.pem`/`*.key`) read-only, unrestricted shell inside the
+  container with allowlisted env, checkout archive extraction
+  with credential verification, tree export excluding
+  archive-excluded paths (`is_archive_excluded_path`); other
+  protected paths travel back so import can accept them unchanged
+  and reject changes.
   Entrypoint: `python -m varsity.sandbox_worker`
   (`varsity-sandbox-worker` script).
 - `varsity/sandbox.py` -- pipeline side:

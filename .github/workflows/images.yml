@@ -84,7 +84,7 @@ jobs:
             uv sync --frozen
             uv run pytest -q
             uv run mypy --strict varsity
-            git init -q . && git add -A \
+            echo smoke >> README.md && git add README.md \
               && git -c user.name=smoke -c user.email=smoke@example.invalid \
                    commit -qm smoke
           '

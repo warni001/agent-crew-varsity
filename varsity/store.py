@@ -104,6 +104,22 @@ _TRANSIENT_CODES = frozenset({
 })
 
 
+def entity_int(value: Any) -> int:
+    """Int from a Table entity value, live SDK shape.
+
+    Edm.Int64 deserializes as EntityProperty(value, EdmType.INT64),
+    never a plain int (azure.data.tables._deserialize
+    _from_entity_int64); int() on it raises TypeError -- the Dec 15,
+    2026 live stall reading back the spend counter. Edm.Int32
+    deserializes as plain int. Accept both. Agent-crew's TableLedger
+    never hit this: it stores JSON payload strings only, no typed
+    numeric properties (crew/ledger.py _serialize/_decode).
+    """
+    if isinstance(value, EntityProperty):
+        return int(value.value)
+    return int(value)
+
+
 def _row_key(key: str) -> str:
     # Store keys contain '|' and scope text; hash to a Table-safe RowKey.
     return "counter-" + hashlib.sha256(key.encode()).hexdigest()
@@ -254,7 +270,11 @@ class AzureTableUnresolvedRequestStore:
 
 
 class AzureTableSpendStore:
-    """BatchSpendStore over Azure Table storage. Not live-tested."""
+    """BatchSpendStore over Azure Table storage.
+
+    Live-proven Dec 15, 2026 except counter read-back, which died
+    on EntityProperty (see entity_int); fixed with regression test.
+    """
 
     def __init__(self, client: TableClientLike) -> None:
         self._client = client
@@ -276,10 +296,10 @@ class AzureTableSpendStore:
         except ResourceNotFoundError:
             return Spent(), None
         spent = Spent(
-            usd=Decimal(int(entity["usd_billionths"])) / _NANOS,
-            tokens=int(entity["tokens"]),
-            requests=int(entity["requests"]),
-            unpriced_requests=int(entity["unpriced"]),
+            usd=Decimal(entity_int(entity["usd_billionths"])) / _NANOS,
+            tokens=entity_int(entity["tokens"]),
+            requests=entity_int(entity["requests"]),
+            unpriced_requests=entity_int(entity["unpriced"]),
         )
         # SDK TableEntity carries etag in .metadata, never as a key.
         etag = entity.metadata.get("etag")
@@ -337,9 +357,11 @@ class AzureTableSpendStore:
                 "usd_billionths": EntityProperty(
                     int((new.usd * _NANOS).to_integral_value()), EdmType.INT64
                 ),
-                "tokens": new.tokens,
-                "requests": new.requests,
-                "unpriced": new.unpriced_requests,
+                # Int64 like usd_billionths: cumulative tokens pass
+                # 2^31 in normal crew life; plain int would raise.
+                "tokens": EntityProperty(new.tokens, EdmType.INT64),
+                "requests": EntityProperty(new.requests, EdmType.INT64),
+                "unpriced": EntityProperty(new.unpriced_requests, EdmType.INT64),
             }
             ttl = key_entries[-1].ttl
             if ttl is not None:

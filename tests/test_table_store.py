@@ -136,10 +136,8 @@ class FakeTable:
                     continue
                 if isinstance(value, int) and abs(value) >= 2**31:
                     raise TypeError("int too large for Edm.Int32; use Int64")
-            props = {
-                key: value.value if isinstance(value, EntityProperty) else value
-                for key, value in entity.items()
-            }
+            # Live shape: Int64 stays EntityProperty on read-back.
+            props = dict(entity)
             etag = self._mint_etag()
             self.entities[row_key] = (props, etag)
         return {"etag": etag}
@@ -190,11 +188,7 @@ class FakeTable:
                 if isinstance(value, int) and abs(value) >= 2**31:
                     raise TypeError("int too large for Edm.Int32; use Int64")
         for op in operations:
-            props = {
-                key: value.value if isinstance(value, EntityProperty) else value
-                for key, value in op[1].items()
-                if key != "etag"
-            }
+            props = {k: v for k, v in op[1].items() if k != "etag"}
             self.entities[props["RowKey"]] = (props, self._mint_etag())
 
     def query_entities(self, query_filter: str) -> Any:
@@ -515,6 +509,29 @@ async def test_existing_counter_update_across_two_client_instances() -> None:
     assert isinstance(billionths, EntityProperty)
     assert billionths.edm_type == EdmType.INT64
     assert billionths.value == 3_500_000_000
+
+
+async def test_counter_read_back_unwraps_int64_entity_property() -> None:
+    """Dec 15, 2026 live stall: Edm.Int64 reads back as
+    EntityProperty, and int() on it killed the build stage after a
+    successful planner call. Write, then read through a fresh store
+    (the live second-accrual path), tokens past Int32 included."""
+    fake = FakeTable()
+    store = AzureTableSpendStore(fake)
+    await store.add_many([
+        SpendEntry(key=TOTAL, usd=Decimal("0.050744"), tokens=3_000_000_000,
+                   requests=1, token="tok-a")
+    ])
+    fresh = AzureTableSpendStore(fake)
+    totals = await fresh.add_many([
+        SpendEntry(key=TOTAL, usd=Decimal("0.050744"), tokens=10,
+                   requests=1, token="tok-b")
+    ])
+    assert totals[TOTAL].usd == Decimal("0.101488")
+    assert totals[TOTAL].tokens == 3_000_000_010
+    assert totals[TOTAL].requests == 2
+    read = await fresh.get_many([TOTAL])
+    assert read[TOTAL] == totals[TOTAL]
 
 
 # -- unresolved-request flag (issue #4) ------------------------------------

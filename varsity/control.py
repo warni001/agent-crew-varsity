@@ -31,6 +31,7 @@ from azure.data.tables import TableEntity
 from pydantic import BaseModel, ConfigDict, Field
 
 from varsity.models import TaskOutcome, TaskStatus
+from varsity.store import entity_int
 
 __all__ = [
     "AdmissionRecord",
@@ -354,7 +355,7 @@ class AzureTableControlStore:
         return StoredRow(
             key=str(entity["journal_key"]),
             payload=dict(json.loads(str(entity["payload"]))),
-            version=int(entity["version"]),
+            version=entity_int(entity["version"]),
             # SDK TableEntity: etag lives in .metadata, not a key.
             etag=(
                 str(entity.metadata["etag"])

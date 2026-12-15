@@ -133,58 +133,158 @@ def test_ensure_github_app_pem_branches_and_never_puts_pem_in_argv(
         assert _SENTINEL not in log
 
 
-def test_validate_sandbox_image_digest_contract(tmp_path: Path) -> None:
-    # Issue #5: deploy.sh must refuse the tag-form sandbox image
-    # before any Azure side effect; unset (first bootstrap
-    # placeholder) warns and passes.
+def test_ensure_image_digests_auto_populates_and_respects_pins(
+    tmp_path: Path,
+) -> None:
+    # Owner: deploy.sh auto-populates image digests. Unset or
+    # tag-form values fill from the latest successful images.yml
+    # run on main (stubbed gh); explicit digest pins are
+    # respected untouched; gh/run/digest absence fails loud.
     source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    runtime = (
+        "ghcr.io/warni001/agent-crew-varsity:abc123@sha256:" + "a" * 64
+    )
+    sandbox = (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:abc123@sha256:"
+        + "b" * 64
+    )
+    gh = stub_bin / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
+        'case "${GH_STATE:-ok}" in\n'
+        "  no-run) [ \"$1 $2\" = \"run list\" ] && exit 0; exit 1 ;;\n"
+        "  no-digests)\n"
+        '    if [ "$1 $2" = "run list" ]; then echo 4242;'
+        " else echo 'no images here'; fi; exit 0 ;;\n"
+        "esac\n"
+        'if [ "$1 $2" = "run list" ]; then echo 4242; exit 0; fi\n'
+        f"echo 'built {runtime} and {sandbox} done'\n"
+    )
+    gh.chmod(0o755)
+
     harness = tmp_path / "harness.sh"
     harness.write_text(
         "set -u\n"
-        + _extract_function(source, "validate_sandbox_image")
-        + "validate_sandbox_image\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "GITHUB_REPO=warni001/agent-crew-varsity\n"
+        + _extract_function(source, "ensure_image_digests")
+        + "ensure_image_digests; status=$?\n"
+        + 'echo "RUNTIME=${VARSITY_IMAGE:-}"\n'
+        + 'echo "SANDBOX=${VARSITY_SANDBOX_IMAGE:-}"\n'
+        + 'exit "$status"\n'
     )
 
-    def run_case(value: str | None) -> subprocess.CompletedProcess[str]:
+    def run_case(
+        name: str,
+        *,
+        runtime_value: str | None,
+        sandbox_value: str | None,
+        gh_state: str = "ok",
+        with_gh: bool = True,
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        log = tmp_path / f"{name}.gh.log"
         env = dict(os.environ)
-        if value is None:
-            env.pop("VARSITY_SANDBOX_IMAGE", None)
-        else:
-            env["VARSITY_SANDBOX_IMAGE"] = value
-        return subprocess.run(
-            ["bash", str(harness)], env=env, capture_output=True, text=True,
-            check=False,
+        env["STUB_BIN"] = str(stub_bin) if with_gh else str(tmp_path)
+        env["GH_LOG"] = str(log)
+        env["GH_STATE"] = gh_state
+        for key, value in (
+            ("VARSITY_IMAGE", runtime_value),
+            ("VARSITY_SANDBOX_IMAGE", sandbox_value),
+        ):
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        if not with_gh:
+            # PATH with coreutils but no gh (real gh may live in
+            # /usr/bin on the test machine).
+            bare = tmp_path / "bare-bin"
+            bare.mkdir(exist_ok=True)
+            for tool in ("grep", "sort"):
+                link = bare / tool
+                if not link.exists():
+                    link.symlink_to(f"/usr/bin/{tool}")
+            env["PATH"] = str(bare)
+            env["STUB_BIN"] = str(bare)
+        result = subprocess.run(
+            ["/bin/bash", str(harness)], env=env, capture_output=True,
+            text=True, check=False,
         )
+        return result, log.read_text() if log.exists() else ""
 
-    digest = "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "a" * 64
-    assert run_case(digest).returncode == 0
-    # Tag riding along with the digest is still a digest pin.
-    assert run_case(digest.replace("@", ":abc123@")).returncode == 0
-    unset = run_case(None)
-    assert unset.returncode == 0
-    assert "warning:" in unset.stderr
-    for bad in (
-        "ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40,
-        "ghcr.io/warni001/agent-crew-varsity-sandbox:latest",
-        "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:abc",
+    # Both unset: both auto-populated from the run log.
+    result, log = run_case("unset", runtime_value=None, sandbox_value=None)
+    assert result.returncode == 0, result.stderr
+    assert f"RUNTIME={runtime}" in result.stdout
+    assert f"SANDBOX={sandbox}" in result.stdout
+    assert "run list" in log and "--workflow images.yml" in log
+    assert "--branch main" in log and "--status success" in log
+    assert "run view 4242" in log
+
+    # Tag-form (the old hand-copied values) replaced, not refused.
+    result, _ = run_case(
+        "tag-form",
+        runtime_value="ghcr.io/warni001/agent-crew-varsity:" + "c" * 40,
+        sandbox_value=(
+            "ghcr.io/warni001/agent-crew-varsity-sandbox:" + "c" * 40
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUNTIME={runtime}" in result.stdout
+    assert f"SANDBOX={sandbox}" in result.stdout
+
+    # Explicit digest pins respected; gh never called.
+    pinned_runtime = "ghcr.io/warni001/agent-crew-varsity@sha256:" + "d" * 64
+    pinned_sandbox = (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "e" * 64
+    )
+    result, log = run_case(
+        "pinned", runtime_value=pinned_runtime,
+        sandbox_value=pinned_sandbox,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUNTIME={pinned_runtime}" in result.stdout
+    assert f"SANDBOX={pinned_sandbox}" in result.stdout
+    assert log == ""
+
+    # One pinned, one unset: only the unset one fills.
+    result, _ = run_case(
+        "mixed", runtime_value=pinned_runtime, sandbox_value=None
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUNTIME={pinned_runtime}" in result.stdout
+    assert f"SANDBOX={sandbox}" in result.stdout
+
+    # Fail loud: no run, no digests in log, no gh at all.
+    for name, kwargs in (
+        ("no-run", {"gh_state": "no-run"}),
+        ("no-digests", {"gh_state": "no-digests"}),
+        ("no-gh", {"with_gh": False}),
     ):
-        result = run_case(bad)
-        assert result.returncode == 1, bad
-        assert "digest-pinned" in result.stderr
+        result, _ = run_case(
+            name, runtime_value=None, sandbox_value=None,**kwargs
+        )
+        assert result.returncode == 1, name
+        assert "error:" in result.stderr, name
 
 
 def test_sandbox_image_format_agrees_across_deploy_surfaces() -> None:
-    # The workflow summary is the source of the deploy value; it
-    # must emit the digest form deploy.sh and the validator accept,
-    # and no surface may instruct the tag form again (issue #5).
+    # deploy.sh auto-populates digest pins from images.yml; no
+    # surface may instruct hand-copying or the tag form (issue #5).
     root = Path(__file__).parents[1]
     images = (root / ".github" / "workflows" / "images.yml").read_text()
     assert "steps.build.outputs.digest" in images
     assert '"$IMAGE@$DIGEST"' in images
-    for rel in ("infra/deploy.sh", "docs/github-app-setup.md"):
-        text = (root / rel).read_text()
-        assert "agent-crew-varsity-sandbox@sha256:" in text, rel
-        assert "agent-crew-varsity-sandbox:<" not in text, rel
+    deploy = (root / "infra/deploy.sh").read_text()
+    assert "ensure_image_digests" in deploy
+    assert "agent-crew-varsity-sandbox:<" not in deploy
+    docs = (root / "docs/github-app-setup.md").read_text()
+    assert "auto-populates" in docs
+    assert "agent-crew-varsity-sandbox:<" not in docs
+    assert "ready to copy" not in docs
 
 
 def test_webhook_secret_never_in_argv_either_write(tmp_path: Path) -> None:

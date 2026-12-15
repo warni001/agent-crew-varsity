@@ -203,10 +203,18 @@ class LocalGitWorkspace:
     async def _git(
         self, *args: str, network: bool = False, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
+        # Exact-name discipline, same convention as the sandbox
+        # allowlist (varsity/isolation.py): every inherited
+        # GIT_CONFIG_* is dropped -- a surviving COUNT/VALUE pair
+        # whose KEY was stripped is malformed config that breaks
+        # git outright (issue #20) -- and only the auth triple
+        # below is added back, for network operations only.
         env = {
             k: v
             for k, v in os.environ.items()
             if not any(m in k for m in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+            and k != "GIT_CONFIG"
+            and not k.startswith("GIT_CONFIG_")
         }
         env.update(
             {

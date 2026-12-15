@@ -435,6 +435,9 @@ def _issue_key(repo: str, issue_number: int) -> str:
     return f"issue:{repo}#{issue_number}"
 
 
+_CREW_SLOT_KEY = "crew-slot"
+
+
 def _outcome_key(admission_id: str) -> str:
     return f"outcome:{admission_id}"
 
@@ -525,6 +528,77 @@ class ControlJournal:
         ]
         stored = await self._store.transact(operations)
         return admission.model_copy(update={"version": stored[1].version})
+
+    async def claim_crew_slot(
+        self,
+        admission_id: str,
+        *,
+        can_steal: Callable[[AdmissionRecord | None], bool],
+    ) -> bool:
+        """Atomically claim the one crew-wide execution slot (issue #8).
+
+        One slot row in the control partition; claiming is a create
+        or a CAS steal, so concurrent receivers cannot both win.
+        A steal binds the holder admission row's version in the
+        same transaction: if the holder moved (e.g. a START_FAILED
+        holder retrying into STARTING) since it was read, the
+        steal conflicts and re-evaluates instead of double-running.
+        The slot is never explicitly released -- the next claimant
+        steals it once ``can_steal`` judges the holder done/stale.
+        """
+        for _ in range(5):
+            slot = await self._store.get_row(_CREW_SLOT_KEY)
+            if slot is None:
+                try:
+                    await self._store.transact(
+                        [
+                            RowOperation(
+                                key=_CREW_SLOT_KEY,
+                                payload={"admission_id": admission_id},
+                            )
+                        ]
+                    )
+                except JournalConflictError:
+                    continue
+                return True
+            holder_id = str(slot.payload.get("admission_id") or "")
+            if holder_id == admission_id:
+                return True
+            holder_row = (
+                await self._store.get_row(_admission_key(holder_id))
+                if holder_id
+                else None
+            )
+            holder = (
+                _hydrate(AdmissionRecord, holder_row) if holder_row else None
+            )
+            if not can_steal(holder):
+                return False
+            operations = [
+                RowOperation(
+                    key=_CREW_SLOT_KEY,
+                    payload={"admission_id": admission_id},
+                    expected_version=slot.version,
+                    etag=slot.etag,
+                )
+            ]
+            if holder_row is not None:
+                # Rewrite unchanged: binds the steal to the holder
+                # state just judged stealable.
+                operations.append(
+                    RowOperation(
+                        key=_admission_key(holder_id),
+                        payload=dict(holder_row.payload),
+                        expected_version=holder_row.version,
+                        etag=holder_row.etag,
+                    )
+                )
+            try:
+                await self._store.transact(operations)
+            except JournalConflictError:
+                continue
+            return True
+        raise JournalConflictError("crew slot kept moving")
 
     async def update_admission(
         self, admission: AdmissionRecord, **changes: Any

@@ -131,3 +131,57 @@ def test_ensure_github_app_pem_branches_and_never_puts_pem_in_argv(
         assert result.returncode == 1
         assert "secret set" not in log
         assert _SENTINEL not in log
+
+
+def test_validate_sandbox_image_digest_contract(tmp_path: Path) -> None:
+    # Issue #5: deploy.sh must refuse the tag-form sandbox image
+    # before any Azure side effect; unset (first bootstrap
+    # placeholder) warns and passes.
+    source = _DEPLOY_SH.read_text()
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -u\n"
+        + _extract_function(source, "validate_sandbox_image")
+        + "validate_sandbox_image\n"
+    )
+
+    def run_case(value: str | None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if value is None:
+            env.pop("VARSITY_SANDBOX_IMAGE", None)
+        else:
+            env["VARSITY_SANDBOX_IMAGE"] = value
+        return subprocess.run(
+            ["bash", str(harness)], env=env, capture_output=True, text=True,
+            check=False,
+        )
+
+    digest = "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "a" * 64
+    assert run_case(digest).returncode == 0
+    # Tag riding along with the digest is still a digest pin.
+    assert run_case(digest.replace("@", ":abc123@")).returncode == 0
+    unset = run_case(None)
+    assert unset.returncode == 0
+    assert "warning:" in unset.stderr
+    for bad in (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40,
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:latest",
+        "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:abc",
+    ):
+        result = run_case(bad)
+        assert result.returncode == 1, bad
+        assert "digest-pinned" in result.stderr
+
+
+def test_sandbox_image_format_agrees_across_deploy_surfaces() -> None:
+    # The workflow summary is the source of the deploy value; it
+    # must emit the digest form deploy.sh and the validator accept,
+    # and no surface may instruct the tag form again (issue #5).
+    root = Path(__file__).parents[1]
+    images = (root / ".github" / "workflows" / "images.yml").read_text()
+    assert "steps.build.outputs.digest" in images
+    assert '"$IMAGE@$DIGEST"' in images
+    for rel in ("infra/deploy.sh", "docs/github-app-setup.md"):
+        text = (root / rel).read_text()
+        assert "agent-crew-varsity-sandbox@sha256:" in text, rel
+        assert "agent-crew-varsity-sandbox:<" not in text, rel

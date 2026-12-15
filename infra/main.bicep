@@ -71,7 +71,7 @@ param dailyIngestionCapGb string = '0.1'
 @description('Container image for the receiver app and task job. Placeholder until Phase 2 ships a real (public GHCR) image. OWNER NUMBER.')
 param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
-@description('Container image for the builder sandbox job. Placeholder until Phase 2; kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
+@description('Container image for the builder sandbox job, digest-pinned (<image>@sha256:<64 hex>) once real; placeholder until then. Kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
 param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
 @description('GitHub App ID for agent-crew-varsity (docs/github-app-setup.md). Owner-supplied via VARSITY_GITHUB_APP_ID; empty until the owner creates the App, in which case the entrypoints fail loud rather than run unconfigured. Not a secret.')

@@ -129,6 +129,15 @@ def test_clean_sandbox_spec_passes() -> None:
         clean_spec(identity="id-varsity-task"),
         clean_spec(secrets=("githubtoken",)),
         clean_spec(image="ghcr.io/warni001/agent-crew-varsity-sandbox:latest"),
+        # Commit-SHA tag form (the old deploy output, issue #5).
+        clean_spec(
+            image="ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40
+        ),
+        clean_spec(image="ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:abc"),
+        clean_spec(
+            image="ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "g" * 64
+        ),
+        clean_spec(image=PINNED + "-trailing"),
         clean_spec(command=()),
         clean_spec(env={"GITHUB_TOKEN": "x"}),
         clean_spec(env={"AZURE_CLIENT_ID": "x"}),

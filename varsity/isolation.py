@@ -22,6 +22,7 @@ isolation.md) limits scope and lifetime, never confidentiality
 from the builder itself.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -57,6 +58,19 @@ SANDBOX_ENV_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 SANDBOX_SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "CONNECTION_STRING")
+
+# The one image-reference contract, shared by the spec validator,
+# the task entrypoint, deploy.sh, and the images workflow summary:
+# ``<repository>[:<tag>]@sha256:<64 lowercase hex>``. A commit-SHA
+# tag alone is not a pin -- tags are mutable references; the digest
+# is the content address. A tag may ride along for humans, the
+# digest governs what runs.
+_DIGEST_PINNED_IMAGE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+
+
+def is_digest_pinned_image(image: str) -> bool:
+    """True iff ``image`` is pinned by a full sha256 digest."""
+    return _DIGEST_PINNED_IMAGE.match(image) is not None
 
 
 class BoundaryViolation(Exception):
@@ -103,7 +117,7 @@ def validate_sandbox_spec(spec: SandboxSpec) -> None:
         violations.append(f"sandbox must have no managed identity, got {spec.identity!r}")
     if spec.secrets:
         violations.append(f"sandbox must have no secrets, got {list(spec.secrets)!r}")
-    if "@sha256:" not in spec.image:
+    if not is_digest_pinned_image(spec.image):
         violations.append(f"sandbox image must be pinned by digest, got {spec.image!r}")
     if not spec.command:
         violations.append("sandbox command must be explicit, not the image default")

@@ -53,8 +53,10 @@ async def test_unset_budget_and_cutoff_not_enforced() -> None:
     await _seed(store, "999999")
     gate = _gate(store, GateConfig.from_env({}))
     # Way past the old $190 line and the old Dec 26 deadline:
-    # neither knob is configured, so neither refuses.
+    # neither knob is configured, so neither refuses -- including
+    # the pipeline's test-gate/ship deadline check (issue #19).
     await gate.check_admission(now=_FAR_FUTURE)
+    gate.check_deadline(now=_FAR_FUTURE)
 
 
 async def test_unset_budget_still_records_total_counter() -> None:
@@ -112,6 +114,9 @@ async def test_set_cutoff_refuses_at_and_after_naming_value() -> None:
         AdmissionsBlockedError, match=r"past deadline 2027-01-15T12:00:00\+00:00"
     ):
         await gate.check_admission(now=config.deadline)
+    # The pipeline's test-gate/ship check enforces the same cutoff.
+    with pytest.raises(AdmissionsBlockedError, match="past deadline"):
+        gate.check_deadline(now=config.deadline)
 
 
 def test_set_cutoff_accepts_offset_form() -> None:

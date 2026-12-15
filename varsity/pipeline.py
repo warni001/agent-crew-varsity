@@ -885,6 +885,11 @@ class Pipeline:
                 "at the reviewed head, awaiting manual merge",
             ]
             return await self._outcome(state, TaskStatus.READY)
+        # Past the hard deadline, refuse to arm: outcome is
+        # REFUSED via run_task, PR stays open and unarmed for
+        # the owner. Already-merged/closed and arming-off
+        # READY above are not shipping, so they stand.
+        self._check_deadline(state)
         try:
             record = await self.fence.arm_auto_merge(
                 state.admission.admission_id,
@@ -1027,6 +1032,10 @@ class Pipeline:
         return remaining
 
     def _check_deadline(self, state: _State) -> None:
+        # Both clocks: 59-minute task timeout and the absolute
+        # hard deadline. A run admitted before the cutoff must
+        # not test or ship after it (issue #19).
+        self.gate.check_deadline()
         self._remaining(state)
 
 

@@ -96,6 +96,36 @@ _DIFF_MAX_CHARS = 120_000
 # cannot crowd out the issue. Builder gets plan + findings only.
 _PLANNER_COMMENTS_MAX = 20
 _PLANNER_COMMENT_MAX_CHARS = 4_000
+# Stage visibility bounds: full plan/verdict/summary in logs and
+# PR/issue comments, test output as a tail. Bounded so one stage
+# cannot flood Log Analytics (0.1 GB/day owner cap).
+_STAGE_TEXT_MAX_CHARS = 12_000
+_TEST_TAIL_MAX_CHARS = 4_000
+
+
+def _bounded_redacted(text: str, limit: int = _STAGE_TEXT_MAX_CHARS) -> str:
+    redacted = redact(text, max_message=None)
+    if len(redacted) <= limit:
+        return redacted
+    return redacted[:limit] + "\n[truncated]"
+
+
+def _plan_text(plan: Plan) -> str:
+    files = "\n".join(
+        f"- {change.change_kind}: {change.path}"
+        for change in plan.files_touched
+    ) or "- none"
+    criteria = "\n".join(f"- {item}" for item in plan.acceptance_criteria)
+    scenarios = "\n".join(
+        f"- Given {s.given}\n  When {s.when}\n  Then {s.then}"
+        for s in plan.scenarios
+    ) or "- none"
+    return (
+        f"Approach: {plan.approach}\n\n"
+        f"Files:\n{files}\n\n"
+        f"Acceptance criteria:\n{criteria}\n\n"
+        f"Scenarios:\n{scenarios}"
+    )
 _AUTHOR_NAME = "agent-crew-varsity[bot]"
 _AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
 
@@ -139,6 +169,10 @@ class GitHubPipelineClient(Protocol):
     async def list_issue_comments(
         self, repo: str, number: int
     ) -> list[Comment]: ...
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: str
+    ) -> Comment: ...
 
     async def list_pull_requests_by_head(
         self, repo: str, head_branch: str
@@ -771,12 +805,14 @@ class Pipeline:
                 self._stage(state, "plan", f"start cycle={cycle}")
                 state.plan = await self._plan(state, workspace, findings)
                 self._validate_plan(state.plan)
+                plan_text = _bounded_redacted(_plan_text(state.plan))
                 self._stage(
                     state,
                     "plan",
                     f"finish cycle={cycle} "
-                    f"files={len(state.plan.files_touched)}",
+                    f"files={len(state.plan.files_touched)}\n{plan_text}",
                 )
+                await self._post_plan(state, cycle, plan_text)
                 plan_needed = False
                 build_needed = True
             if build_needed:
@@ -786,7 +822,8 @@ class Pipeline:
                 self._stage(
                     state,
                     "build",
-                    f"finish cycle={cycle} summary={redact(state.build_summary)}",
+                    f"finish cycle={cycle} "
+                    f"summary={_bounded_redacted(state.build_summary)}",
                 )
                 build_needed = False
 
@@ -806,7 +843,9 @@ class Pipeline:
             self._stage(
                 state,
                 "test_gate",
-                f"finish cycle={cycle} exit={test.exit_code}",
+                f"finish cycle={cycle} exit={test.exit_code} "
+                f"output_tail=\n"
+                f"{_bounded_redacted(test.output[-_TEST_TAIL_MAX_CHARS:], _TEST_TAIL_MAX_CHARS)}",
             )
             if test.exit_code != 0:
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
@@ -828,23 +867,32 @@ class Pipeline:
 
             self._stage(state, "review", f"start cycle={cycle} head={state.head_sha}")
             verdict = await self._review(state, workspace)
+            findings_text = _bounded_redacted(
+                "\n".join(verdict.findings)
+            )
             self._stage(
                 state,
                 "review",
                 f"finish cycle={cycle} approved={verdict.approved} "
                 f"findings={len(verdict.findings)} "
-                f"fault_target={verdict.fault_target}",
+                f"fault_target={verdict.fault_target} "
+                f"head={state.head_sha}\n{findings_text}",
             )
+            await self._post_verdict(state, cycle, verdict)
             state.findings = list(verdict.findings)
             if verdict.approved:
-                self._stage(state, "ship", f"start cycle={cycle}")
+                pr_url = state.pr.html_url if state.pr else "none"
+                self._stage(
+                    state, "ship", f"start cycle={cycle} pr={pr_url}"
+                )
                 shipped = await self._ship(state, workspace)
                 self._stage(
                     state,
                     "ship",
-                    f"finish cycle={cycle} "
+                    f"finish cycle={cycle} pr={pr_url} "
                     + (
-                        f"blockers={len(shipped)}"
+                        f"blockers={len(shipped)}\n"
+                        f"{_bounded_redacted(chr(10).join(shipped))}"
                         if isinstance(shipped, list)
                         else f"status={shipped.status}"
                     ),
@@ -975,6 +1023,44 @@ class Pipeline:
                 f"PR #{pr.number} base {pr.base_ref!r} is not "
                 f"{state.admission.base_branch!r}; refusing to ship"
             )
+
+    async def _post_plan(
+        self, state: _State, cycle: int, plan_text: str
+    ) -> None:
+        """Plan on the issue: PR does not exist yet on cycle 1.
+
+        Fail loud, same as verdict: invisible plan, no build.
+        """
+        assert state.issue is not None
+        await self.github.create_issue_comment(
+            state.admission.repo,
+            state.issue.number,
+            f"## Crew plan — cycle {cycle}\n\n{plan_text}\n",
+        )
+
+    async def _post_verdict(
+        self, state: _State, cycle: int, verdict: Verdict
+    ) -> None:
+        """Verdict on the PR: the review record humans read.
+
+        Fail loud: a verdict that never lands on the PR is the
+        invisibility this closes. Findings redacted, not truncated.
+        """
+        assert state.pr is not None
+        findings = _bounded_redacted(
+            "\n".join(f"- {finding}" for finding in verdict.findings)
+            or "- none"
+        )
+        body = (
+            f"## Crew reviewer verdict — cycle {cycle}\n\n"
+            f"- approved: {str(verdict.approved).lower()}\n"
+            f"- fault_target: {verdict.fault_target}\n"
+            f"- head: `{state.head_sha}`\n\n"
+            f"### Findings\n\n{findings}\n"
+        )
+        await self.github.create_issue_comment(
+            state.admission.repo, state.pr.number, body
+        )
 
     async def _ensure_pr(self, state: _State) -> None:
         """Open/update the draft PR. Called only after tests pass."""

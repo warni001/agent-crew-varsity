@@ -623,6 +623,20 @@ async def test_arming_explicit_on_arms(tmp_path: Path) -> None:
     assert "arm" in events
 
 
+async def test_git_env_strips_inherited_git_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #20: inherited COUNT/VALUE without KEY is malformed
+    # config (exit 128); every GIT_CONFIG_* must be dropped.
+    workspace, _builder = _git_checkout(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "foo")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "bar")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/nonexistent/globalconfig")
+    result = await workspace._git("status", "--porcelain")
+    assert result.returncode == 0
+
+
 def _past_deadline_gate() -> SpendGate:
     return SpendGate(
         InMemorySpendStore(),

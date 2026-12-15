@@ -14,6 +14,7 @@ effects verified, not attempted.
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,9 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from varsity.control import (
+    CLAIM_STALE_AFTER,
+    AdmissionRecord,
+    AdmissionStatus,
     ControlJournal,
     EffectKind,
     EffectRecord,
@@ -31,6 +35,7 @@ from varsity.control import (
     desired_effects,
 )
 from varsity.github import Comment, Issue
+from varsity.models import TaskOutcome, TaskStatus
 
 __all__ = [
     "SettlementGitHub",
@@ -40,6 +45,11 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger(__name__)
+
+# shortcut: a comment-effect claim older than this may be taken
+# over (the post is one 30s-timeout GitHub request, never retried);
+# upgrade to a heartbeat if comment posting ever grows multi-step.
+_COMMENT_CLAIM_STALE_AFTER = timedelta(minutes=5)
 
 
 class SettlementGitHub(Protocol):
@@ -204,13 +214,10 @@ class SettlementService:
                 verified=tuple(verified),
                 pending=tuple(pending),
             )
-        if record.status is not SettlementStatus.SETTLED:
-            try:
-                await self._journal.mark_settled(record)
-            except JournalConflictError:
-                current = await self._journal.get_outcome(record.admission_id)
-                if current is None or current.status is not SettlementStatus.SETTLED:
-                    raise
+        # Always, even if this record snapshot already reads
+        # settled: mark_settled is idempotent and repairs an
+        # admission a crash left behind the outcome row.
+        await self._journal.mark_settled(record)
         return SettlementResult(
             admission_id=record.admission_id,
             settled=True,
@@ -219,7 +226,14 @@ class SettlementService:
         )
 
     async def reconcile_all(self) -> list[SettlementResult]:
-        """Retry sweep: every unsettled outcome, independently."""
+        """Retry sweep: every unsettled outcome, independently.
+
+        Also drives admissions a hard-killed task left RUNNING with
+        no outcome at all: past the claim-stale window the attempt
+        is presumed dead and settled as an operator hold (stalled
+        outcome, cost unknown) rather than replayed -- replay could
+        double-spend or double-push, and nothing proves it safe.
+        """
         results: list[SettlementResult] = []
         for record in await self._journal.list_outcomes():
             if record.status is SettlementStatus.SETTLED:
@@ -232,6 +246,46 @@ class SettlementService:
                     if effect.status is EffectStatus.VERIFIED
                 }
                 if set(desired_effects(record.outcome)) <= verified:
+                    # Effects verified but admission left behind by
+                    # a crash between the old two final writes:
+                    # repair the disagreement, don't skip it forever.
+                    admission = await self._journal.get_admission(
+                        record.admission_id
+                    )
+                    if (
+                        admission is not None
+                        and admission.status is not AdmissionStatus.SETTLED
+                    ):
+                        try:
+                            await self._journal.mark_settled(record)
+                        except Exception:
+                            # Repair failure must not block the sweep;
+                            # next pass retries the disagreement.
+                            _LOG.exception(
+                                "settlement repair failed for %s",
+                                record.admission_id,
+                            )
+                            results.append(
+                                SettlementResult(
+                                    admission_id=record.admission_id,
+                                    settled=False,
+                                    verified=tuple(
+                                        desired_effects(record.outcome)
+                                    ),
+                                    pending=(),
+                                )
+                            )
+                        else:
+                            results.append(
+                                SettlementResult(
+                                    admission_id=record.admission_id,
+                                    settled=True,
+                                    verified=tuple(
+                                        desired_effects(record.outcome)
+                                    ),
+                                    pending=(),
+                                )
+                            )
                     continue
             try:
                 results.append(await self.settle(record))
@@ -262,6 +316,61 @@ class SettlementService:
                         pending=pending,
                     )
                 )
+        results.extend(await self._settle_dead_running())
+        return results
+
+    def _is_dead_running(self, admission: AdmissionRecord) -> bool:
+        if admission.status is not AdmissionStatus.RUNNING:
+            return False
+        since = admission.claimed_at or admission.updated_at
+        return self._now() - since >= CLAIM_STALE_AFTER
+
+    async def _settle_dead_running(self) -> list[SettlementResult]:
+        results: list[SettlementResult] = []
+        for admission in await self._journal.list_admissions():
+            if not self._is_dead_running(admission):
+                continue
+            if await self._journal.get_outcome(admission.admission_id) is not None:
+                continue  # outcome sweep above owns it
+            outcome = TaskOutcome(
+                status=TaskStatus.STALLED,
+                admission_id=admission.admission_id,
+                repo=admission.repo,
+                issue_number=admission.issue_number,
+                task_branch=f"crew/task-{admission.issue_number}",
+                cost_unknown=True,
+                stall_reason=(
+                    "task execution died without journaling an outcome "
+                    f"(RUNNING past the {CLAIM_STALE_AFTER} claim window); "
+                    "held for explicit re-admission, not replayed"
+                ),
+            ).model_dump(mode="json")
+            try:
+                # Condition re-checked on the fresh row inside
+                # record_outcome: a task that recorded (or refreshed
+                # its claim) in the meantime is left alone.
+                record = await self._journal.record_outcome(
+                    outcome, admission_condition=self._is_dead_running
+                )
+                results.append(await self.settle(record))
+            except JournalConflictError:
+                _LOG.warning(
+                    "dead-RUNNING sweep lost admission %s to a live writer",
+                    admission.admission_id,
+                )
+            except Exception:
+                _LOG.exception(
+                    "dead-RUNNING settlement failed for %s",
+                    admission.admission_id,
+                )
+                results.append(
+                    SettlementResult(
+                        admission_id=admission.admission_id,
+                        settled=False,
+                        verified=(),
+                        pending=tuple(desired_effects(outcome)),
+                    )
+                )
         return results
 
     async def _drive_effect(
@@ -277,6 +386,26 @@ class SettlementService:
             delay = timedelta(minutes=min(30, 2 ** (effect.attempts - 1)))
             if self._now() - effect.updated_at < delay:
                 return effect
+        if effect.kind is EffectKind.COMMENT:
+            # The comment post is the one non-idempotent effect:
+            # claim it by CAS before check-then-post, or two
+            # concurrent drivers both pass the marker check and
+            # duplicate the done-note. The loser reports pending;
+            # the next pass verifies by marker. Label/close effects
+            # are idempotent and need no claim.
+            claimed = await self._journal.claim_effect(
+                effect.admission_id,
+                effect.kind,
+                uuid.uuid4().hex,
+                now=self._now(),
+                stale_after=_COMMENT_CLAIM_STALE_AFTER,
+            )
+            if claimed is None:
+                current = await self._journal.get_effect(
+                    effect.admission_id, effect.kind
+                )
+                return current if current is not None else effect
+            effect = claimed
         try:
             verified = await self._apply_and_verify(outcome, effect)
         except Exception as exc:
@@ -284,6 +413,8 @@ class SettlementService:
                 effect.admission_id,
                 effect.kind,
                 status=EffectStatus.FAILED,
+                claim_id=None,
+                claimed_at=None,
                 attempts=effect.attempts + 1,
                 last_error=f"{type(exc).__name__}: {exc}"[:500],
             )
@@ -292,6 +423,8 @@ class SettlementService:
                 effect.admission_id,
                 effect.kind,
                 status=EffectStatus.VERIFIED,
+                claim_id=None,
+                claimed_at=None,
                 attempts=effect.attempts + 1,
                 last_error=None,
             )
@@ -299,6 +432,8 @@ class SettlementService:
             effect.admission_id,
             effect.kind,
             status=EffectStatus.FAILED,
+            claim_id=None,
+            claimed_at=None,
             attempts=effect.attempts + 1,
             last_error="effect not visible on GitHub after applying",
         )

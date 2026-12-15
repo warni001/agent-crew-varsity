@@ -843,3 +843,29 @@ async def test_list_issues_and_comments_for_settlement() -> None:
     assert issues[0].labels == ["crew-task"]
     assert "marker" in comments[0].body
     assert "labels=crew-task" in transport.calls[1].url
+
+
+async def test_list_issue_comments_paginates_past_page_one() -> None:
+    """Issue #11: settlement marker on page two must be found."""
+
+    def comment(index: int, body: str) -> dict[str, Any]:
+        return {
+            "id": index,
+            "body": body,
+            "html_url": f"https://example.invalid/c{index}",
+            "created_at": NOW.isoformat(),
+        }
+
+    def handler(call: Call) -> HttpResponse:
+        if "page=2" in call.url:
+            return _json(200, [comment(101, "done <!-- marker -->")])
+        return _json(200, [comment(i, f"noise {i}") for i in range(1, 101)])
+
+    client, transport = _client(_with_mint(handler))
+    comments = await client.list_issue_comments(REPO, 7)
+    assert len(comments) == 101
+    assert "marker" in comments[-1].body
+    pages = [call.url for call in transport.calls if "/comments" in call.url]
+    assert len(pages) == 2
+    assert "page=1" in pages[0]
+    assert "page=2" in pages[1]

@@ -22,7 +22,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Protocol, cast
 from urllib.parse import quote
@@ -36,6 +36,7 @@ __all__ = [
     "AdmissionRecord",
     "AdmissionStatus",
     "AzureTableControlStore",
+    "CLAIM_STALE_AFTER",
     "ControlJournal",
     "ControlStore",
     "DeliveryRecord",
@@ -53,6 +54,11 @@ __all__ = [
 ]
 
 PARTITION_KEY = "control"
+
+# shortcut: a task claim older than the 59-minute task limit plus
+# margin is presumed dead (hard-killed execution, no outcome will
+# arrive); upgrade to a lease heartbeat if task limits grow.
+CLAIM_STALE_AFTER = timedelta(minutes=65)
 
 
 class JournalConflictError(RuntimeError):
@@ -201,6 +207,10 @@ class EffectRecord(_Model):
     kind: EffectKind
     marker: str
     status: EffectStatus = EffectStatus.PENDING
+    # Driver claim (CAS): exactly one settlement driver applies a
+    # non-idempotent effect (the comment post); see claim_effect.
+    claim_id: str | None = None
+    claimed_at: datetime | None = None
     attempts: int = 0
     last_error: str | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -435,6 +445,9 @@ def _issue_key(repo: str, issue_number: int) -> str:
     return f"issue:{repo}#{issue_number}"
 
 
+_CREW_SLOT_KEY = "crew-slot"
+
+
 def _outcome_key(admission_id: str) -> str:
     return f"outcome:{admission_id}"
 
@@ -526,10 +539,88 @@ class ControlJournal:
         stored = await self._store.transact(operations)
         return admission.model_copy(update={"version": stored[1].version})
 
-    async def update_admission(
+    async def claim_crew_slot(
+        self,
+        admission_id: str,
+        *,
+        can_steal: Callable[[AdmissionRecord | None], bool],
+    ) -> bool:
+        """Atomically claim the one crew-wide execution slot (issue #8).
+
+        One slot row in the control partition; claiming is a create
+        or a CAS steal, so concurrent receivers cannot both win.
+        A steal binds the holder admission row's version in the
+        same transaction: if the holder moved (e.g. a START_FAILED
+        holder retrying into STARTING) since it was read, the
+        steal conflicts and re-evaluates instead of double-running.
+        The slot is never explicitly released -- the next claimant
+        steals it once ``can_steal`` judges the holder done/stale.
+        """
+        for _ in range(5):
+            slot = await self._store.get_row(_CREW_SLOT_KEY)
+            if slot is None:
+                try:
+                    await self._store.transact(
+                        [
+                            RowOperation(
+                                key=_CREW_SLOT_KEY,
+                                payload={"admission_id": admission_id},
+                            )
+                        ]
+                    )
+                except JournalConflictError:
+                    continue
+                return True
+            holder_id = str(slot.payload.get("admission_id") or "")
+            if holder_id == admission_id:
+                return True
+            holder_row = (
+                await self._store.get_row(_admission_key(holder_id))
+                if holder_id
+                else None
+            )
+            holder = (
+                _hydrate(AdmissionRecord, holder_row) if holder_row else None
+            )
+            if not can_steal(holder):
+                return False
+            operations = [
+                RowOperation(
+                    key=_CREW_SLOT_KEY,
+                    payload={"admission_id": admission_id},
+                    expected_version=slot.version,
+                    etag=slot.etag,
+                )
+            ]
+            if holder_row is not None:
+                # Rewrite unchanged: binds the steal to the holder
+                # state just judged stealable.
+                operations.append(
+                    RowOperation(
+                        key=_admission_key(holder_id),
+                        payload=dict(holder_row.payload),
+                        expected_version=holder_row.version,
+                        etag=holder_row.etag,
+                    )
+                )
+            try:
+                await self._store.transact(operations)
+            except JournalConflictError:
+                continue
+            return True
+        raise JournalConflictError("crew slot kept moving")
+
+    async def _admission_operations(
         self, admission: AdmissionRecord, **changes: Any
-    ) -> AdmissionRecord:
-        """CAS-update an admission and mirror status onto the issue row."""
+    ) -> tuple[AdmissionRecord, list[RowOperation]]:
+        """CAS ops for an admission update + issue-status mirror.
+
+        Callers fold these into a larger transaction (outcome
+        record, settlement completion) so admission, issue pointer,
+        and outcome commit in one Entity Group Transaction or not
+        at all -- a crash between separate writes is what wedged
+        admissions in OUTCOME_RECORDED (issue #11).
+        """
         updated = admission.model_copy(
             update={**changes, "updated_at": datetime.now(UTC)}
         )
@@ -560,6 +651,13 @@ class ControlJournal:
                     etag=issue_row.etag,
                 )
             )
+        return updated, operations
+
+    async def update_admission(
+        self, admission: AdmissionRecord, **changes: Any
+    ) -> AdmissionRecord:
+        """CAS-update an admission and mirror status onto the issue row."""
+        updated, operations = await self._admission_operations(admission, **changes)
         stored = await self._store.transact(operations)
         return updated.model_copy(update={"version": stored[0].version})
 
@@ -611,40 +709,76 @@ class ControlJournal:
         return [_hydrate(SettlementRecord, row) for row in rows]
 
     async def record_outcome(
-        self, outcome: Mapping[str, Any]
+        self,
+        outcome: Mapping[str, Any],
+        *,
+        admission_condition: Callable[[AdmissionRecord], bool] | None = None,
     ) -> SettlementRecord:
         """Write the outcome row once. A replay returns the stored row.
 
         The outcome is the settlement input; a second, different
         outcome for the same admission is a bug and fails loud
         rather than silently replacing what settlement already read.
+
+        Outcome, admission status, and issue mirror commit in one
+        transaction: a crash cannot leave an outcome journaled
+        under a still-RUNNING admission (or vice versa).
+        ``admission_condition`` is re-checked against the fresh
+        admission row on every CAS retry (the dead-RUNNING sweep
+        passes its staleness test, so a task that turns out alive
+        is never settled out from under itself).
         """
         payload = validate_outcome_payload(outcome)
         admission_id = str(payload["admission_id"])
-        existing = await self.get_outcome(admission_id)
-        if existing is not None:
-            if existing.outcome != payload:
-                raise JournalConflictError(
-                    f"outcome for {admission_id} already recorded differently"
+        for _ in range(5):
+            existing = await self.get_outcome(admission_id)
+            if existing is not None:
+                if existing.outcome != payload:
+                    raise JournalConflictError(
+                        f"outcome for {admission_id} already recorded differently"
+                    )
+                # Repair a pre-atomicity crash: outcome journaled,
+                # admission never moved out of RUNNING. Guarded
+                # transition, never a blind write: a concurrent
+                # settlement may already have settled it.
+                await self.transition_admission(
+                    admission_id,
+                    lambda current: current.status
+                    not in (
+                        AdmissionStatus.OUTCOME_RECORDED,
+                        AdmissionStatus.SETTLED,
+                    ),
+                    status=AdmissionStatus.OUTCOME_RECORDED,
                 )
-            return existing
-        record = SettlementRecord(admission_id=admission_id, outcome=payload)
-        try:
-            stored = await self._store.transact(
-                [RowOperation(key=_outcome_key(admission_id), payload=_dump(record))]
-            )
-        except JournalConflictError:
-            raced = await self.get_outcome(admission_id)
-            if raced is not None and raced.outcome == payload:
-                return raced
-            raise
-        record = record.model_copy(update={"version": stored[0].version})
-        admission = await self.get_admission(admission_id)
-        if admission is not None and admission.status is not AdmissionStatus.SETTLED:
-            await self.update_admission_retry(
-                admission_id, status=AdmissionStatus.OUTCOME_RECORDED
-            )
-        return record
+                return existing
+            admission = await self.get_admission(admission_id)
+            if (
+                admission_condition is not None
+                and admission is not None
+                and not admission_condition(admission)
+            ):
+                raise JournalConflictError(
+                    f"admission {admission_id} no longer meets the "
+                    "outcome-record condition"
+                )
+            record = SettlementRecord(admission_id=admission_id, outcome=payload)
+            operations = [
+                RowOperation(key=_outcome_key(admission_id), payload=_dump(record))
+            ]
+            try:
+                if (
+                    admission is not None
+                    and admission.status is not AdmissionStatus.SETTLED
+                ):
+                    _, admission_ops = await self._admission_operations(
+                        admission, status=AdmissionStatus.OUTCOME_RECORDED
+                    )
+                    operations.extend(admission_ops)
+                stored = await self._store.transact(operations)
+            except JournalConflictError:
+                continue
+            return record.model_copy(update={"version": stored[0].version})
+        raise JournalConflictError(f"outcome {admission_id} kept moving")
 
     async def ensure_effects(
         self, outcome: Mapping[str, Any]
@@ -716,30 +850,93 @@ class ControlJournal:
                 continue
         raise JournalConflictError(f"effect {admission_id}:{kind} kept moving")
 
-    async def mark_settled(self, record: SettlementRecord) -> SettlementRecord:
-        """Settlement complete: outcome, admission, and issue agree."""
-        if record.status is SettlementStatus.SETTLED:
-            return record
-        updated = record.model_copy(
-            update={"status": SettlementStatus.SETTLED, "settled_at": datetime.now(UTC)}
-        )
-        row = await self._store.get_row(_outcome_key(record.admission_id))
-        if row is None or row.version != record.version:
-            raise JournalConflictError(record.admission_id)
-        stored = await self._store.transact(
-            [
-                RowOperation(
-                    key=_outcome_key(record.admission_id),
-                    payload=_dump(updated),
-                    expected_version=record.version,
-                    etag=row.etag,
+    async def claim_effect(
+        self,
+        admission_id: str,
+        kind: EffectKind,
+        claim_id: str,
+        *,
+        now: datetime,
+        stale_after: timedelta,
+    ) -> EffectRecord | None:
+        """CAS-claim one effect for this driver; None if another holds it.
+
+        Check-then-post without a claim is how two concurrent
+        settlement drivers duplicate the done-note comment. A claim
+        older than ``stale_after`` may be taken over: its driver
+        died mid-effect and the marker read decides whether the
+        post landed.
+        """
+        for _ in range(5):
+            current = await self.get_effect(admission_id, kind)
+            if current is None or current.status is EffectStatus.VERIFIED:
+                return None
+            if current.claim_id == claim_id:
+                return current
+            if (
+                current.claim_id is not None
+                and current.claimed_at is not None
+                and now - current.claimed_at < stale_after
+            ):
+                return None
+            try:
+                return await self.update_effect(
+                    current, claim_id=claim_id, claimed_at=now
                 )
-            ]
-        )
-        await self.update_admission_retry(
-            record.admission_id, status=AdmissionStatus.SETTLED
-        )
-        return updated.model_copy(update={"version": stored[0].version})
+            except JournalConflictError:
+                continue
+        raise JournalConflictError(f"effect {admission_id}:{kind} kept moving")
+
+    async def mark_settled(self, record: SettlementRecord) -> SettlementRecord:
+        """Settlement complete: outcome, admission, and issue agree.
+
+        One transaction for all three rows, re-read fresh on CAS
+        retry; idempotent, and repairs a pre-atomicity crash that
+        settled the outcome row but left the admission behind.
+        """
+        for _ in range(5):
+            current = await self.get_outcome(record.admission_id)
+            if current is None:
+                raise JournalConflictError(record.admission_id)
+            admission = await self.get_admission(record.admission_id)
+            operations: list[RowOperation] = []
+            updated = current
+            if current.status is not SettlementStatus.SETTLED:
+                updated = current.model_copy(
+                    update={
+                        "status": SettlementStatus.SETTLED,
+                        "settled_at": datetime.now(UTC),
+                    }
+                )
+                row = await self._store.get_row(_outcome_key(record.admission_id))
+                if row is None or row.version != current.version:
+                    continue
+                operations.append(
+                    RowOperation(
+                        key=_outcome_key(record.admission_id),
+                        payload=_dump(updated),
+                        expected_version=current.version,
+                        etag=row.etag,
+                    )
+                )
+            try:
+                if (
+                    admission is not None
+                    and admission.status is not AdmissionStatus.SETTLED
+                ):
+                    _, admission_ops = await self._admission_operations(
+                        admission, status=AdmissionStatus.SETTLED
+                    )
+                    operations.extend(admission_ops)
+                if not operations:
+                    return current
+                stored = await self._store.transact(operations)
+            except JournalConflictError:
+                continue
+            if updated is not current:
+                return updated.model_copy(update={"version": stored[0].version})
+            return current
+        raise JournalConflictError(f"outcome {record.admission_id} kept moving")
 
 
 def _hydrate(model_type: Any, row: StoredRow) -> Any:

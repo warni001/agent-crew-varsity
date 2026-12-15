@@ -84,8 +84,21 @@ def job_execution_status(runner, resource_group: str, job: str, execution: str) 
     return out
 
 
-def rollback(runner, resource_group: str, app: str, previous: str, new: str) -> None:
-    """Reactivate the last good revision, then deactivate the new one."""
+def rollback(
+    runner,
+    resource_group: str,
+    app: str,
+    previous: str,
+    new: str,
+    job: str = DEFAULT_JOB,
+    previous_sandbox_image: str = "",
+) -> None:
+    """Reactivate the last good revision, then deactivate the new one.
+
+    Also restores the smoke Job's VARSITY_SANDBOX_IMAGE to the
+    pre-deploy digest when one was captured, so a rolled-back
+    deploy does not leave smoke/canary launching the new sandbox.
+    """
     runner(
         ["az", "containerapp", "revision", "activate",
          "-g", resource_group, "-n", app, "--revision", previous]
@@ -94,6 +107,12 @@ def rollback(runner, resource_group: str, app: str, previous: str, new: str) -> 
         ["az", "containerapp", "revision", "deactivate",
          "-g", resource_group, "-n", app, "--revision", new]
     )
+    if previous_sandbox_image:
+        runner(
+            ["az", "containerapp", "job", "update",
+             "-g", resource_group, "-n", job,
+             "--set-env-vars", f"VARSITY_SANDBOX_IMAGE={previous_sandbox_image}"]
+        )
 
 
 def watch(
@@ -107,6 +126,7 @@ def watch(
     sleep=time.sleep,
     now=lambda: datetime.now(timezone.utc),
     job: str = DEFAULT_JOB,
+    previous_sandbox_image: str = "",
 ) -> int:
     """Start the smoke Job; roll back unless it succeeds.
 
@@ -149,7 +169,10 @@ def watch(
 
     print(f"revision {new_revision} is unhealthy: {verdict}. Rolling back to {previous_revision}.")
     try:
-        rollback(runner, resource_group, app, previous_revision, new_revision)
+        rollback(
+            runner, resource_group, app, previous_revision, new_revision,
+            job=job, previous_sandbox_image=previous_sandbox_image,
+        )
     except RuntimeError as exc:
         print(f"rollback failed: {exc}", file=sys.stderr)
         return EXIT_ROLLED_BACK
@@ -164,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--job", default=DEFAULT_JOB)
     parser.add_argument("--new-revision", required=True)
     parser.add_argument("--previous-revision", required=True)
+    parser.add_argument("--previous-sandbox-image", default="")
     parser.add_argument("--watch-seconds", type=int, default=DEFAULT_WATCH_SECONDS)
     parser.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
     args = parser.parse_args(argv)
@@ -175,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         watch_seconds=args.watch_seconds,
         poll_seconds=args.poll_seconds,
         job=args.job,
+        previous_sandbox_image=args.previous_sandbox_image,
     )
 
 

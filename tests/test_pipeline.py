@@ -1,6 +1,8 @@
 """Pipeline core tests: fake models, GitHub, workspace, sandbox. No spend."""
 
 import hashlib
+import shutil
+import subprocess
 from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -21,9 +23,17 @@ from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
 from varsity.gate import SpendGate
 from varsity.github import Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
-from varsity.pipeline import Pipeline, PipelineConfig, SuiteResult, is_protected_path
+from varsity.pipeline import (
+    LocalGitWorkspace,
+    Pipeline,
+    PipelineConfig,
+    PipelineStall,
+    SuiteResult,
+    is_protected_path,
+)
 from varsity.prices import PriceTable
 from varsity.sandbox import RemoteSandboxBackend
+from varsity.sandbox_worker import export_tree_archive
 from varsity.sandbox_rpc import RpcRequest, RpcResponse
 from varsity.sandbox_worker import tree_fingerprint
 
@@ -466,10 +476,89 @@ def test_protected_paths_at_any_depth() -> None:
         "sub/.github/workflows/ci.yml",
         "sub/.envrc",
         "x/y.pem",
+        "x/y.key",
+        ".secrets/token",
+        "sub/.secrets/token",
     ]:
         assert is_protected_path(path), path
     for path in ["varsity/pipeline.py", "docs/env.md", "src/environment.py"]:
         assert not is_protected_path(path), path
+
+
+def _git_checkout(tmp_path: Path) -> tuple[LocalGitWorkspace, Path]:
+    """Real git checkout + a builder copy of its tracked tree."""
+    root = tmp_path / "checkout"
+    (root / ".github" / "workflows").mkdir(parents=True)
+    (root / ".github" / "workflows" / "ci.yml").write_text("name: ci\n")
+    (root / ".github" / "workflows" / "images.yml").write_text("name: images\n")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("print('hi')\n")
+    # Tracked but archive-excluded: absence from an export must not
+    # read as a deletion (exporter/importer symmetry, issue #6).
+    (root / ".npmrc").write_text("registry=https://example.invalid\n")
+    (root / "__pycache__").mkdir()
+    (root / "__pycache__" / "app.pyc").write_bytes(b"bytecode")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A", "-f"], cwd=root, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+        cwd=root,
+        check=True,
+    )
+    builder = tmp_path / "builder"
+    shutil.copytree(root, builder, ignore=shutil.ignore_patterns(".git"))
+
+    async def no_token() -> str:
+        raise AssertionError("apply_export must not need a token")
+
+    return LocalGitWorkspace(root, token_provider=no_token), builder
+
+
+async def test_apply_export_accepts_unchanged_workflows(tmp_path: Path) -> None:
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / "src" / "app.py").write_text("print('changed')\n")
+    # The real exporter carries unchanged .github/workflows/* back
+    # and drops .npmrc/__pycache__; import must accept the former
+    # and preserve the latter.
+    changed = await workspace.apply_export(export_tree_archive(builder))
+    assert changed == ["src/app.py"]
+    assert (workspace.root / ".npmrc").exists()
+    assert (workspace.root / "__pycache__" / "app.pyc").exists()
+    assert (
+        workspace.root / ".github" / "workflows" / "ci.yml"
+    ).read_text() == "name: ci\n"
+
+
+async def test_apply_export_rejects_changed_workflow_unmutated(
+    tmp_path: Path,
+) -> None:
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / ".github" / "workflows" / "ci.yml").write_text("name: pwned\n")
+    (builder / "src" / "app.py").write_text("print('changed')\n")
+    with pytest.raises(PipelineStall, match="protected"):
+        await workspace.apply_export(export_tree_archive(builder))
+    # Validation precedes mutation: the innocent file is untouched.
+    assert (workspace.root / "src" / "app.py").read_text() == "print('hi')\n"
+    assert (
+        workspace.root / ".github" / "workflows" / "ci.yml"
+    ).read_text() == "name: ci\n"
+
+
+async def test_apply_export_rejects_deleted_workflow(tmp_path: Path) -> None:
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / ".github" / "workflows" / "ci.yml").unlink()
+    with pytest.raises(PipelineStall, match="protected"):
+        await workspace.apply_export(export_tree_archive(builder))
+    assert (workspace.root / ".github" / "workflows" / "ci.yml").exists()
 
 
 def test_admission_refuses_base_or_protected_task_branch() -> None:

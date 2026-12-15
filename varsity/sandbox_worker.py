@@ -11,7 +11,7 @@ excludes even those.
 File operations are workspace-scoped: virtual paths under
 ``/workspace`` map onto the checkout, escapes (``..``, absolute
 paths elsewhere, symlinks out) are refused, and protected paths
-(``.git``, ``.env*``, ``secrets``) are read-only through this RPC,
+(see ``is_protected_path``) are read-only through this RPC,
 including when reached through an in-workspace symlink. Removing a
 symlink itself does not modify its protected target.
 The shell itself is unrestricted *inside the sandbox container* --
@@ -97,11 +97,32 @@ def shell_env(source: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def _is_protected(parts: tuple[str, ...]) -> bool:
-    return any(
-        part in _PROTECTED_NAMES or part == ".env" or part.startswith(".env.")
-        for part in parts
+def is_protected_path(path: str) -> bool:
+    """Paths the crew may never plan, change, or stage, at any depth.
+
+    The one definition, shared by this worker (RPC read-only) and
+    the pipeline (plan/commit/import checks): two divergent sets
+    are what made archive import reject unchanged workflow files
+    the exporter had legitimately carried back (issue #6).
+    """
+    parts = PurePosixPath(path).parts
+    return (
+        any(
+            part in _PROTECTED_NAMES
+            or part in {".env", ".envrc"}
+            or part.startswith(".env.")
+            for part in parts
+        )
+        or any(
+            parts[i : i + 2] == (".github", "workflows")
+            for i in range(len(parts) - 1)
+        )
+        or path.endswith((".pem", ".key"))
     )
+
+
+def _is_protected(parts: tuple[str, ...]) -> bool:
+    return is_protected_path("/".join(parts))
 
 
 class SandboxWorker:
@@ -457,6 +478,29 @@ def _is_secret_filename(parts: tuple[str, ...]) -> bool:
     return bool(parts) and parts[-1] in _SECRET_FILENAMES
 
 
+def is_archive_excluded_path(path: str) -> bool:
+    """Paths tree archives never carry back to the pipeline.
+
+    Exporter and importer share this set, so absence from an export
+    is never read as a deletion: ``.git``/``secrets``/``.secrets``/
+    ``.env*``, known secret filenames, and cache/venv dirs stay in
+    the pipeline checkout untouched. Protected paths outside this
+    set (``.github/workflows/*``, ``.envrc``, ``*.pem``, ``*.key``)
+    do travel, so the importer can tell unchanged from changed.
+    """
+    parts = PurePosixPath(path).parts
+    return (
+        any(
+            part in _PROTECTED_NAMES
+            or part == ".env"
+            or part.startswith(".env.")
+            for part in parts
+        )
+        or _is_secret_filename(parts)
+        or any(part in _ARCHIVE_SKIP_DIRS for part in parts)
+    )
+
+
 def _is_git_config(parts: tuple[str, ...]) -> bool:
     return len(parts) >= 2 and parts[0] == ".git" and parts[-1] == "config"
 
@@ -489,7 +533,7 @@ def git_config_has_credentials(text: str) -> bool:
     )
 
 
-def _archive_symlink_is_safe(root: Path, path: Path) -> bool:
+def is_safe_archive_symlink(root: Path, path: Path) -> bool:
     target = os.readlink(path)
     if os.path.isabs(target):
         return False
@@ -576,13 +620,11 @@ def make_checkout_archive(checkout: Path) -> bytes:
         for path in sorted(checkout.rglob("*")):
             rel = path.relative_to(checkout)
             parts = rel.parts
-            if any(part in _ARCHIVE_SKIP_DIRS for part in parts):
+            # Archive-excluded paths never ship, except top-level
+            # .git, which travels sanitized (see docstring).
+            if is_archive_excluded_path(rel.as_posix()) and parts[0] != ".git":
                 continue
-            if _is_secret_filename(parts):
-                continue
-            if _is_protected(parts) and parts[0] != ".git":
-                continue
-            if path.is_symlink() and not _archive_symlink_is_safe(checkout, path):
+            if path.is_symlink() and not is_safe_archive_symlink(checkout, path):
                 # shortcut: absolute/escaping symlinks are dropped from
                 # archives, upgrade to a deletion/rename manifest when a
                 # task must preserve them explicitly.
@@ -604,23 +646,18 @@ def export_tree_archive(root: Path) -> bytes:
     # capped by one RPC message, upgrade to streamed/chunked transfer
     # when a real tree exceeds the message cap.
 
-    # shortcut: extraction overlays the pipeline checkout, so builder
-    # deletions do not propagate and deleted files resurrect, upgrade
-    # to a validated deletion manifest when deletion tasks need it.
+    Archive-excluded paths never travel back (a builder-planted
+    .env must not land in the pipeline checkout, and their absence
+    is not a deletion). Other protected paths travel so the
+    importer can accept them unchanged and reject changes.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for path in sorted(root.rglob("*")):
             rel = path.relative_to(root)
-            # Protected paths never travel back: a builder-planted
-            # .env must not land in the pipeline checkout.
-            if (
-                _is_protected(rel.parts)
-                or _is_secret_filename(rel.parts)
-                or any(part in _ARCHIVE_SKIP_DIRS for part in rel.parts)
-            ):
+            if is_archive_excluded_path(rel.as_posix()):
                 continue
-            if path.is_symlink() and not _archive_symlink_is_safe(root, path):
+            if path.is_symlink() and not is_safe_archive_symlink(root, path):
                 # shortcut: absolute/escaping symlinks are dropped from
                 # archives, upgrade to a deletion/rename manifest when a
                 # task must preserve them explicitly.

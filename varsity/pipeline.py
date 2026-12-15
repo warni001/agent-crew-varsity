@@ -54,28 +54,12 @@ from varsity.sandbox import (
 from varsity.sandbox_worker import (
     FINGERPRINT_SCRIPT,
     extract_tree_archive,
+    is_archive_excluded_path,
+    is_protected_path as is_protected_path,  # explicit re-export
+    is_safe_archive_symlink,
     make_checkout_archive,
     tree_fingerprint,
 )
-
-_PROTECTED_SEGMENTS = frozenset({".git", "secrets"})
-
-
-def is_protected_path(path: str) -> bool:
-    """Paths the crew may never plan, change, or stage, at any depth."""
-    parts = PurePosixPath(path).parts
-    return (
-        any(part in _PROTECTED_SEGMENTS for part in parts)
-        or any(
-            part in {".env", ".envrc"} or part.startswith(".env.")
-            for part in parts
-        )
-        or any(
-            parts[i : i + 2] == (".github", "workflows")
-            for i in range(len(parts) - 1)
-        )
-        or path.endswith((".pem", ".key"))
-    )
 
 
 class PipelineStall(RuntimeError):
@@ -166,6 +150,30 @@ class GitWorkspace(Protocol):
     async def tree_sha(self) -> str: ...
 
     async def close(self) -> None: ...
+
+
+def _files_identical(src: Path, dst: Path) -> bool:
+    """Same kind, symlink target / bytes, and executable bit."""
+    if src.is_symlink() or dst.is_symlink():
+        return (
+            src.is_symlink()
+            and dst.is_symlink()
+            and os.readlink(src) == os.readlink(dst)
+        )
+    if not dst.is_file():
+        return False
+    src_stat, dst_stat = src.stat(), dst.stat()
+    if src_stat.st_size != dst_stat.st_size or bool(
+        src_stat.st_mode & 0o111
+    ) != bool(dst_stat.st_mode & 0o111):
+        return False
+    with src.open("rb") as a, dst.open("rb") as b:
+        while True:
+            chunk_a, chunk_b = a.read(64 * 1024), b.read(64 * 1024)
+            if chunk_a != chunk_b:
+                return False
+            if not chunk_a:
+                return True
 
 
 class LocalGitWorkspace:
@@ -281,11 +289,6 @@ class LocalGitWorkspace:
                     for p in extracted.rglob("*")
                     if p.is_file() or p.is_symlink()
                 }
-                protected = sorted(p for p in exported if is_protected_path(p))
-                if protected:
-                    raise PipelineStall(
-                        f"sandbox export contains protected paths: {protected}"
-                    )
                 tracked = set(
                     subprocess.run(
                         ["git", "ls-files", "-z"],
@@ -295,15 +298,85 @@ class LocalGitWorkspace:
                         check=True,
                     ).stdout.split("\0")
                 ) - {""}
+
+                # Validate everything before mutating the privileged
+                # checkout. Protected/archive-excluded paths may be
+                # present only unchanged (issue #6: unchanged
+                # .github/workflows/* travel back in every export);
+                # creating, changing, or deleting one is refused.
+                # Archive-excluded paths never travel, so their
+                # absence is not a deletion; a protected path that
+                # does travel and is absent was deleted.
+                refused = [
+                    rel
+                    for rel in sorted(exported)
+                    if (is_protected_path(rel) or is_archive_excluded_path(rel))
+                    and not _files_identical(extracted / rel, self._root / rel)
+                ] + [
+                    rel
+                    for rel in sorted(tracked - exported)
+                    if is_protected_path(rel)
+                    and not is_archive_excluded_path(rel)
+                ]
+                if refused:
+                    raise PipelineStall(
+                        "sandbox export changes protected or "
+                        f"archive-excluded paths: {sorted(set(refused))}"
+                    )
+                # Destination ancestry: never copy through a checkout
+                # symlink/file, and never replace a directory with a
+                # file (or vice versa) mid-mutation.
+                # shortcut: file<->directory transitions are refused,
+                # upgrade to staged delete-then-create when a task
+                # legitimately needs one.
+                conflicts = set()
                 for rel in sorted(exported):
+                    parts = PurePosixPath(rel).parts
+                    dst = self._root / rel
+                    if dst.is_dir() and not dst.is_symlink():
+                        conflicts.add(rel)
+                    for i in range(1, len(parts)):
+                        ancestor = "/".join(parts[:i])
+                        dst_ancestor = self._root / ancestor
+                        if ancestor in exported or dst_ancestor.is_symlink() or (
+                            dst_ancestor.exists() and not dst_ancestor.is_dir()
+                        ):
+                            conflicts.add(rel)
+                            break
+                for rel in sorted(tracked - exported):
+                    if is_archive_excluded_path(rel):
+                        continue
+                    dst = self._root / rel
+                    if dst.is_dir() and not dst.is_symlink():
+                        conflicts.add(rel)
+                    parts = PurePosixPath(rel).parts
+                    for i in range(1, len(parts)):
+                        if (self._root / "/".join(parts[:i])).is_symlink():
+                            conflicts.add(rel)
+                            break
+                if conflicts:
+                    raise PipelineStall(
+                        "sandbox export has conflicting paths: "
+                        f"{sorted(conflicts)}"
+                    )
+
+                for rel in sorted(exported):
+                    if is_protected_path(rel) or is_archive_excluded_path(rel):
+                        continue  # unchanged, validated above; leave as is
                     src, dst = extracted / rel, self._root / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     if dst.is_symlink() or dst.exists():
                         dst.unlink()
                     shutil.copy2(src, dst, follow_symlinks=False)
                 for rel in sorted(tracked - exported):
-                    if not is_protected_path(rel):
-                        (self._root / rel).unlink(missing_ok=True)
+                    if is_archive_excluded_path(rel):
+                        continue  # never travels; absence is not a deletion
+                    dst = self._root / rel
+                    if dst.is_symlink() and not is_safe_archive_symlink(
+                        self._root, dst
+                    ):
+                        continue  # dropped from archives; not a deletion
+                    dst.unlink(missing_ok=True)
 
         await asyncio.to_thread(apply)
         return await self._changed_paths()

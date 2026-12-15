@@ -157,7 +157,13 @@ async def test_path_escape_refused(backend: RemoteSandboxBackend, checkout: Path
 
 
 async def test_protected_paths_read_only(backend: RemoteSandboxBackend) -> None:
-    for path in ("/workspace/.git/config", "/workspace/.env", "/workspace/secrets/key"):
+    for path in (
+        "/workspace/.git/config",
+        "/workspace/.env",
+        "/workspace/secrets/key",
+        "/workspace/.github/workflows/ci.yml",
+        "/workspace/cert.pem",
+    ):
         with pytest.raises(WorkspaceReadOnlyError):
             await backend.write_bytes(path, b"x")
         with pytest.raises(WorkspaceReadOnlyError):

@@ -217,6 +217,7 @@ def make_pipeline(
     tests: list[SuiteResult] | None = None,
     existing_pr: bool = False,
     gate: SpendGate | None = None,
+    config: PipelineConfig | None = None,
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
@@ -263,7 +264,9 @@ def make_pipeline(
         agents=agents,
         workspace_factory=workspace_factory,
         sandbox_factory=sandbox_factory,
-        config=PipelineConfig(),
+        # Existing ship tests exercise the arming path; the
+        # default-off switch has its own tests below.
+        config=config or PipelineConfig(auto_merge_arming=True),
     )
     return pipeline, events, calls, workspace
 
@@ -460,3 +463,36 @@ def test_admission_refuses_base_or_protected_task_branch() -> None:
                 issue_number=1,
                 task_branch=branch,
             )
+
+
+async def test_arming_default_off_ships_ready_without_arming(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, _ = make_pipeline(
+        tmp_path, config=PipelineConfig.from_env({})
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.READY
+    assert outcome.pr_number == 7
+    assert "arm" not in events
+    assert any("awaiting manual merge" in f for f in outcome.findings)
+
+
+async def test_arming_garbage_value_does_not_arm(tmp_path: Path) -> None:
+    pipeline, events, _, _ = make_pipeline(
+        tmp_path,
+        config=PipelineConfig.from_env({"VARSITY_AUTO_MERGE_ARMING": "yes"}),
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.READY
+    assert "arm" not in events
+
+
+async def test_arming_explicit_on_arms(tmp_path: Path) -> None:
+    pipeline, events, _, _ = make_pipeline(
+        tmp_path,
+        config=PipelineConfig.from_env({"VARSITY_AUTO_MERGE_ARMING": "on"}),
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.ARMED
+    assert "arm" in events

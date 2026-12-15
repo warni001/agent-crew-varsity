@@ -48,3 +48,8 @@ param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500
 // VARSITY_GITHUB_APP_PEM_FILE.
 param githubAppId = readEnvironmentVariable('VARSITY_GITHUB_APP_ID', '')
 param githubInstallationId = readEnvironmentVariable('VARSITY_GITHUB_INSTALLATION_ID', '')
+
+// Auto-merge arming (issue #7): default off. Only the exact
+// value 'on' enables unattended arming; set
+// VARSITY_AUTO_MERGE_ARMING=on deliberately to enable.
+param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'off')

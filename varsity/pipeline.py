@@ -100,6 +100,11 @@ _TASK_TIMEOUT_SECONDS = 59 * 60  # owner per-task limit
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
     test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
+    # Operator switch, default OFF (issue #7): unattended arming
+    # stays off until the owner can actually kill it. Only the
+    # exact env value "on" enables; anything else ships to a
+    # ready PR awaiting manual merge.
+    auto_merge_arming: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "PipelineConfig":
@@ -108,7 +113,8 @@ class PipelineConfig:
         values = os.environ if env is None else env
         command = values.get("VARSITY_TEST_COMMAND", "").strip()
         return cls(
-            test_command=tuple(shlex.split(command)) if command else cls.test_command
+            test_command=tuple(shlex.split(command)) if command else cls.test_command,
+            auto_merge_arming=values.get("VARSITY_AUTO_MERGE_ARMING") == "on",
         )
 
 
@@ -745,6 +751,14 @@ class Pipeline:
             return await self._outcome(state, TaskStatus.MERGED)
         if pr_state.closed:
             return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+        if not self.config.auto_merge_arming:
+            state.findings = [
+                *state.findings,
+                "auto-merge arming is off "
+                "(VARSITY_AUTO_MERGE_ARMING is not 'on'); PR is ready "
+                "at the reviewed head, awaiting manual merge",
+            ]
+            return await self._outcome(state, TaskStatus.READY)
         try:
             record = await self.fence.arm_auto_merge(
                 state.admission.admission_id,

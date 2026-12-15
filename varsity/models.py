@@ -178,6 +178,7 @@ class Prescription(_Contract):
 
 
 class TaskStatus(StrEnum):
+    READY = "ready"
     ARMED = "armed"
     MERGED = "merged"
     ALREADY_MERGED = "already_merged"

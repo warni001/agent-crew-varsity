@@ -87,6 +87,12 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
             "Crew task already merged before the kill fence could "
             "disarm it; reported loudly, not as a win."
         )
+    elif status == "ready":
+        lines.append(
+            "Crew task PR is ready at the reviewed head; auto-merge "
+            "arming is off, so it awaits manual merge. Not armed, "
+            "not merged; the issue stays open."
+        )
     elif status == "armed":
         lines.append(
             "Crew task armed for auto-merge at the reviewed head; "

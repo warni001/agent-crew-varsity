@@ -23,7 +23,9 @@ param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1
 // OWNER NUMBER: images. Public placeholder until Phase 2 ships
 // the real public GHCR image; a re-run with these unset restores
 // the placeholder, so export VARSITY_IMAGE once a real image
-// exists.
+// exists. VARSITY_SANDBOX_IMAGE must be digest-pinned
+// (<image>@sha256:<64 hex>, from the images workflow summary);
+// deploy.sh refuses the tag form.
 param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 

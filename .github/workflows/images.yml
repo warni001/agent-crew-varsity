@@ -4,7 +4,10 @@ name: images
 # build/run only, no push, no secrets, read-only token). Publish crew + sandbox
 # images to GHCR on push to main, tagged by commit SHA only —
 # never :latest, because an unchanged image string mints no new
-# Container Apps revision. pull_request, never
+# Container Apps revision. The sandbox deploy value is the pushed
+# digest (image@sha256:...), not the tag: the sandbox launch
+# contract (varsity/isolation.py) requires a digest pin, and a tag
+# is a mutable reference. pull_request, never
 # pull_request_target: untrusted code never runs with a write
 # token or secrets.
 on:
@@ -83,7 +86,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           target: ${{ matrix.target }}
@@ -92,11 +96,26 @@ jobs:
           provenance: false
           tags: ${{ matrix.image }}:${{ github.sha }}
       - name: Deploy values
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+          SHA: ${{ github.sha }}
+          # docker/build-push-action's digest output: the content
+          # address of exactly what was pushed (sha256:<64 hex>).
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          if [ "$TARGET" = sandbox ]; then
+            if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "sandbox digest output missing or malformed: $DIGEST" >&2; exit 1
+            fi
+            value="$IMAGE@$DIGEST"
+          else
+            value="$IMAGE:$SHA"
+          fi
           {
-            echo "### ${{ matrix.target }} image"
+            echo "### $TARGET image"
             echo '```'
-            echo "${{ matrix.image }}:${{ github.sha }}"
+            echo "$value"
             echo '```'
-            echo "Export as VARSITY_IMAGE (runtime) or VARSITY_SANDBOX_IMAGE (sandbox) for infra/deploy.sh. The GHCR package must be public; no registry credentials are wired."
+            echo "Export as VARSITY_IMAGE (runtime, commit-SHA tag) or VARSITY_SANDBOX_IMAGE (sandbox, digest-pinned) for infra/deploy.sh. The GHCR package must be public; no registry credentials are wired."
           } >> "$GITHUB_STEP_SUMMARY"

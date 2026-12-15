@@ -678,8 +678,9 @@ class GitHubClient:
     """Typed GitHub surface for the pipeline; fence protocol included.
 
     shortcut: pagination not followed (per_page=100; truncation
-    raises instead of returning a subset), upgrade to page
-    following if a crew list ever legitimately exceeds 100 entries.
+    raises instead of returning a subset) except list_issue_comments,
+    whose settlement marker must be found at any depth; upgrade the
+    rest to page following if a crew list ever exceeds 100 entries.
     """
 
     def __init__(
@@ -798,19 +799,28 @@ class GitHubClient:
         return [issue for issue in issues if issue.pull_request is None]
 
     async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
-        """Issue comments, oldest first (settlement marker check)."""
-        # shortcut: first 100 comments only; a settlement marker
-        # past page one would be missed and the comment duplicated.
-        # Upgrade to paginated listing if crew issues pass 100
-        # comments.
+        """Issue comments, oldest first (settlement marker check).
+
+        Paginated to exhaustion: a settlement marker past page one
+        missed here is a duplicated done-note, so this list does
+        not take the per_page=100 shortcut the other lists take.
+        """
         _split_repo(repo)
-        response = await self._request(
-            "GET",
-            f"/repos/{repo}/issues/{number}/comments?per_page=100",
-            idempotent=True,
-            context=f"list comments {repo}#{number}",
-        )
-        return [Comment.model_validate(item) for item in response.json()]
+        comments: list[Comment] = []
+        page = 1
+        while True:
+            response = await self._request(
+                "GET",
+                f"/repos/{repo}/issues/{number}/comments"
+                f"?per_page=100&page={page}",
+                idempotent=True,
+                context=f"list comments {repo}#{number}",
+            )
+            batch = [Comment.model_validate(item) for item in response.json()]
+            comments.extend(batch)
+            if len(batch) < 100:
+                return comments
+            page += 1
 
     async def create_issue_comment(
         self, repo: str, number: int, body: str

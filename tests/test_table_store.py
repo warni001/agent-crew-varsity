@@ -21,6 +21,12 @@ fake did not and masked real bugs:
   per-operation errors via _decode_error(error_type=
   TableTransactionError).)
 - Every write mints a fresh etag.
+- Reads return TableEntity with the etag in .metadata (never an
+  "etag" key); query_entities is a plain def returning an async
+  pageable; plain ints serialize Edm.Int32 and raise TypeError at
+  >= 2^31, EntityProperty(..., EdmType.INT64) is required past it.
+  (Verified against installed azure-data-tables _entity.py /
+  aio TableClient signatures.)
 """
 
 import asyncio
@@ -31,7 +37,13 @@ from typing import Any
 import pytest
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError, ServiceRequestError
-from azure.data.tables import TableErrorCode, TableTransactionError
+from azure.data.tables import (
+    EdmType,
+    EntityProperty,
+    TableEntity,
+    TableErrorCode,
+    TableTransactionError,
+)
 from pydantic_ai_harness.spend_limits import SpendEntry
 
 from varsity.gate import AdmissionsBlockedError, SpendGate
@@ -50,8 +62,14 @@ def _txn_error(index: int, code: TableErrorCode) -> TableTransactionError:
 class FakeTable:
     """In-memory Table client with EGT + ETag semantics and fault hooks."""
 
-    def __init__(self) -> None:
-        self.entities: dict[str, dict[str, Any]] = {}
+    def __init__(
+        self, shared: dict[str, tuple[dict[str, Any], str]] | None = None
+    ) -> None:
+        # row_key -> (properties, etag); etag is metadata, not a key.
+        # `shared` lets two client instances sit on one table.
+        self.entities: dict[str, tuple[dict[str, Any], str]] = (
+            shared if shared is not None else {}
+        )
         self.submits = 0
         self.seen_operations: list[list[Any]] = []
         self._version = 0
@@ -77,10 +95,13 @@ class FakeTable:
         self._version += 1
         return f'W/"{self._version}"'
 
-    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]:
+    async def get_entity(self, partition_key: str, row_key: str) -> TableEntity:
         if row_key not in self.entities:
             raise ResourceNotFoundError("nope")
-        return dict(self.entities[row_key])
+        props, etag = self.entities[row_key]
+        entity = TableEntity(props)
+        entity._metadata = {"etag": etag, "timestamp": None}
+        return entity
 
     async def submit_transaction(self, operations: list[Any]) -> list[Any]:
         self.submits += 1
@@ -115,22 +136,33 @@ class FakeTable:
                 if row_key not in self.entities:
                     raise _txn_error(index, TableErrorCode.ENTITY_NOT_FOUND)
                 if kwargs.get("match_condition") == MatchConditions.IfNotModified:
-                    if kwargs.get("etag") != self.entities[row_key]["etag"]:
+                    if kwargs.get("etag") != self.entities[row_key][1]:
                         raise _txn_error(
                             index, TableErrorCode.UPDATE_CONDITION_NOT_SATISFIED
                         )
             else:  # pragma: no cover - store only sends CREATE/UPDATE
                 raise AssertionError(f"unexpected operation {op[0]}")
+            # SDK serialization: plain int is Edm.Int32.
+            for value in entity.values():
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, int) and abs(value) >= 2**31:
+                    raise TypeError("int too large for Edm.Int32; use Int64")
         for op in operations:
-            entity = dict(op[1])
-            entity.pop("etag", None)  # metadata, not a stored property
-            entity["etag"] = self._mint_etag()
-            self.entities[entity["RowKey"]] = entity
+            props = {
+                key: value.value if isinstance(value, EntityProperty) else value
+                for key, value in op[1].items()
+                if key != "etag"
+            }
+            self.entities[props["RowKey"]] = (props, self._mint_etag())
 
-    async def list_entities(self, query_filter: str) -> Any:
+    def query_entities(self, query_filter: str) -> Any:
+        # SDK shape: plain def returning AsyncItemPaged.
         async def gen() -> Any:
-            for entity in list(self.entities.values()):
-                if "expires_at" in entity:
+            for props, etag in list(self.entities.values()):
+                if "expires_at" in props:
+                    entity = TableEntity(props)
+                    entity._metadata = {"etag": etag, "timestamp": None}
                     yield entity
 
         return gen()
@@ -303,8 +335,8 @@ async def test_conflict_exhaustion_fails_loud_and_applies_nothing() -> None:
     entities_before = len(fake.entities)
 
     def bump_etags(table: FakeTable) -> None:
-        for entity in table.entities.values():
-            entity["etag"] = table._mint_etag()
+        for row_key, (props, _etag) in list(table.entities.items()):
+            table.entities[row_key] = (props, table._mint_etag())
 
     fake.sabotage = bump_etags
     with pytest.raises(TableTransactionError):
@@ -400,7 +432,7 @@ async def test_concurrent_admissions_near_stop_line_all_recorded() -> None:
 
 async def test_read_failure_refuses_rather_than_reading_zero() -> None:
     class BrokenRead(FakeTable):
-        async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]:
+        async def get_entity(self, partition_key: str, row_key: str) -> TableEntity:
             raise ServiceRequestError("table unreachable")
 
     store = AzureTableSpendStore(BrokenRead())
@@ -409,3 +441,26 @@ async def test_read_failure_refuses_rather_than_reading_zero() -> None:
     gate = SpendGate(store, PriceTable.load_default())
     with pytest.raises(ServiceRequestError):
         await gate.check_admission()
+
+
+async def test_existing_counter_update_across_two_client_instances() -> None:
+    """Second process/client updates a counter the first created:
+    etag comes from TableEntity.metadata, billionths past Int32."""
+    shared: dict[str, tuple[dict[str, Any], str]] = {}
+    first = AzureTableSpendStore(FakeTable(shared))
+    await first.add_many(
+        [SpendEntry(key=TOTAL, usd=Decimal("2.50"), requests=1, token="a")]
+    )
+    fake2 = FakeTable(shared)
+    second = AzureTableSpendStore(fake2)
+    totals = await second.add_many(
+        [SpendEntry(key=TOTAL, usd=Decimal("1"), requests=1, token="b")]
+    )
+    assert totals[TOTAL].usd == Decimal("3.50")
+    # The write carried explicit Int64, not a plain int.
+    update = [op for op in fake2.seen_operations[-1] if op[0].name == "UPDATE"]
+    assert update
+    billionths = update[0][1]["usd_billionths"]
+    assert isinstance(billionths, EntityProperty)
+    assert billionths.edm_type == EdmType.INT64
+    assert billionths.value == 3_500_000_000

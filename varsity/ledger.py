@@ -29,11 +29,16 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol, Self, cast
 
+from azure.data.tables import EdmType, EntityProperty
 from pydantic import BaseModel, Field
 
 from varsity.models import Role
 
 PARTITION_KEY = "spend-events"
+
+
+def _int64_billionths(usd: Decimal) -> EntityProperty:
+    return EntityProperty(int((usd * Decimal(10) ** 9).to_integral_value()), EdmType.INT64)
 _ROW_KEY_MAX = 10**20
 
 
@@ -158,7 +163,8 @@ class LedgerTableClientLike(Protocol):
 
     async def create_entity(self, entity: dict[str, Any]) -> Any: ...
 
-    async def query_entities(
+    # SDK: plain def returning AsyncItemPaged, not a coroutine.
+    def query_entities(
         self, query_filter: str, *, parameters: dict[str, Any]
     ) -> Any: ...
 
@@ -198,7 +204,8 @@ class AzureTableSpendLedger:
                 "admission_id": event.admission_id,
                 "role": event.role.value,
                 "model": event.model,
-                "usd_billionths": int((event.usd * Decimal(10) ** 9).to_integral_value()),
+                # Explicit Int64: plain int is Edm.Int32, raises >= 2^31.
+                "usd_billionths": _int64_billionths(event.usd),
                 "payload": event.model_dump_json(),
             }
         )
@@ -210,7 +217,7 @@ class AzureTableSpendLedger:
             query += " and admission_id eq @admission"
             parameters["admission"] = admission_id
         found: list[SpendEvent] = []
-        async for entity in await self._client.query_entities(query, parameters=parameters):
+        async for entity in self._client.query_entities(query, parameters=parameters):
             payload = entity.get("payload")
             if isinstance(payload, str):
                 found.append(SpendEvent.model_validate(json.loads(payload)))

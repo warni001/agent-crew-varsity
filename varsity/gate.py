@@ -235,10 +235,7 @@ class SpendGate:
             raise AdmissionsBlockedError(
                 f"admissions blocked: {self._blocked_reason}"
             )
-        if datetime.now(UTC) >= self._deadline:
-            raise AdmissionsBlockedError(
-                f"past deadline {self._deadline.isoformat()}"
-            )
+        self.check_deadline()
         request = UnresolvedRequest(
             request_id=uuid.uuid4().hex,
             admission_id=deps.admission_id,
@@ -326,6 +323,14 @@ class SpendGate:
         """Queryable totals: overall, or one admission's rollup."""
         return await self.ledger.report(admission_id)
 
+    def check_deadline(self, *, now: datetime | None = None) -> None:
+        """Refuse past the absolute hard deadline (credit expiry)."""
+        moment = now or datetime.now(UTC)
+        if moment >= self._deadline:
+            raise AdmissionsBlockedError(
+                f"past deadline {self._deadline.isoformat()}"
+            )
+
     async def check_admission(self, *, now: datetime | None = None) -> None:
         """Refuse before admitting work: blocked, deadline, flag, total.
 
@@ -336,9 +341,7 @@ class SpendGate:
         """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(f"admissions blocked: {self._blocked_reason}")
-        moment = now or datetime.now(UTC)
-        if moment >= self._deadline:
-            raise AdmissionsBlockedError(f"past deadline {self._deadline.isoformat()}")
+        self.check_deadline(now=now)
         unresolved = await self._unresolved.current()
         if unresolved is not None:
             raise AdmissionsBlockedError(

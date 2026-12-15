@@ -58,7 +58,7 @@ from varsity.isolation import (
 from varsity.ledger import AzureTableSpendLedger
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
-from varsity.store import AzureTableSpendStore
+from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -193,16 +193,24 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
     )
     settlement = SettlementService(journal, github)
+    gate_config = _validate_gate_env(env)
     receiver = ReceiverService(
         journal,
         fence,
         github,
         arm,
         # Receiver consults the same durable spend gate before
-        # starting a job (issue #8); prices are unused on this
-        # path, check_admission reads only the total counter.
+        # starting a job (issue #8): same unresolved-request flag
+        # (issue #4) and same configured stop/cutoff (issue #13)
+        # as the task gate, never defaults or an in-memory flag.
+        # Prices are unused on this path; check_admission reads
+        # only the flag and the total counter.
         gate=SpendGate(
-            AzureTableSpendStore(table_client), PriceTable.load_default()
+            AzureTableSpendStore(table_client),
+            PriceTable.load_default(),
+            unresolved=AzureTableUnresolvedRequestStore(table_client),
+            total_stop_usd=gate_config.total_stop_usd,
+            deadline=gate_config.deadline,
         ),
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
@@ -428,6 +436,10 @@ def _build_pipeline_runner(
         AzureTableSpendStore(services.table_client),
         PriceTable.load_default(),
         ledger=AzureTableSpendLedger(services.table_client),
+        # Durable unresolved-request flag on the same spend table
+        # (issue #4): without this the gate falls back to an
+        # in-memory flag and the block dies with the task process.
+        unresolved=AzureTableUnresolvedRequestStore(services.table_client),
         total_stop_usd=gate_config.total_stop_usd,
         deadline=gate_config.deadline,
     )

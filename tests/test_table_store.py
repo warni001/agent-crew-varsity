@@ -31,12 +31,18 @@ fake did not and masked real bugs:
 
 import asyncio
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceNotFoundError, ServiceRequestError
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+)
 from azure.data.tables import (
     EdmType,
     EntityProperty,
@@ -44,11 +50,24 @@ from azure.data.tables import (
     TableErrorCode,
     TableTransactionError,
 )
-from pydantic_ai_harness.spend_limits import SpendEntry
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.spend_limits import SpendEntry, SpendLimitExceeded
 
 from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.ledger import InMemorySpendLedger, SpendEvent
+from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
-from varsity.store import _MAX_ATTEMPTS, AzureTableSpendStore
+from varsity.store import (
+    _MAX_ATTEMPTS,
+    AzureTableSpendStore,
+    AzureTableUnresolvedRequestStore,
+    InMemoryUnresolvedRequestStore,
+    UnresolvedRequest,
+    UnresolvedRequestStore,
+)
 
 TOTAL = "total|total|*|total"
 
@@ -99,9 +118,31 @@ class FakeTable:
         if row_key not in self.entities:
             raise ResourceNotFoundError("nope")
         props, etag = self.entities[row_key]
+        if props.get("PartitionKey", partition_key) != partition_key:
+            raise ResourceNotFoundError("nope")
         entity = TableEntity(props)
         entity._metadata = {"etag": etag, "timestamp": None}
         return entity
+
+    async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]:
+        # Single-entity create: 409 on existing, as the SDK surfaces
+        # it (ResourceExistsError, fence.py pattern).
+        row_key = entity["RowKey"]
+        async with self._lock:
+            if row_key in self.entities:
+                raise ResourceExistsError("already exists")
+            for value in entity.values():
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, int) and abs(value) >= 2**31:
+                    raise TypeError("int too large for Edm.Int32; use Int64")
+            props = {
+                key: value.value if isinstance(value, EntityProperty) else value
+                for key, value in entity.items()
+            }
+            etag = self._mint_etag()
+            self.entities[row_key] = (props, etag)
+        return {"etag": etag}
 
     async def submit_transaction(self, operations: list[Any]) -> list[Any]:
         self.submits += 1
@@ -167,7 +208,17 @@ class FakeTable:
 
         return gen()
 
-    async def delete_entity(self, partition_key: str, row_key: str) -> None:
+    async def delete_entity(
+        self, partition_key: str, row_key: str, **kwargs: Any
+    ) -> None:
+        # SDK delete_entity swallows 404 and honors etag +
+        # match_condition=IfNotModified (412 ResourceModifiedError
+        # on a stale etag); model both.
+        if row_key not in self.entities:
+            return
+        if kwargs.get("match_condition") == MatchConditions.IfNotModified:
+            if kwargs.get("etag") != self.entities[row_key][1]:
+                raise ResourceModifiedError("etag mismatch")
         self.entities.pop(row_key, None)
 
 
@@ -464,3 +515,321 @@ async def test_existing_counter_update_across_two_client_instances() -> None:
     assert isinstance(billionths, EntityProperty)
     assert billionths.edm_type == EdmType.INT64
     assert billionths.value == 3_500_000_000
+
+
+# -- unresolved-request flag (issue #4) ------------------------------------
+#
+# A "new process" below is a new FakeTable client + stores + gate on
+# the same shared entity dict: everything in-memory is discarded,
+# only the table survives, exactly like a dead task job.
+
+SharedTable = dict[str, tuple[dict[str, Any], str]]
+# $0.20 per call: 100k input @ $2/M, no output.
+_FLAG_USAGE = RequestUsage(input_tokens=100_000, output_tokens=0)
+
+
+def _durable_gate(
+    shared: SharedTable,
+    *,
+    ledger: InMemorySpendLedger | None = None,
+    unresolved: UnresolvedRequestStore | None = None,
+    deadline: datetime | None = None,
+) -> tuple[SpendGate, FakeTable]:
+    fake = FakeTable(shared)
+    gate = SpendGate(
+        AzureTableSpendStore(fake),
+        PriceTable.load_default(),
+        ledger=ledger,
+        unresolved=(
+            unresolved
+            if unresolved is not None
+            else AzureTableUnresolvedRequestStore(fake)
+        ),
+        deadline=deadline if deadline is not None else datetime(2026, 12, 26, tzinfo=UTC),
+    )
+    return gate, fake
+
+
+def _flag_agent(
+    gate: SpendGate,
+    model: Callable[[list[ModelMessage], AgentInfo], Any],
+) -> Agent[AdmissionDeps, str]:
+    return Agent(
+        FunctionModel(model, model_name="gpt-6-2-sol"),
+        deps_type=AdmissionDeps,
+        capabilities=[gate.capability()],
+    )
+
+
+def _ok_model(calls: list[str], label: str = "ok") -> Any:
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(label)
+        return ModelResponse(
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+        )
+
+    return model
+
+
+async def test_flag_marked_before_call_and_cleared_after_accrual() -> None:
+    shared: SharedTable = {}
+    gate, fake = _durable_gate(shared)
+    seen: list[Any] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # The flag must already be durable while the request runs.
+        seen.append(fake.entities["current"][0]["admission_id"])
+        return ModelResponse(
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+        )
+
+    await _flag_agent(gate, model).run(
+        "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+    )
+    assert seen == ["issue-1"]
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    assert await flag.current() is None  # cleared on reconciled accrual
+    await gate.check_admission()
+    totals = await AzureTableSpendStore(FakeTable(shared)).get_many([TOTAL])
+    assert totals[TOTAL].usd == Decimal("0.2")
+
+
+async def test_death_before_accrual_blocks_new_process_gate() -> None:
+    """Request issued, process dies before accrual: flag stands."""
+    shared: SharedTable = {}
+    gate, _fake = _durable_gate(shared)
+
+    async def dying(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError("process died mid-request")
+
+    with pytest.raises(Exception):
+        await _flag_agent(gate, dying).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER)
+        )
+
+    # New process: fresh gate, no in-memory block, still refused.
+    gate2, _fake2 = _durable_gate(shared)
+    assert gate2.blocked_reason is None
+    with pytest.raises(AdmissionsBlockedError, match="unresolved.*issue-1"):
+        await gate2.check_admission()
+    calls: list[str] = []
+    with pytest.raises(AdmissionsBlockedError):
+        await _flag_agent(gate2, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+        )
+    assert calls == []  # refused before the model was invoked
+
+    # Operator reconciliation: prove the accounting, clear by hand.
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    current = await flag.current()
+    assert current is not None and current.admission_id == "issue-1"
+    assert await flag.clear(current.request_id)
+    await gate2.check_admission()
+
+
+async def test_death_after_counter_commit_blocks_new_process_gate() -> None:
+    """Counters commit, ledger write fails: flag stands (issue #4)."""
+
+    class FailingLedger(InMemorySpendLedger):
+        async def append(self, spend: SpendEvent) -> None:
+            raise ConnectionError("ledger table write failed")
+
+    shared: SharedTable = {}
+    gate, _fake = _durable_gate(shared, ledger=FailingLedger())
+    calls: list[str] = []
+    with pytest.raises(Exception):
+        await _flag_agent(gate, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER)
+        )
+    assert calls == ["ok"]
+    # The counter accrual did commit before the ledger failed.
+    totals = await AzureTableSpendStore(FakeTable(shared)).get_many([TOTAL])
+    assert totals[TOTAL].usd == Decimal("0.2")
+
+    gate2, _fake2 = _durable_gate(shared)
+    with pytest.raises(AdmissionsBlockedError, match="unresolved"):
+        await gate2.check_admission()
+
+
+async def test_missing_usage_leaves_flag_for_new_process() -> None:
+    shared: SharedTable = {}
+    gate, _fake = _durable_gate(shared)
+
+    async def no_usage(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(unmeasured_requests=1),
+            model_name="gpt-6-2-sol",
+        )
+
+    with pytest.raises(Exception):
+        await _flag_agent(gate, no_usage).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+        )
+    gate2, _fake2 = _durable_gate(shared)
+    with pytest.raises(AdmissionsBlockedError, match="unresolved"):
+        await gate2.check_admission()
+
+
+async def test_mark_failure_refuses_before_model_invoked() -> None:
+    class FailingMarkStore(AzureTableUnresolvedRequestStore):
+        async def mark(self, request: UnresolvedRequest) -> bool:
+            raise ConnectionError("table down")
+
+    shared: SharedTable = {}
+    gate, fake = _durable_gate(shared)
+    gate = SpendGate(
+        AzureTableSpendStore(fake),
+        PriceTable.load_default(),
+        unresolved=FailingMarkStore(fake),
+    )
+    calls: list[str] = []
+    with pytest.raises(AdmissionsBlockedError, match="refusing to issue"):
+        await _flag_agent(gate, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+        )
+    assert calls == []
+
+
+async def test_existing_flag_refuses_admission_and_request() -> None:
+    shared: SharedTable = {}
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    assert await flag.mark(
+        UnresolvedRequest(
+            request_id="other-request",
+            admission_id="issue-9",
+            role="builder",
+            created_at=datetime.now(UTC),
+        )
+    )
+    gate, _fake = _durable_gate(shared)
+    with pytest.raises(AdmissionsBlockedError, match="issue-9"):
+        await gate.check_admission()
+    calls: list[str] = []
+    with pytest.raises(AdmissionsBlockedError, match="issue-9"):
+        await _flag_agent(gate, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+        )
+    assert calls == []
+
+
+async def test_clear_failure_preserves_response_but_blocks() -> None:
+    class FailingClearStore(AzureTableUnresolvedRequestStore):
+        async def clear(self, request_id: str) -> bool:
+            raise ConnectionError("table down")
+
+    shared: SharedTable = {}
+    _gate, fake = _durable_gate(shared)
+    gate = SpendGate(
+        AzureTableSpendStore(fake),
+        PriceTable.load_default(),
+        unresolved=FailingClearStore(fake),
+    )
+    calls: list[str] = []
+    result = await _flag_agent(gate, _ok_model(calls)).run(
+        "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+    )
+    assert result.output == "ok"  # reconciled response is not thrown away
+    assert gate.blocked_reason is not None
+    assert "clear failed" in gate.blocked_reason
+    gate2, _fake2 = _durable_gate(shared)
+    with pytest.raises(AdmissionsBlockedError, match="unresolved"):
+        await gate2.check_admission()
+
+
+async def test_concurrent_request_refused_while_one_unresolved() -> None:
+    shared: SharedTable = {}
+    gate, _fake = _durable_gate(shared)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def slow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append("slow")
+        started.set()
+        await release.wait()
+        return ModelResponse(
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+        )
+
+    task = asyncio.create_task(
+        _flag_agent(gate, slow).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER)
+        )
+    )
+    await started.wait()
+    with pytest.raises(AdmissionsBlockedError, match="unresolved"):
+        await _flag_agent(gate, _ok_model(calls, "fast")).run(
+            "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+        )
+    assert calls == ["slow"]  # second request never issued
+    release.set()
+    await task
+    # Flag cleared with the first request's accrual: retry succeeds.
+    await _flag_agent(gate, _ok_model(calls, "fast")).run(
+        "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+    )
+    assert calls == ["slow", "fast"]
+
+
+async def test_flag_clear_only_clears_own_request() -> None:
+    for flag in (
+        AzureTableUnresolvedRequestStore(FakeTable()),
+        InMemoryUnresolvedRequestStore(),
+    ):
+        mine = UnresolvedRequest(
+            request_id="mine",
+            admission_id="issue-1",
+            role="planner",
+            created_at=datetime.now(UTC),
+        )
+        other = UnresolvedRequest(
+            request_id="other",
+            admission_id="issue-2",
+            role="builder",
+            created_at=datetime.now(UTC),
+        )
+        assert await flag.mark(mine)
+        assert not await flag.mark(other)  # create-or-conflict
+        assert not await flag.clear("other")  # never unblock a successor
+        current = await flag.current()
+        assert current is not None and current.request_id == "mine"
+        assert await flag.clear("mine")
+        assert await flag.current() is None
+        assert await flag.clear("mine")  # already gone is cleared
+
+
+async def test_deadline_refuses_billable_request_before_marking() -> None:
+    shared: SharedTable = {}
+    gate, _fake = _durable_gate(
+        shared, deadline=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    calls: list[str] = []
+    with pytest.raises(AdmissionsBlockedError, match="deadline"):
+        await _flag_agent(gate, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+        )
+    assert calls == []
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    assert await flag.current() is None
+
+
+async def test_budget_refusal_clears_flag_request_never_issued() -> None:
+    """SpendLimitExceeded is a pre-issuance refusal, not uncertainty:
+    the flag clears or every routine $3/$190 cap hit would block
+    the crew until manual reconciliation."""
+    shared: SharedTable = {}
+    gate, fake = _durable_gate(shared)
+    await AzureTableSpendStore(fake).add_many(
+        [SpendEntry(key=TOTAL, usd=Decimal("190"), requests=1, token="seed")]
+    )
+    calls: list[str] = []
+    with pytest.raises(SpendLimitExceeded):
+        await _flag_agent(gate, _ok_model(calls)).run(
+            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+        )
+    assert calls == []
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    assert await flag.current() is None

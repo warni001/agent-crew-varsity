@@ -80,7 +80,7 @@ jobs:
               command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
             done
             gh --version | head -1
-            cp -r /probe /tmp/work && cd /tmp/work
+            test -w /workspace && cd /workspace && cp -r /probe/. /workspace/ && cd /workspace
             uv sync --frozen
             uv run pytest -q
             uv run mypy --strict varsity

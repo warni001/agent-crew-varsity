@@ -471,7 +471,9 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
 # shortcut: .venv/__pycache__/.mypy_cache/.pytest_cache never travel in
 # either direction, upgrade to an explicit include policy when a task
 # needs generated cache contents preserved.
-_ARCHIVE_SKIP_DIRS = frozenset({".venv", "__pycache__", ".mypy_cache", ".pytest_cache"})
+_ARCHIVE_SKIP_DIRS = frozenset(
+    {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".pydantic-ai-harness"}
+)
 _CREDENTIAL_URL = re.compile(r"(https?://)[^/@\s]+@")
 
 
@@ -588,7 +590,7 @@ def tree_fingerprint(root: Path) -> str:
 FINGERPRINT_SCRIPT = """
 import hashlib, os, pathlib, sys
 root = pathlib.Path.cwd()
-skip = {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".git"}
+skip = {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".git", ".pydantic-ai-harness"}
 digest = hashlib.sha256()
 for path in sorted(root.rglob("*")):
     rel = path.relative_to(root)
@@ -865,7 +867,10 @@ def main(environ: Mapping[str, str] | None = None) -> None:
     request_url = env["VARSITY_MAILBOX_REQUEST_URL"]
     response_url = env["VARSITY_MAILBOX_RESPONSE_URL"]
     checkout_url = env["VARSITY_CHECKOUT_URL"]
-    root = Path(env.get("HOME", "/tmp")) / "workspace"
+    # Virtual root must be the real root: harness grep/shell scripts
+    # `cd /workspace` inside the sandbox (attempt 7 exit 2 when the
+    # checkout lived at $HOME/workspace). Image creates it varsity-owned.
+    root = Path(VIRTUAL_ROOT)
     http = UrllibMailboxHttp()
     extract_tree_archive(_fetch_checkout(http, checkout_url), root)
     for config in root.glob(".git/**/config"):

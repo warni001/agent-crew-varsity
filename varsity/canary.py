@@ -209,7 +209,7 @@ async def _builder_workflow(backend: Any, cid: str, filename: str) -> str:
             {"command": "uv sync --frozen && .venv/bin/pytest -q", "timeout": 270},
             "passed",
         ),
-        ("shell", {"command": ".venv/bin/mypy --strict varsity", "timeout": 270}, "Success"),
+        ("shell", {"command": ".venv/bin/mypy --strict --cache-dir=/app/.mypy_cache varsity", "timeout": 270}, "Success"),
     ]
     index = 0
 

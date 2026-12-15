@@ -203,10 +203,18 @@ class LocalGitWorkspace:
     async def _git(
         self, *args: str, network: bool = False, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
+        # Exact-name discipline, same convention as the sandbox
+        # allowlist (varsity/isolation.py): every inherited
+        # GIT_CONFIG_* is dropped -- a surviving COUNT/VALUE pair
+        # whose KEY was stripped is malformed config that breaks
+        # git outright (issue #20) -- and only the auth triple
+        # below is added back, for network operations only.
         env = {
             k: v
             for k, v in os.environ.items()
             if not any(m in k for m in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+            and k != "GIT_CONFIG"
+            and not k.startswith("GIT_CONFIG_")
         }
         env.update(
             {
@@ -885,6 +893,11 @@ class Pipeline:
                 "at the reviewed head, awaiting manual merge",
             ]
             return await self._outcome(state, TaskStatus.READY)
+        # Past the hard deadline, refuse to arm: outcome is
+        # REFUSED via run_task, PR stays open and unarmed for
+        # the owner. Already-merged/closed and arming-off
+        # READY above are not shipping, so they stand.
+        self._check_deadline(state)
         try:
             record = await self.fence.arm_auto_merge(
                 state.admission.admission_id,
@@ -1027,6 +1040,10 @@ class Pipeline:
         return remaining
 
     def _check_deadline(self, state: _State) -> None:
+        # Both clocks: 59-minute task timeout and the absolute
+        # hard deadline. A run admitted before the cutoff must
+        # not test or ship after it (issue #19).
+        self.gate.check_deadline()
         self._remaining(state)
 
 

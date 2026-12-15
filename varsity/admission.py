@@ -45,6 +45,7 @@ from varsity.control import (
     validate_outcome_payload,
 )
 from varsity.fence import AdmissionRefusedError, KillFence
+from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import Issue
 from varsity.isolation import SandboxSpec, validate_sandbox_spec
 from varsity.models import TaskOutcome, TaskStatus
@@ -72,6 +73,27 @@ _ADMISSION_ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
 # start is presumed lost and liveness may claim a fresh attempt.
 # Upgrade to ARM execution lookup if starts routinely run longer.
 _STARTING_STALE_AFTER = timedelta(minutes=5)
+
+
+def _slot_stealable(holder: AdmissionRecord | None, now: datetime) -> bool:
+    """Crew slot may move unless the holder may still spend.
+
+    Fresh STARTING (ARM call in flight) and RUNNING within the
+    claim-stale bound block. Everything else -- settled, refused,
+    outcome recorded (spend done; settlement is GitHub effects),
+    start failed, stale starting/running, or a holder row that is
+    gone -- frees the slot. A pre-start holder (ADMITTED after a
+    slot-busy revert) is stealable because its next drive claims
+    the slot again before ARM, so stealing cannot double-run it.
+    """
+    if holder is None:
+        return True
+    if holder.status is AdmissionStatus.STARTING:
+        return now - holder.updated_at >= _STARTING_STALE_AFTER
+    if holder.status is AdmissionStatus.RUNNING:
+        since = holder.claimed_at or holder.updated_at
+        return now - since >= CLAIM_STALE_AFTER
+    return True
 
 
 def verify_signature(secret: str, body: bytes, signature: str) -> bool:
@@ -148,6 +170,7 @@ class ReceiverService:
         github: ReceiverGitHub,
         starter: TaskStarter,
         *,
+        gate: SpendGate,
         repo: str,
         webhook_secret: str,
         id_factory: Callable[[], str] | None = None,
@@ -157,6 +180,7 @@ class ReceiverService:
         self._fence = fence
         self._github = github
         self._starter = starter
+        self._gate = gate
         self._repo = repo
         self._secret = webhook_secret
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
@@ -408,6 +432,21 @@ class ReceiverService:
                     return admission.status.value
                 if self._starting_is_fresh(admission):
                     return "starting"
+        # Spend/deadline gate before ARM start (issue #8,
+        # FEATURE-MAP diagram: deadline, $190 total, one task at
+        # a time). Blocked is terminal for this admission, same
+        # as a fence refusal; a store failure is not -- it defers
+        # to reconcile, fail-closed, never starts unchecked.
+        try:
+            await self._gate.check_admission(now=self._now())
+        except AdmissionsBlockedError as exc:
+            await self._refuse(admission.admission_id, str(exc))
+            return "refused"
+        except Exception:
+            _LOG.exception(
+                "admission %s spend check failed", admission.admission_id
+            )
+            return "pending_spend_check"
         return await self._start(admission)
 
     async def _start(self, admission: AdmissionRecord) -> str:
@@ -430,6 +469,35 @@ class ReceiverService:
         )
         if claimed is None:
             return "duplicate_start"
+        # One task at a time, crew-wide (issue #8): claim the
+        # durable slot before ARM. Claiming after the STARTING
+        # CAS means the holder is always STARTING/RUNNING/terminal,
+        # never a pre-start row another drive could steal under.
+        # Busy or unclaimable reverts this attempt to ADMITTED;
+        # reconcile re-drives it (and re-checks the spend gate)
+        # once the holder settles.
+        try:
+            slot = await self._journal.claim_crew_slot(
+                admission.admission_id,
+                can_steal=lambda holder: _slot_stealable(holder, now),
+            )
+        except Exception:
+            _LOG.exception(
+                "admission %s crew slot claim failed", admission.admission_id
+            )
+            slot = False
+            disposition = "pending_crew_slot"
+        else:
+            disposition = "deferred_crew_busy"
+        if not slot:
+            reverted = await self._journal.transition_admission(
+                admission.admission_id,
+                lambda current: current.status is AdmissionStatus.STARTING
+                and current.start_attempt == attempt,
+                status=AdmissionStatus.ADMITTED,
+                start_attempt=None,
+            )
+            return disposition if reverted is not None else "duplicate_start"
         try:
             execution_id = await self._starter.start_task(claimed)
         except Exception:

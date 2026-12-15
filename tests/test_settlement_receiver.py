@@ -7,8 +7,11 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from http import HTTPStatus
 from typing import Any
+
+from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
 from varsity.admission import (
     AdmissionContext,
@@ -33,7 +36,9 @@ from varsity.fence import (
     KillFence,
     PullRequestState,
 )
+from varsity.gate import SpendGate
 from varsity.github import Comment, Issue
+from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
 
 REPO = "warni001/agent-crew-varsity"
@@ -144,15 +149,19 @@ class Rig:
     starter: FakeStarter
     receiver: ReceiverService
     settlement: SettlementService
+    gate: SpendGate
 
 
-def _rig(github: FakeGitHub | None = None) -> Rig:
+def _rig(
+    github: FakeGitHub | None = None, gate: SpendGate | None = None
+) -> Rig:
     journal = ControlJournal(InMemoryControlStore())
     gh = github or FakeGitHub()
     fence = KillFence(InMemoryFenceStore(), gh)
     starter = FakeStarter()
+    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
     receiver = ReceiverService(
-        journal, fence, gh, starter, repo=REPO, webhook_secret=SECRET
+        journal, fence, gh, starter, gate=gate, repo=REPO, webhook_secret=SECRET
     )
     return Rig(
         journal=journal,
@@ -161,6 +170,7 @@ def _rig(github: FakeGitHub | None = None) -> Rig:
         starter=starter,
         receiver=receiver,
         settlement=SettlementService(journal, gh),
+        gate=gate,
     )
 
 
@@ -542,6 +552,7 @@ async def test_fresh_starting_not_redriven_stale_starting_retried() -> None:
         rig.fence,
         rig.github,
         rig.starter,
+        gate=rig.gate,
         repo=REPO,
         webhook_secret=SECRET,
         now=lambda: datetime.now(UTC) + timedelta(minutes=10),
@@ -823,3 +834,85 @@ async def test_concurrent_settlement_drivers_post_one_comment() -> None:
     admission = await rig.journal.get_admission("adm-1")
     assert admission is not None
     assert admission.status is AdmissionStatus.SETTLED
+
+
+async def test_receiver_refuses_at_spend_stop_and_past_deadline() -> None:
+    # Issue #8: the receiver consults the durable gate before ARM
+    # start -- seeded $190 total and a past deadline each refuse.
+    store = InMemorySpendStore()
+    await store.add_many(
+        [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
+    )
+    gates = [
+        SpendGate(store, PriceTable.load_default()),
+        SpendGate(
+            InMemorySpendStore(),
+            PriceTable.load_default(),
+            deadline=datetime(2026, 12, 14, tzinfo=UTC),
+        ),
+    ]
+    for gate in gates:
+        rig = _rig(gate=gate)
+        body, signature, delivery = _delivery()
+        result = await rig.receiver.handle_delivery(
+            body, signature=signature, event="issues", delivery_id=delivery
+        )
+        assert result.disposition == "refused"
+        assert rig.starter.starts == []
+        admission = await rig.journal.get_admission(result.admission_id or "")
+        assert admission is not None
+        assert admission.status is AdmissionStatus.REFUSED
+        assert admission.refusal_reason
+
+
+async def test_one_task_at_a_time_second_issue_defers_then_starts() -> None:
+    rig = _rig()
+    first = await rig.receiver.admit_issue(
+        rig.github._issue(7), delivery_id="d-7", trigger="labeled"
+    )
+    assert first.disposition == "started"
+    second = await rig.receiver.admit_issue(
+        rig.github._issue(8), delivery_id="d-8", trigger="labeled"
+    )
+    assert second.disposition == "deferred_crew_busy"
+    assert rig.starter.starts == [first.admission_id]
+    deferred = await rig.journal.get_admission(second.admission_id or "")
+    assert deferred is not None
+    assert deferred.status is AdmissionStatus.ADMITTED  # journaled, not lost
+    # Holder settles; reconcile starts the deferred admission.
+    await rig.journal.update_admission_retry(
+        first.admission_id or "", status=AdmissionStatus.SETTLED
+    )
+    assert await rig.receiver.reconcile_pending() == ["started"]
+    assert rig.starter.starts == [first.admission_id, second.admission_id]
+
+
+async def test_concurrent_drives_start_exactly_one_task() -> None:
+    rig = _rig()
+    admissions = []
+    for number in (7, 8):
+        admissions.append(
+            await rig.journal.claim_admission(
+                AdmissionRecord(
+                    admission_id=f"adm-{number}",
+                    repo=REPO,
+                    issue_number=number,
+                    delivery_id=f"d-{number}",
+                    generation="gen",
+                ),
+                DeliveryRecord(
+                    delivery_id=f"d-{number}",
+                    repo=REPO,
+                    issue_number=number,
+                    generation="gen",
+                    disposition="admitted",
+                    admission_id=f"adm-{number}",
+                ),
+                expected_issue=None,
+            )
+        )
+    dispositions = await asyncio.gather(
+        *(rig.receiver.drive_admission(a) for a in admissions)
+    )
+    assert sorted(dispositions) == ["deferred_crew_busy", "started"]
+    assert len(rig.starter.starts) == 1

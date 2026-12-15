@@ -180,6 +180,12 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         fence,
         github,
         arm,
+        # Receiver consults the same durable spend gate before
+        # starting a job (issue #8); prices are unused on this
+        # path, check_admission reads only the total counter.
+        gate=SpendGate(
+            AzureTableSpendStore(table_client), PriceTable.load_default()
+        ),
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
     )

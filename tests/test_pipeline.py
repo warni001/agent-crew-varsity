@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from collections import deque
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
 from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
 from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
-from varsity.gate import SpendGate
+from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
 from varsity.pipeline import (
@@ -29,6 +29,7 @@ from varsity.pipeline import (
     PipelineConfig,
     PipelineStall,
     SuiteResult,
+    _State,
     is_protected_path,
 )
 from varsity.prices import PriceTable
@@ -620,3 +621,61 @@ async def test_arming_explicit_on_arms(tmp_path: Path) -> None:
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.ARMED
     assert "arm" in events
+
+
+async def test_git_env_strips_inherited_git_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #20: inherited COUNT/VALUE without KEY is malformed
+    # config (exit 128); every GIT_CONFIG_* must be dropped.
+    workspace, _builder = _git_checkout(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "foo")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "bar")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/nonexistent/globalconfig")
+    result = await workspace._git("status", "--porcelain")
+    assert result.returncode == 0
+
+
+def _past_deadline_gate() -> SpendGate:
+    return SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        deadline=datetime.now(UTC) - timedelta(seconds=1),
+    )
+
+
+async def test_test_gate_refuses_past_hard_deadline(tmp_path: Path) -> None:
+    # Issue #19: admitted before cutoff, clock crosses it before
+    # the test gate — suite must not run.
+    pipeline, events, _, workspace = make_pipeline(
+        tmp_path, gate=_past_deadline_gate()
+    )
+    with pytest.raises(AdmissionsBlockedError, match="past deadline"):
+        await pipeline._test_gate(_State(admission=ADMISSION), workspace)
+    assert "sandbox" not in events
+    assert "test" not in events
+
+
+async def test_ship_refuses_to_arm_past_hard_deadline(
+    tmp_path: Path,
+) -> None:
+    # Issue #19: review finishes after cutoff — ship must not arm.
+    pipeline, events, _, workspace = make_pipeline(
+        tmp_path, gate=_past_deadline_gate()
+    )
+    github = pipeline.github
+    assert isinstance(github, FakeGitHub)
+    github.pr = github._make_pr()
+    state = _State(
+        admission=ADMISSION,
+        pr=github.pr,
+        head_sha=workspace.head,
+        tree_sha=workspace.tree,
+        tested_tree_sha=workspace.tree,
+        tested_fingerprint=tree_fingerprint(tmp_path),
+    )
+    with pytest.raises(AdmissionsBlockedError, match="past deadline"):
+        await pipeline._ship(state, workspace)
+    assert "arm" not in events
+    assert not github.armed

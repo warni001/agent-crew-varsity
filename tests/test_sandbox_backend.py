@@ -847,8 +847,73 @@ async def test_launch_ready_failure_stops_and_deletes_mailbox() -> None:
             ready_timeout=0.01,
         )
     assert raised.value.execution_id == "exec-orphan"
+    assert "did not become ready" in str(raised.value)
+    assert "WorkspaceUnavailableError" in str(raised.value)
     assert stopped == ["exec-orphan"]
     assert request_blob.deleted and response_blob.deleted
+
+
+class FlakyPingTransport:
+    """Raises non-WorkspaceUnavailableError ping failures, then serves.
+
+    Live shape Dec 15, 2026: SDK deserialization errors are ValueError,
+    not AzureError/WorkspaceUnavailableError, and escaped wait_ready
+    ~2s after ARM start instead of retrying to the ready deadline.
+    """
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+
+    async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ValueError(
+                "bad blob https://acct.blob.core.windows.net/m/w"
+                "?sig=supersecretsignaturevalue&se=2026-12-15"
+            )
+        return RpcResponse(id=request.id, result=PingResult())
+
+
+async def test_launch_retries_non_unavailable_ping_failures() -> None:
+    transport = FlakyPingTransport(failures=2)
+    mailbox = BlobMailbox(urls=URLS, transport=transport, blobs=[])
+
+    async def starter(spec: SandboxSpec) -> str:
+        return "exec-flaky"
+
+    launch = await launch_sandbox(
+        image=IMAGE,
+        admission_id="adm-1",
+        env_source={"PATH": "/usr/bin"},
+        mailbox=mailbox,
+        starter=starter,
+        ready_timeout=10.0,
+    )
+    assert launch.execution_id == "exec-flaky"
+    assert transport.calls == 3
+
+
+async def test_launch_persistent_ping_failure_records_redacted_cause() -> None:
+    transport = FlakyPingTransport(failures=10**9)
+    mailbox = BlobMailbox(urls=URLS, transport=transport, blobs=[])
+
+    async def starter(spec: SandboxSpec) -> str:
+        return "exec-dead"
+
+    with pytest.raises(SandboxLaunchError) as raised:
+        await launch_sandbox(
+            image=IMAGE,
+            admission_id="adm-1",
+            env_source={"PATH": "/usr/bin"},
+            mailbox=mailbox,
+            starter=starter,
+            ready_timeout=0.05,
+        )
+    message = str(raised.value)
+    assert "ValueError" in message
+    assert "supersecretsignaturevalue" not in message
+    assert "sig=[redacted]" in message
 
 
 def test_sandbox_worker_refuses_secret_env_before_serving() -> None:

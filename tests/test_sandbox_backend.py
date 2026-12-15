@@ -175,14 +175,14 @@ async def test_protected_paths_read_only(backend: RemoteSandboxBackend) -> None:
 async def test_shell_run_and_audit(
     backend: RemoteSandboxBackend, audits: list[ShellAudit]
 ) -> None:
-    result = await backend.run(["python3", "-c", "print('ok')"])
+    result = await backend.run([sys.executable, "-c", "print('ok')"])
     assert result.exit_code == 0 and result.stdout == "ok\n"
     result = await backend.run("echo shell && exit 3", shell=True)
     assert result.exit_code == 3 and "shell" in result.stdout
     result = await backend.run(["definitely-not-a-program-xyz"])
     assert result.exit_code == 127
     assert [a.exit_code for a in audits] == [0, 3, 127]
-    assert audits[0].command.startswith("python3")
+    assert audits[0].command.startswith(sys.executable)
     assert all(a.duration_ms >= 0 for a in audits)
 
 
@@ -200,7 +200,7 @@ async def test_shell_timeout_audited(
     backend: RemoteSandboxBackend, audits: list[ShellAudit]
 ) -> None:
     with pytest.raises(WorkspaceTimeoutError):
-        await backend.run(["python3", "-c", "import time; time.sleep(30)"], timeout=0.2)
+        await backend.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2)
     assert audits[-1].exit_code is None
 
 
@@ -550,7 +550,7 @@ def test_worker_spew_and_timeout_output_truncated(checkout: Path) -> None:
         RunRequest(
             id="spew",
             command=[
-                "python3",
+                sys.executable,
                 "-c",
                 "import sys,time; sys.stdout.write('x'*2000000); sys.stdout.flush(); time.sleep(30)",
             ],
@@ -563,7 +563,7 @@ def test_worker_spew_and_timeout_output_truncated(checkout: Path) -> None:
         RunRequest(
             id="timed",
             command=[
-                "python3",
+                sys.executable,
                 "-c",
                 "import sys,time; sys.stdout.write('y'*100000); sys.stdout.flush(); time.sleep(30)",
             ],
@@ -718,7 +718,7 @@ async def test_shell_audit_failure_modes_and_quoting(
     with pytest.raises(PermissionError):
         await backend.run("true", shell=True, env={"GITHUB_TOKEN": "x"})
     assert audits[-1].exit_code is None
-    await backend.run(["python3", "-c", "print('a b')"])
+    await backend.run([sys.executable, "-c", "print('a b')"])
     assert "'print" in audits[-1].command and "a b" in audits[-1].command
 
     class DownTransport:

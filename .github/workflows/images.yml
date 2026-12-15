@@ -66,6 +66,28 @@ jobs:
             *"$expected"*) ;;
             *) echo "expected refusal containing: $expected" >&2; exit 1 ;;
           esac
+      # Work in the sandbox image before shipping it: builder
+      # tools present, checkout copied in, full suite + mypy
+      # green inside the image as the varsity user. Issue #33
+      # attempts 3-6 stalled on environment facts (missing
+      # binaries, PATH) that only show from inside; a list audit
+      # from outside missed them all.
+      - name: Sandbox image builder smoke (tools + suite inside)
+        if: matrix.target == 'sandbox'
+        run: |
+          docker run --rm -v "$PWD:/probe:ro" varsity-sandbox:ci sh -ec '
+            for t in python3 uv git gh node npm rg jq curl ssh unzip file find diff; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
+            done
+            gh --version | head -1
+            cp -r /probe /tmp/work && cd /tmp/work
+            uv sync --frozen
+            uv run pytest -q
+            uv run mypy --strict varsity
+            git init -q . && git add -A \
+              && git -c user.name=smoke -c user.email=smoke@example.invalid \
+                   commit -qm smoke
+          '
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

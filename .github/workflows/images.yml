@@ -88,6 +88,73 @@ jobs:
               && git -c user.name=smoke -c user.email=smoke@example.invalid \
                    commit -qm smoke
           '
+      # Same proof for the runtime image's roles (receiver, task,
+      # reconcile, smoke): every module imports (the aiohttp
+      # lesson), each entrypoint refuses honestly without env,
+      # git clone/commit/push works, and the receiver binds,
+      # answers health, and rejects a bad webhook signature.
+      - name: Runtime image role smoke (inside)
+        if: matrix.target == 'runtime'
+        run: |
+          docker run --rm varsity-runtime:ci python - <<'PY'
+          import importlib, os, pkgutil, subprocess, sys, time
+          import urllib.error, urllib.request
+          import varsity
+          for m in pkgutil.iter_modules(varsity.__path__):
+              importlib.import_module(f"varsity.{m.name}")
+          assert open("/app/ponytail.md").read().startswith("# Ponytail")
+          for argv, env in [
+              (["-m", "varsity.receiver"], {}),
+              (["-m", "varsity.task"], {}),
+              (["-m", "varsity.task"], {"VARSITY_TASK_MODE": "smoke"}),
+              (["-m", "varsity.task"], {"VARSITY_TASK_MODE": "reconcile"}),
+          ]:
+              r = subprocess.run([sys.executable, *argv], env={**os.environ, **env},
+                                 capture_output=True, text=True, timeout=60)
+              assert r.returncode == 2, (argv, env, r.returncode, r.stderr)
+              assert "missing required environment" in r.stderr, r.stderr
+          subprocess.run("git init -q --bare /tmp/b.git && git clone -q /tmp/b.git /tmp/c"
+                         " && cd /tmp/c && echo x > f && git add f"
+                         " && git -c user.name=s -c user.email=s@e.invalid commit -qm x"
+                         " && git push -q origin HEAD:main", shell=True, check=True)
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          pem = key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()).decode()
+          env = {**os.environ, "VARSITY_GITHUB_APP_ID": "1",
+                 "VARSITY_GITHUB_INSTALLATION_ID": "2",
+                 "VARSITY_GITHUB_APP_PRIVATE_KEY": pem,
+                 "VARSITY_WEBHOOK_SECRET": "smoke",
+                 "VARSITY_SPEND_TABLE_URL": "https://example.table.core.windows.net/T",
+                 "VARSITY_TASK_JOB_NAME": "t", "VARSITY_SANDBOX_JOB_NAME": "s",
+                 "VARSITY_AZURE_SUBSCRIPTION_ID": "sub",
+                 "VARSITY_AZURE_RESOURCE_GROUP": "rg", "AZURE_CLIENT_ID": "cid",
+                 "VARSITY_RECEIVER_PORT": "18080"}
+          proc = subprocess.Popen([sys.executable, "-m", "varsity.receiver"], env=env)
+          try:
+              for _ in range(60):
+                  try:
+                      r = urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=2)
+                      assert r.status == 200 and b'"ok"' in r.read()
+                      break
+                  except Exception:
+                      time.sleep(1)
+              else:
+                  raise AssertionError("receiver never answered health")
+              req = urllib.request.Request("http://127.0.0.1:18080/", data=b"{}",
+                  headers={"X-Hub-Signature-256": "sha256=00",
+                           "X-GitHub-Event": "issues", "X-GitHub-Delivery": "d"})
+              try:
+                  urllib.request.urlopen(req, timeout=5)
+                  raise AssertionError("bad signature accepted")
+              except urllib.error.HTTPError as e:
+                  assert e.code == 403, e.code
+          finally:
+              proc.terminate()
+          print("runtime role smoke ok")
+          PY
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

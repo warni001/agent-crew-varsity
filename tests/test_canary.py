@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import varsity.canary as canary
 from varsity.canary import run_canary
 from varsity.github import PullRequest
 
@@ -92,7 +93,12 @@ class FakeSession:
         self.closed = True
 
 
-async def test_canary_proves_and_cleans_up() -> None:
+async def test_canary_proves_and_cleans_up(monkeypatch: Any) -> None:
+    async def fake_workflow(backend: Any, cid: str, filename: str) -> str:
+        await backend.write_bytes(f"/workspace/{filename}", b"varsity canary test123 v2\n")
+        return "summary"
+
+    monkeypatch.setattr(canary, "_builder_workflow", fake_workflow)
     github, workspace, session = FakeGitHub(), FakeWorkspace(), FakeSession()
 
     async def ws_factory(admission: Any) -> Any:

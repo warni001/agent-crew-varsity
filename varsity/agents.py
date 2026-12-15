@@ -14,7 +14,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from pydantic_ai import Agent
@@ -198,6 +198,29 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
     }
 
 
+def build_builder_agent(
+    model: Model,
+    *,
+    gate: SpendGate | None = None,
+    settings: OpenAIResponsesModelSettings | None = None,
+) -> Agent[AdmissionDeps, BuildReport]:
+    """The builder exactly as the pipeline runs it; canary swaps only the model."""
+    capabilities: list[Any] = []
+    if gate is not None:
+        capabilities.append(gate.capability())
+    # No working_dir: Coder requires the run workspace, which the
+    # pipeline always sets to the remote sandbox.
+    capabilities.append(Coder(sub_agents=False, max_image_side=None))
+    return Agent(
+        model,
+        deps_type=AdmissionDeps,
+        output_type=BuildReport,
+        instructions=_BUILDER.format(ponytail=load_ponytail_text()),
+        model_settings=settings,
+        capabilities=capabilities,
+    )
+
+
 def build_role_agents(
     gate: SpendGate,
     config: AgentConfig,
@@ -230,18 +253,8 @@ def build_role_agents(
             model_settings=settings(Role.PLANNER),
             capabilities=[gate.capability()],
         ),
-        builder=Agent(
-            resolved[Role.BUILDER],
-            deps_type=AdmissionDeps,
-            output_type=BuildReport,
-            instructions=_BUILDER.format(ponytail=ponytail),
-            model_settings=settings(Role.BUILDER),
-            capabilities=[
-                gate.capability(),
-                # No working_dir: Coder requires the run workspace,
-                # which the pipeline always sets to the remote sandbox.
-                Coder(sub_agents=False, max_image_side=None),
-            ],
+        builder=build_builder_agent(
+            resolved[Role.BUILDER], gate=gate, settings=settings(Role.BUILDER)
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

@@ -15,13 +15,20 @@ must stay a clean, fast signal with no GitHub writes.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
-from typing import Protocol
+from collections.abc import AsyncIterator
+from typing import Any, Protocol
+
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+from varsity.agents import build_builder_agent
 
 from varsity.failures import redact
 from varsity.github import PullRequest
-from varsity.models import Admission
+from varsity.models import Admission, AdmissionDeps, Role
 from varsity.pipeline import GitWorkspace, SandboxFactory, WorkspaceFactory
 
 _LOG = logging.getLogger("varsity.canary")
@@ -81,26 +88,9 @@ async def run_canary(
         session = await sandbox_factory(workspace.root, admission)
         try:
             backend = session.backend
-            _stage("sandbox_edit", f"file={filename}")
-            await backend.write_bytes(
-                f"/workspace/{filename}",
-                f"varsity canary {cid}\n".encode(),
-            )
-            check = await backend.run(
-                [
-                    "sh",
-                    "-c",
-                    "command -v git rg gh node python3 && "
-                    f"cat {filename}",
-                ],
-                shell=False,
-                timeout=120.0,
-            )
-            if check.exit_code != 0 or cid not in check.stdout:
-                raise RuntimeError(
-                    f"sandbox shell check exit={check.exit_code} "
-                    f"out={redact(check.stdout + check.stderr)}"
-                )
+            _stage("builder_workflow", f"file={filename}")
+            summary = await _builder_workflow(backend, cid, filename)
+            _stage("builder_summary", redact(summary[:500]))
             _stage("sandbox_export")
             archive = await session.export_tree()
         finally:
@@ -181,3 +171,115 @@ async def _cleanup(
             print(f"varsity canary: workspace close FAILED: {redact(repr(exc))}")
     print(f"varsity canary: {'healthy (ok)' if ok else 'FAILED'}", flush=True)
     return 0 if ok else 1
+
+async def _builder_workflow(backend: Any, cid: str, filename: str) -> str:
+    """Drive the real builder agent (Coder tools) with a scripted model.
+
+    Every builder tool through the deployed sandbox, in builder order:
+    orient (list/read AGENTS+ponytail), grep, write, edit, read back,
+    shell rg/git/pytest/mypy. Each tool return is checked before the
+    next step is issued; a failure raises with the step named. No
+    model spend: FunctionModel is local and deterministic.
+    """
+    steps: list[tuple[str, dict[str, Any], str]] = [
+        ("list_files", {"path": "."}, "AGENTS.md"),
+        ("read_file", {"path": "AGENTS.md"}, "ponytail"),
+        ("read_file", {"path": "ponytail.md"}, "Ponytail"),
+        ("grep", {"pattern": "Ponytail", "path": "ponytail.md"}, "ponytail.md"),
+        (
+            "write_file",
+            {"path": filename, "content": f"varsity canary {cid} v1\n"},
+            filename,
+        ),
+        (
+            "edit_file",
+            {"path": filename, "old_text": "v1", "new_text": "v2"},
+            filename,
+        ),
+        ("read_file", {"path": filename}, f"varsity canary {cid} v2"),
+        ("shell", {"command": f"rg -n 'canary {cid} v2' {filename}"}, "v2"),
+        ("shell", {"command": "git status --short"}, filename),
+        (
+            "shell",
+            {"command": f"git diff --no-index /dev/null {filename} || true"},
+            "v2",
+        ),
+        ("shell", {"command": "uv run pytest -q", "timeout": 270}, "passed"),
+        ("shell", {"command": "uv run mypy --strict varsity", "timeout": 270}, "Success"),
+    ]
+    index = 0
+
+    async def scripted(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        nonlocal index
+        if index > 0:
+            name, _args, expect = steps[index - 1]
+            returns = [
+                str(part.content)
+                for message in messages
+                for part in getattr(message, "parts", [])
+                if isinstance(part, ToolReturnPart)
+            ]
+            last = returns[-1] if returns else ""
+            if expect not in last or "exit code: 2" in last or "Exit code: 2" in last:
+                raise RuntimeError(
+                    f"builder tool {name} failed: expected {expect!r} in "
+                    f"{redact(last[-2000:])}"
+                )
+            _stage(f"builder_tool_ok:{name}")
+        if index >= len(steps):
+            tool = info.output_tools[0]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool.name,
+                        {
+                            "summary": (
+                                f"Canary builder workflow {cid}: orient, grep, "
+                                "write/edit/read, shell rg/git/pytest/mypy all "
+                                "through deployed sandbox tools.\n\n"
+                                "Not checked: live model judgement. "
+                                "Risk: scripted steps only."
+                            )
+                        },
+                    )
+                ],
+                model_name="canary-scripted",
+            )
+        name, args, _expect = steps[index]
+        index += 1
+        available = {tool.name for tool in info.function_tools}
+        if name not in available:
+            raise RuntimeError(f"builder tool {name} not registered: {sorted(available)}")
+        return ModelResponse(
+            parts=[ToolCallPart(name, args)], model_name="canary-scripted"
+        )
+
+    async def scripted_stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        response = await scripted(messages, info)
+        part = response.parts[0]
+        assert isinstance(part, ToolCallPart)
+        yield {
+            0: DeltaToolCall(
+                name=part.tool_name,
+                json_args=json.dumps(part.args),
+            )
+        }
+
+    agent = build_builder_agent(
+        FunctionModel(
+            scripted, stream_function=scripted_stream, model_name="canary-scripted"
+        )
+    )
+    result = await agent.run(
+        f"Canary builder workflow {cid}: implement only {filename}.",
+        deps=AdmissionDeps(admission_id=f"canary-{cid}", role=Role.BUILDER),
+        workspace=backend,
+        timeout=900,
+    )
+    if index != len(steps):
+        raise RuntimeError(f"builder workflow stopped at step {index}/{len(steps)}")
+    return result.output.summary

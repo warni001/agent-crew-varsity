@@ -75,6 +75,7 @@ RUN apt-get update \
     && apt-get update \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /workspace && chown varsity:varsity /workspace
 USER varsity
 
 # shortcut: toolchain is this repo's locked dev group plus the

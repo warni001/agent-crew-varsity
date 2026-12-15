@@ -239,6 +239,144 @@ def test_sandbox_spec_factory_from_task_env_with_secrets() -> None:
         assert leaked not in spec.env
 
 
+def test_operator_dispatch_auth_and_validation() -> None:
+    """Issue #7 routes: bad HMAC 403, malformed cancel 400, no calls made."""
+    import hashlib
+    import hmac
+    import json
+    from http import HTTPStatus
+
+    from varsity.admission import OperatorCancelResult, OperatorGlobalStopResult
+    from varsity.entrypoints import _operator_dispatch
+
+    calls: list[str] = []
+
+    async def cancel(admission_id: str) -> OperatorCancelResult:
+        calls.append(admission_id)
+        raise AssertionError("must not be called")
+
+    async def global_stop() -> OperatorGlobalStopResult:
+        raise AssertionError("must not be called")
+
+    body = json.dumps({"admission_id": "adm-1"}).encode()
+    status, _payload = _operator_dispatch(
+        "/cancel",
+        body,
+        secret="s3cret",
+        signature="sha256=deadbeef",
+        cancel=cancel,
+        global_stop=global_stop,
+    )
+    assert status is HTTPStatus.FORBIDDEN
+
+    def sign(raw: bytes) -> str:
+        return "sha256=" + hmac.digest(b"s3cret", raw, hashlib.sha256).hex()
+
+    for bad in (b"not json", b"{}", b'{"admission_id": ""}', b'{"admission_id": 7}'):
+        status, _payload = _operator_dispatch(
+            "/cancel",
+            bad,
+            secret="s3cret",
+            signature=sign(bad),
+            cancel=cancel,
+            global_stop=global_stop,
+        )
+        assert status is HTTPStatus.BAD_REQUEST
+    assert calls == []
+
+
+def test_operator_dispatch_cancel_and_global_stop_status() -> None:
+    """200 terminal, 202 kill intent durable but not yet terminal."""
+    import hashlib
+    import hmac
+    import json
+    from http import HTTPStatus
+
+    from varsity.admission import OperatorCancelResult, OperatorGlobalStopResult
+    from varsity.entrypoints import _operator_dispatch
+    from varsity.fence import CancelOutcome, FenceState
+
+    def sign(raw: bytes) -> str:
+        return "sha256=" + hmac.digest(b"s3cret", raw, hashlib.sha256).hex()
+
+    async def cancel(admission_id: str) -> OperatorCancelResult:
+        return OperatorCancelResult(
+            admission_id=admission_id,
+            fence_state="cancel_requested",
+            terminal=False,
+            execution_stopped=True,
+        )
+
+    async def global_stop() -> OperatorGlobalStopResult:
+        return OperatorGlobalStopResult(
+            outcomes=(
+                CancelOutcome(
+                    admission_id="adm-1", state=FenceState.DISARMED_VERIFIED
+                ),
+            ),
+            executions_stopped=1,
+        )
+
+    body = json.dumps({"admission_id": "adm-1"}).encode()
+    status, payload = _operator_dispatch(
+        "/cancel",
+        body,
+        secret="s3cret",
+        signature=sign(body),
+        cancel=cancel,
+        global_stop=global_stop,
+    )
+    assert status is HTTPStatus.ACCEPTED
+    assert payload["fence_state"] == "cancel_requested"
+    assert payload["terminal"] is False
+    assert payload["execution_stopped"] is True
+
+    body = b"{}"
+    status, payload = _operator_dispatch(
+        "/global-stop",
+        body,
+        secret="s3cret",
+        signature=sign(body),
+        cancel=cancel,
+        global_stop=global_stop,
+    )
+    assert status is HTTPStatus.OK
+    assert payload["terminal"] is True
+    assert payload["outcomes"] == [
+        {
+            "admission_id": "adm-1",
+            "fence_state": "disarmed_verified",
+            "terminal": True,
+        }
+    ]
+    assert payload["executions_stopped"] == 1
+
+
+def test_bicep_scheduled_reconcile_job_shape() -> None:
+    """Issue #7: reconcile must not depend on the scale-to-zero receiver.
+
+    Shape check only -- no bicep compiler on this machine; the owner
+    deploy is the live validation.
+    """
+    from pathlib import Path
+
+    bicep = (
+        Path(__file__).resolve().parent.parent / "infra" / "main.bicep"
+    ).read_text()
+    assert "param reconcileCron string = '*/5 * * * *'" in bicep
+    block = bicep.split("resource reconcileJob", 1)[1].split(
+        "// Builder sandbox job", 1
+    )[0]
+    assert "triggerType: 'Schedule'" in block
+    assert "cronExpression: reconcileCron" in block
+    assert "value: 'reconcile'" in block
+    assert "VARSITY_GITHUB_APP_PRIVATE_KEY" in block
+    # Task identity, no webhook secret: reconcile never authenticates
+    # deliveries, so it must not gain that credential.
+    assert "taskIdentity.id" in block
+    assert "webhook" not in block.lower()
+
+
 def test_receiver_gate_wires_durable_flag_and_configured_knobs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

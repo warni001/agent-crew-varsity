@@ -44,7 +44,7 @@ from varsity.control import (
     generation_digest,
     validate_outcome_payload,
 )
-from varsity.fence import AdmissionRefusedError, KillFence
+from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import Issue
 from varsity.isolation import SandboxSpec, validate_sandbox_spec
@@ -54,6 +54,9 @@ from varsity.settlement import SettlementService
 __all__ = [
     "AdmissionContext",
     "ArmJobClient",
+    "ExecutionStopper",
+    "OperatorCancelResult",
+    "OperatorGlobalStopResult",
     "ReceiverService",
     "ReconcileSummary",
     "Reconciler",
@@ -160,6 +163,34 @@ class TaskStarter(Protocol):
         ...
 
 
+class ExecutionStopper(Protocol):
+    async def stop_execution(self, job_name: str, execution_id: str) -> None:
+        """Terminate one running job execution (ARM Jobs stop)."""
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class OperatorCancelResult:
+    admission_id: str
+    fence_state: str
+    terminal: bool
+    execution_stopped: bool
+    stop_error: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class OperatorGlobalStopResult:
+    outcomes: tuple[CancelOutcome, ...]
+    executions_stopped: int
+    stop_errors: tuple[str, ...] = ()
+
+    @property
+    def terminal(self) -> bool:
+        return all(outcome.terminal for outcome in self.outcomes) and not (
+            self.stop_errors
+        )
+
+
 class ReceiverService:
     """Webhook admission + pending-start driving. Fake-tested offline."""
 
@@ -173,6 +204,8 @@ class ReceiverService:
         gate: SpendGate,
         repo: str,
         webhook_secret: str,
+        stopper: ExecutionStopper | None = None,
+        task_job_name: str = "",
         id_factory: Callable[[], str] | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -183,6 +216,8 @@ class ReceiverService:
         self._gate = gate
         self._repo = repo
         self._secret = webhook_secret
+        self._stopper = stopper
+        self._task_job_name = task_job_name
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -231,6 +266,85 @@ class ReceiverService:
         return await self.admit_issue(
             issue, delivery_id=delivery_id, trigger=payload.action
         )
+
+    # -- operator kill path (issue #7) -----------------------------------
+    # Authentication is the receiver route's HMAC check; these methods
+    # assume an authenticated operator. Order matters: fence intent
+    # and disarm first (the irreversible merge is the hazard), job
+    # stop second (spend). A nonterminal fence outcome means the PR
+    # may still be armed; reconcile keeps driving it and the result
+    # says so instead of reporting "cancelled".
+
+    async def cancel_admission(self, admission_id: str) -> OperatorCancelResult:
+        """Cancel one admission: disarm its PR, refuse/stop its task."""
+        outcome = await self._fence.request_cancel(admission_id)
+        stopped, error = await self._stop_admission(
+            admission_id, reason="operator cancel"
+        )
+        return OperatorCancelResult(
+            admission_id=admission_id,
+            fence_state=outcome.state.value,
+            terminal=outcome.terminal,
+            execution_stopped=stopped,
+            stop_error=error,
+        )
+
+    async def global_stop(self) -> OperatorGlobalStopResult:
+        """Global stop: fence disarms everything, then tasks stop."""
+        outcomes = await self._fence.request_global_stop()
+        stopped = 0
+        errors: list[str] = []
+        for admission in await self._journal.list_admissions():
+            was_stopped, error = await self._stop_admission(
+                admission.admission_id, reason="global stop"
+            )
+            stopped += 1 if was_stopped else 0
+            if error is not None:
+                errors.append(f"{admission.admission_id}: {error}")
+        return OperatorGlobalStopResult(
+            outcomes=tuple(outcomes),
+            executions_stopped=stopped,
+            stop_errors=tuple(errors),
+        )
+
+    async def _stop_admission(
+        self, admission_id: str, *, reason: str
+    ) -> tuple[bool, str | None]:
+        """Refuse a not-yet-started admission; stop a running execution.
+
+        shortcut: a STARTING admission whose ARM start is still in
+        flight has no execution name yet, so there is nothing to
+        stop; the fence already blocks its arm, and repeating the
+        cancel once the execution is journaled stops the spend.
+        Upgrade to ARM execution listing if that window ever matters.
+        Sandbox executions are not journaled, so a hard-stopped task's
+        sandbox runs to its replica timeout; it holds no secrets.
+        """
+        admission = await self._journal.get_admission(admission_id)
+        if admission is None:
+            return False, None
+        if admission.status in (
+            AdmissionStatus.PENDING_FENCE,
+            AdmissionStatus.ADMITTED,
+            AdmissionStatus.START_FAILED,
+        ):
+            await self._refuse(admission_id, reason)
+            return False, None
+        if admission.status not in (
+            AdmissionStatus.STARTING,
+            AdmissionStatus.RUNNING,
+        ) or not admission.execution_id:
+            return False, None
+        if self._stopper is None or not self._task_job_name:
+            return False, "execution stopper not configured"
+        try:
+            await self._stopper.stop_execution(
+                self._task_job_name, admission.execution_id
+            )
+        except Exception as exc:
+            _LOG.exception("could not stop execution for %s", admission_id)
+            return False, f"{type(exc).__name__}: {exc}"
+        return True, None
 
     async def admit_issue(
         self, issue: Issue, *, delivery_id: str, trigger: str
@@ -402,7 +516,16 @@ class ReceiverService:
                 return "pending_unstall"
             if "stalled" in issue.labels:
                 return "pending_unstall"
-        if admission.status is AdmissionStatus.PENDING_FENCE:
+        if admission.status in (
+            AdmissionStatus.PENDING_FENCE,
+            AdmissionStatus.ADMITTED,
+            AdmissionStatus.START_FAILED,
+        ):
+            # Fence is re-checked on every pre-start drive, not only
+            # the first: an operator cancel or global stop landing
+            # after admission must refuse the start, not merely the
+            # eventual arm (issue #7). admit() is idempotent for an
+            # ACTIVE record and refuses a cancelled/stopped one.
             try:
                 await self._fence.admit(admission.admission_id)
             except AdmissionRefusedError as exc:
@@ -411,6 +534,7 @@ class ReceiverService:
             except Exception:
                 _LOG.exception("admission %s fence check failed", admission.admission_id)
                 return "pending_fence"
+        if admission.status is AdmissionStatus.PENDING_FENCE:
             moved = await self._journal.transition_admission(
                 admission.admission_id,
                 lambda current: current.status is AdmissionStatus.PENDING_FENCE,

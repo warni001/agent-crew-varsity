@@ -28,7 +28,10 @@ Design invariants:
 5. **Admission stops first.** A cancelled admission (or the global
    stop row) refuses new admissions and refuses to arm. The arm path
    re-checks after arming, so a cancel that lands mid-arm is caught
-   by the armer itself, and by the reconciler regardless.
+   by the armer itself, and by the reconciler regardless. A global
+   stop also cancels every existing admission, disarming ARMING/
+   ARMED PRs; reconcile under a global stop finishes any of that a
+   dead stop driver left behind.
 
 The irreducible race, stated plainly: once auto-merge is armed, if
 merge requirements complete before the disarm reaches GitHub, GitHub
@@ -48,6 +51,7 @@ cannot silently overwrite each other. ``InMemoryFenceStore`` carries
 the same CAS semantics for offline tests.
 """
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -72,6 +76,8 @@ __all__ = [
 
 GLOBAL_STOP_ID = "__global_stop__"
 PARTITION_KEY = "fence"
+
+_LOG = logging.getLogger(__name__)
 
 
 class FenceState(StrEnum):
@@ -414,8 +420,22 @@ class KillFence:
             record = await self._force_state(record, FenceState.CANCEL_REQUESTED)
         return await self._drive_to_terminal(admission_id, attempts=attempts)
 
-    async def request_global_stop(self) -> None:
-        """Stop all new admissions and arms; existing cancels still drive."""
+    async def request_global_stop(
+        self, *, attempts: int = 3
+    ) -> list[CancelOutcome]:
+        """Stop everything: refuse new admissions/arms, disarm existing.
+
+        The stop row is written first, so no new admission or arm can
+        start while the sweep runs. Then every existing admission is
+        cancelled -- ACTIVE included, because an arm that passed its
+        stop check just before the row landed is still ACTIVE until
+        its ARMING transition, and cancelling it makes that
+        transition refuse instead of arming. ARMING/ARMED records are
+        disarmed and verified; DISARMED_VERIFIED records with a PR
+        are re-audited for a late arm. One record's GitHub failure
+        does not block the rest: its outcome stays nonterminal and
+        reconcile keeps driving it.
+        """
         existing = await self._store.get(GLOBAL_STOP_ID)
         if existing is None:
             try:
@@ -424,12 +444,26 @@ class KillFence:
                         admission_id=GLOBAL_STOP_ID, state=FenceState.CANCEL_REQUESTED
                     )
                 )
-                return
             except VersionConflictError:
                 existing = await self._store.get(GLOBAL_STOP_ID)
                 assert existing is not None
-        if existing.state is not FenceState.CANCEL_REQUESTED:
+                if existing.state is not FenceState.CANCEL_REQUESTED:
+                    await self._force_state(existing, FenceState.CANCEL_REQUESTED)
+        elif existing.state is not FenceState.CANCEL_REQUESTED:
             await self._force_state(existing, FenceState.CANCEL_REQUESTED)
+        outcomes: list[CancelOutcome] = []
+        for record in await self._store.list_records():
+            if record.admission_id == GLOBAL_STOP_ID:
+                continue
+            if record.state.terminal and not (
+                record.state is FenceState.DISARMED_VERIFIED
+                and record.pr_number is not None
+            ):
+                continue
+            outcomes.append(
+                await self._cancel_quietly(record.admission_id, attempts=attempts)
+            )
+        return outcomes
 
     async def reconcile(self, *, attempts: int = 3) -> list[CancelOutcome]:
         """Drive cancels to terminal and audit supposedly-disarmed PRs.
@@ -441,23 +475,54 @@ class KillFence:
         can read "not armed" and record DISARMED_VERIFIED while the
         ship step's arm call is still in flight, after which the arm
         lands. GitHub offers no compare-and-swap between arm and
-        disarm, so the fence instead re-reads every recorded PR whose
-        admission is not ARMED; a late arm is disarmed, and if it
-        merged first the record is corrected to ALREADY_MERGED. The
-        outcome is still always disarm-or-already-merged, never silent.
+        disarm, so the fence instead re-reads every PR carrying kill
+        intent -- CANCEL_REQUESTED, or DISARMED_VERIFIED with a PR to
+        audit; a late arm is disarmed, and if it merged first the
+        record is corrected to ALREADY_MERGED. The outcome is still
+        always disarm-or-already-merged, never silent.
+
+        Under a global stop every non-terminal record carries kill
+        intent, ARMING and ARMED included: a stop driver that died
+        after writing the stop row but before disarming is finished
+        here. Without kill intent an ARMING/ARMED record is a live
+        ship, not something reconcile disarms on its own.
         """
+        stopped = await self._globally_stopped()
         outcomes: list[CancelOutcome] = []
         for record in await self._store.list_records():
             if record.admission_id == GLOBAL_STOP_ID:
                 continue
-            if record.state in (
-                FenceState.CANCEL_REQUESTED,
-                FenceState.DISARMED_VERIFIED,
-            ) and record.pr_number is not None:
+            if stopped:
+                drive = not record.state.terminal or (
+                    record.state is FenceState.DISARMED_VERIFIED
+                    and record.pr_number is not None
+                )
+            else:
+                drive = record.state is FenceState.CANCEL_REQUESTED or (
+                    record.state is FenceState.DISARMED_VERIFIED
+                    and record.pr_number is not None
+                )
+            if drive:
                 outcomes.append(
-                    await self._drive_to_terminal(record.admission_id, attempts=attempts)
+                    await self._cancel_quietly(record.admission_id, attempts=attempts)
                 )
         return outcomes
+
+    async def _cancel_quietly(
+        self, admission_id: str, *, attempts: int
+    ) -> CancelOutcome:
+        """request_cancel with per-record failure isolation for sweeps."""
+        try:
+            return await self.request_cancel(admission_id, attempts=attempts)
+        except Exception:
+            _LOG.exception("fence cancel failed for %s; reconcile retries", admission_id)
+            record = await self._store.get(admission_id)
+            state = record.state if record is not None else FenceState.CANCEL_REQUESTED
+            return CancelOutcome(admission_id=admission_id, state=state)
+
+    async def _globally_stopped(self) -> bool:
+        stop = await self._store.get(GLOBAL_STOP_ID)
+        return stop is not None and stop.state is FenceState.CANCEL_REQUESTED
 
     async def _drive_to_terminal(self, admission_id: str, *, attempts: int) -> CancelOutcome:
         for _ in range(max(attempts, 1)):
@@ -469,19 +534,49 @@ class KillFence:
                 # No ship intent was ever recorded => never armed.
                 done = await self._force_state(record, FenceState.DISARMED_VERIFIED)
                 return CancelOutcome(admission_id=admission_id, state=done.state)
-            pr = await self._github.get_pull_request(record.repo, record.pr_number)
+            repo, pr_number = record.repo, record.pr_number
+            try:
+                pr = await self._github.get_pull_request(repo, pr_number)
+            except Exception:
+                # GitHub unreachable: kill intent is already durable,
+                # so this is a nonterminal outcome, not an exception
+                # the operator path dies on before stopping the job.
+                # A DISARMED_VERIFIED audit that cannot read is
+                # unverified, so it reverts to CANCEL_REQUESTED and
+                # reconcile re-verifies instead of reporting stale
+                # terminal state.
+                _LOG.exception(
+                    "fence PR read failed for %s; reconcile retries", admission_id
+                )
+                if record.state is FenceState.DISARMED_VERIFIED:
+                    await self._force_state(record, FenceState.CANCEL_REQUESTED)
+                continue
             terminal = self._classify(pr)
             if terminal is not None:
                 done = await self._force_state(record, terminal)
                 return CancelOutcome(admission_id=admission_id, state=done.state)
+            if record.state is FenceState.DISARMED_VERIFIED:
+                # Late arm landed after a verified disarm and is read
+                # back armed: the stored terminal state is false.
+                # Correct it before disarming so a driver death or
+                # exhausted retries never report DISARMED_VERIFIED
+                # for a PR GitHub still has armed.
+                record = await self._force_state(record, FenceState.CANCEL_REQUESTED)
             # Open and still armed: disarm, then verify by reading.
             # The disarm call's own result is deliberately not trusted --
             # a lost response and a failed disarm look identical here.
             try:
-                await self._github.disarm_auto_merge(record.repo, record.pr_number)
+                await self._github.disarm_auto_merge(repo, pr_number)
             except Exception:
                 pass  # the verification read below decides
-            pr = await self._github.get_pull_request(record.repo, record.pr_number)
+            try:
+                pr = await self._github.get_pull_request(repo, pr_number)
+            except Exception:
+                _LOG.exception(
+                    "fence PR verify read failed for %s; reconcile retries",
+                    admission_id,
+                )
+                continue
             terminal = self._classify(pr)
             if terminal is not None:
                 done = await self._force_state(record, terminal)
@@ -501,8 +596,7 @@ class KillFence:
         return None  # open and armed: not terminal, keep driving
 
     async def _refuse_if_globally_stopped(self) -> None:
-        stop = await self._store.get(GLOBAL_STOP_ID)
-        if stop is not None and stop.state is FenceState.CANCEL_REQUESTED:
+        if await self._globally_stopped():
             raise AdmissionRefusedError("global stop is in effect")
 
     async def _transition(
@@ -543,9 +637,11 @@ class KillFence:
     async def _force_state(self, record: FenceRecord, state: FenceState) -> FenceRecord:
         """CAS transition retrying on conflict.
 
-        Terminal states never move, with one exception: a
-        DISARMED_VERIFIED record whose PR is read back merged (late
-        arm won the race) is corrected to ALREADY_MERGED. Merged is
+        Terminal states never move, with two exceptions, both a
+        DISARMED_VERIFIED record contradicted by a fresh GitHub read:
+        read back merged (late arm won the race) corrects to
+        ALREADY_MERGED, and read back still armed corrects to
+        CANCEL_REQUESTED so the disarm keeps driving. The read is
         ground truth; the earlier classification was not.
         """
         current = record
@@ -554,7 +650,8 @@ class KillFence:
                 return current
             if current.state.terminal and not (
                 current.state is FenceState.DISARMED_VERIFIED
-                and state is FenceState.ALREADY_MERGED
+                and state
+                in (FenceState.ALREADY_MERGED, FenceState.CANCEL_REQUESTED)
             ):
                 return current
             try:

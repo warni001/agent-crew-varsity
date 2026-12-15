@@ -142,11 +142,23 @@ class FakeStarter:
 
 
 @dataclass
+class FakeStopper:
+    stops: list[tuple[str, str]] = field(default_factory=list)
+    fail: bool = False
+
+    async def stop_execution(self, job_name: str, execution_id: str) -> None:
+        if self.fail:
+            raise RuntimeError("ARM unavailable")
+        self.stops.append((job_name, execution_id))
+
+
+@dataclass
 class Rig:
     journal: ControlJournal
     fence: KillFence
     github: FakeGitHub
     starter: FakeStarter
+    stopper: FakeStopper
     receiver: ReceiverService
     settlement: SettlementService
     gate: SpendGate
@@ -159,15 +171,25 @@ def _rig(
     gh = github or FakeGitHub()
     fence = KillFence(InMemoryFenceStore(), gh)
     starter = FakeStarter()
+    stopper = FakeStopper()
     gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
     receiver = ReceiverService(
-        journal, fence, gh, starter, gate=gate, repo=REPO, webhook_secret=SECRET
+        journal,
+        fence,
+        gh,
+        starter,
+        gate=gate,
+        repo=REPO,
+        webhook_secret=SECRET,
+        stopper=stopper,
+        task_job_name="ca-varsity-task",
     )
     return Rig(
         journal=journal,
         fence=fence,
         github=gh,
         starter=starter,
+        stopper=stopper,
         receiver=receiver,
         settlement=SettlementService(journal, gh),
         gate=gate,
@@ -917,3 +939,123 @@ async def test_concurrent_drives_start_exactly_one_task() -> None:
     )
     assert sorted(dispositions) == ["deferred_crew_busy", "started"]
     assert len(rig.starter.starts) == 1
+
+
+# -- operator kill path (issue #7) ---------------------------------------
+
+
+async def _seed_pending(rig: Rig, admission_id: str = "adm-2") -> AdmissionRecord:
+    admission = await rig.journal.claim_admission(
+        AdmissionRecord(
+            admission_id=admission_id,
+            repo=REPO,
+            issue_number=8,
+            delivery_id=f"d-{admission_id}",
+            generation="gen",
+            status=AdmissionStatus.ADMITTED,
+        ),
+        DeliveryRecord(
+            delivery_id=f"d-{admission_id}",
+            repo=REPO,
+            issue_number=8,
+            generation="gen",
+            disposition="admitted",
+            admission_id=admission_id,
+        ),
+        expected_issue=None,
+    )
+    await rig.fence.admit(admission_id)
+    return admission
+
+
+async def test_operator_cancel_disarms_and_stops_running_task() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    await rig.journal.update_admission_retry("adm-1", execution_id="exec-1")
+    await rig.fence.admit("adm-1")
+    await rig.fence.arm_auto_merge(
+        "adm-1", repo=REPO, pr_number=42, head_sha="abc123"
+    )
+    assert rig.github.pr_armed
+
+    result = await rig.receiver.cancel_admission("adm-1")
+
+    assert result.terminal
+    assert result.fence_state == "disarmed_verified"
+    assert result.execution_stopped
+    assert result.stop_error is None
+    assert rig.stopper.stops == [("ca-varsity-task", "exec-1")]
+    assert not rig.github.pr_armed
+
+
+async def test_operator_cancel_pending_admission_refuses_start() -> None:
+    rig = _rig()
+    pending = await _seed_pending(rig)
+
+    result = await rig.receiver.cancel_admission("adm-2")
+
+    assert result.terminal
+    assert not result.execution_stopped
+    admission = await rig.journal.get_admission("adm-2")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.REFUSED
+    assert await rig.receiver.drive_admission(pending) == "refused"
+    assert rig.starter.starts == []
+
+
+async def test_drive_rechecks_fence_after_direct_cancel() -> None:
+    """Cancel recorded only in the fence still refuses a pending start."""
+    rig = _rig()
+    pending = await _seed_pending(rig)
+    await rig.fence.request_cancel("adm-2")
+
+    assert await rig.receiver.drive_admission(pending) == "refused"
+    assert rig.starter.starts == []
+    admission = await rig.journal.get_admission("adm-2")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.REFUSED
+
+
+async def test_operator_global_stop_disarms_refuses_and_stops() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    await rig.journal.update_admission_retry("adm-1", execution_id="exec-1")
+    await rig.fence.admit("adm-1")
+    await rig.fence.arm_auto_merge(
+        "adm-1", repo=REPO, pr_number=42, head_sha="abc123"
+    )
+    await _seed_pending(rig)
+
+    result = await rig.receiver.global_stop()
+
+    assert result.terminal
+    assert {o.admission_id for o in result.outcomes} == {"adm-1", "adm-2"}
+    assert result.executions_stopped == 1
+    assert rig.stopper.stops == [("ca-varsity-task", "exec-1")]
+    assert not rig.github.pr_armed
+    pending = await rig.journal.get_admission("adm-2")
+    assert pending is not None
+    assert pending.status is AdmissionStatus.REFUSED
+    await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.SETTLED
+    )
+    body, signature, delivery = _delivery()
+    refused = await rig.receiver.handle_delivery(
+        body, signature=signature, event="issues", delivery_id=delivery
+    )
+    assert refused.disposition == "refused"
+    assert rig.starter.starts == []
+
+
+async def test_operator_cancel_stop_failure_reported_not_hidden() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    await rig.journal.update_admission_retry("adm-1", execution_id="exec-1")
+    await rig.fence.admit("adm-1")
+    rig.stopper.fail = True
+
+    result = await rig.receiver.cancel_admission("adm-1")
+
+    assert result.terminal  # disarm verified even though the stop failed
+    assert not result.execution_stopped
+    assert result.stop_error is not None and "ARM unavailable" in result.stop_error

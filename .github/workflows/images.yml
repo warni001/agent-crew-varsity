@@ -311,6 +311,12 @@ jobs:
           PREVIOUS=$(az containerapp revision list -g "$RG" -n ca-varsity-receiver --query 'sort_by([?properties.active==`true`], &properties.createdTime)[-1].name' -o tsv)
           echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
           echo "Last good revision: $PREVIOUS"
+          # Rollback restores the smoke Job's sandbox digest too:
+          # capture it before the update moves it (empty if the
+          # smoke Job does not exist yet).
+          PREVIOUS_SANDBOX=$(az containerapp job show -g "$RG" -n ca-varsity-smoke --query "properties.template.containers[0].env[?name=='VARSITY_SANDBOX_IMAGE'].value | [0]" -o tsv 2>/dev/null || true)
+          echo "smoke-sandbox-image=$PREVIOUS_SANDBOX" >> "$GITHUB_OUTPUT"
+          echo "Previous smoke sandbox image: $PREVIOUS_SANDBOX"
 
       - name: Update the receiver
         env:
@@ -334,9 +340,12 @@ jobs:
           # Update every Job here so a merge alone moves
           # everything; Jobs left on the deploy.sh image are how
           # agent-crew's smoke Job tested old code (Dec 2, 2026).
-          # Task and reconcile also carry VARSITY_SANDBOX_IMAGE:
-          # the sandbox digest they launch must move with the
-          # sandbox Job's own image, or the builder runs stale.
+          # Task, reconcile, and smoke also carry
+          # VARSITY_SANDBOX_IMAGE: the sandbox digest they launch
+          # must move with the sandbox Job's own image, or the
+          # builder runs stale. Smoke was missed here and sat on
+          # ff49323 (pre-GPG-fix) until the Dec 15 canary failed
+          # on the stale sandbox refusing GPG_KEY.
           az containerapp job update -g "$RG" -n ca-varsity-task \
             --image "$IMAGE" \
             --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
@@ -351,7 +360,8 @@ jobs:
           # unverifiable instead of rolling back.
           if az containerapp job show -g "$RG" -n ca-varsity-smoke >/dev/null 2>&1; then
             az containerapp job update -g "$RG" -n ca-varsity-smoke \
-              --image "$IMAGE"
+              --image "$IMAGE" \
+              --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
           else
             echo "warning: ca-varsity-smoke does not exist yet; run infra/deploy.sh once to create it." >&2
           fi
@@ -390,4 +400,5 @@ jobs:
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
           python3 scripts/rollback_watch.py \
             --new-revision "ca-varsity-receiver--$SUFFIX" \
-            --previous-revision "${{ steps.last-good.outputs.revision }}"
+            --previous-revision "${{ steps.last-good.outputs.revision }}" \
+            --previous-sandbox-image "${{ steps.last-good.outputs.smoke-sandbox-image }}"

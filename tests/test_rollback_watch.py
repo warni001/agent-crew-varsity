@@ -58,6 +58,29 @@ def test_smoke_failure_rolls_back() -> None:
     assert verbs == ["activate", "deactivate"]
 
 
+def test_rollback_restores_smoke_sandbox_image() -> None:
+    calls: list[list[str]] = []
+    code: int = rollback_watch.watch(
+        "rg-agent-crew-varsity",
+        "ca-varsity-receiver",
+        "rev-new",
+        "rev-old",
+        watch_seconds=0,
+        poll_seconds=0,
+        runner=_runner("Failed", calls),
+        sleep=lambda _: None,
+        previous_sandbox_image="ghcr.io/example/sandbox@sha256:old",
+    )
+    assert code == rollback_watch.EXIT_ROLLED_BACK
+    updates = [cmd for cmd in calls if cmd[2:4] == ["job", "update"]]
+    assert updates == [[
+        "az", "containerapp", "job", "update",
+        "-g", "rg-agent-crew-varsity", "-n", "ca-varsity-smoke",
+        "--set-env-vars",
+        "VARSITY_SANDBOX_IMAGE=ghcr.io/example/sandbox@sha256:old",
+    ]]
+
+
 def test_unverifiable_never_rolls_back() -> None:
     calls: list[list[str]] = []
 

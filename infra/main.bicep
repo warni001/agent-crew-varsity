@@ -125,6 +125,7 @@ var receiverAppName = 'ca-${baseName}-receiver'
 var taskJobName = 'ca-${baseName}-task'
 var sandboxJobName = 'ca-${baseName}-sandbox'
 var reconcileJobName = 'ca-${baseName}-reconcile'
+var smokeJobName = 'ca-${baseName}-smoke'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
 var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
@@ -751,6 +752,92 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
+// Smoke job: manual only, started by the deploy rollback watch
+// after an image update (agent-crew's ca-agent-crew-smoke model).
+// Same image, identity, secrets, and env as the task job;
+// VARSITY_TASK_MODE=smoke selects varsity.smoke: one small model
+// call through the role wiring, a Table probe, and a $0 spend
+// accrual read-back. Clean signal: no admission, no issue writes,
+// nothing a real task can satisfy or fail.
+resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: smokeJobName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${taskIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaRetryLimit: 0
+      // Cost bound per smoke, not a tuned limit: one model call
+      // plus a few Table calls; 600s caps a hung execution.
+      replicaTimeout: 600
+      secrets: [
+        {
+          name: 'githubapppem'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
+          identity: taskIdentity.id
+        }
+        {
+          name: 'appinsights'
+          value: appInsights.properties.ConnectionString
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'task'
+          image: containerImage
+          command: [
+            'python'
+            '-m'
+            'varsity.task'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: concat(sharedEnv, [
+            {
+              name: 'VARSITY_GITHUB_APP_PRIVATE_KEY'
+              secretRef: 'githubapppem'
+            }
+            {
+              name: 'VARSITY_MAILBOX_BLOB_URL'
+              value: mailboxStorage.properties.primaryEndpoints.blob
+            }
+            {
+              name: 'VARSITY_MAILBOX_CONTAINER'
+              value: mailboxContainerName
+            }
+            {
+              name: 'VARSITY_SANDBOX_IMAGE'
+              value: sandboxImage
+            }
+            {
+              name: 'AZURE_CLIENT_ID'
+              value: taskIdentity.properties.clientId
+            }
+            {
+              name: 'VARSITY_TASK_MODE'
+              value: 'smoke'
+            }
+          ])
+        }
+      ]
+    }
+  }
+}
+
 // Builder sandbox job: manual only, NO identity, NO secrets, NO
 // env. The task job supplies a pinned image and per-execution
 // inputs at start time; nothing here can reach the vault, the
@@ -962,6 +1049,7 @@ output receiverUrl string = 'https://${receiverApp.properties.configuration.ingr
 output taskJobName string = taskJob.name
 output sandboxJobName string = sandboxJob.name
 output reconcileJobName string = reconcileJob.name
+output smokeJobName string = smokeJob.name
 output storageAccountName string = storage.name
 output spendTableName string = spendTableName
 output spendTableUrl string = spendTableUrl

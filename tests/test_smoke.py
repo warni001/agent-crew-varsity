@@ -1,0 +1,96 @@
+"""Smoke job + operator flag-clear (deploy machine, agent-crew model)."""
+
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+
+from test_table_store import FakeTable
+
+from varsity.operator import clear_unresolved, main as operator_main
+from varsity.smoke import run_smoke
+from varsity.store import AzureTableUnresolvedRequestStore, UnresolvedRequest
+
+ENV = {"FOUNDRY_ENDPOINT": "https://foundry.example.cognitiveservices.azure.com/"}
+
+
+async def _ok(_env: Mapping[str, str]) -> str:
+    return "OK"
+
+
+async def test_smoke_healthy_probes_table_accrual_and_model() -> None:
+    table = FakeTable()
+    assert await run_smoke(ENV, table_client=table, model_call=_ok) == 0
+    # Probe entity cleaned up; $0 accrual counter remains as evidence.
+    assert not any(k.startswith("smoke-") for k in table.entities)
+    assert any(k.startswith("counter-") for k in table.entities)
+
+
+async def test_smoke_429_is_healthy_other_failure_is_loud() -> None:
+    class Throttled(Exception):
+        status_code = 429
+
+    async def throttled(_env: Mapping[str, str]) -> str:
+        raise Throttled
+
+    async def broken(_env: Mapping[str, str]) -> str:
+        raise RuntimeError("404 ModelNotFound")
+
+    assert await run_smoke(ENV, table_client=FakeTable(), model_call=throttled) == 0
+    assert await run_smoke(ENV, table_client=FakeTable(), model_call=broken) == 1
+
+
+async def _flagged_table() -> FakeTable:
+    table = FakeTable()
+    store = AzureTableUnresolvedRequestStore(table)
+    assert await store.mark(
+        UnresolvedRequest(
+            request_id="req-1",
+            admission_id="adm-1",
+            role="planner",
+            created_at=datetime.now(UTC),
+        )
+    )
+    return table
+
+
+async def test_operator_clear_refuses_without_yes_and_note() -> None:
+    table = await _flagged_table()
+    assert await clear_unresolved(table, note="", confirmed=False) == 2
+    assert await clear_unresolved(table, note="reconciled", confirmed=False) == 2
+    assert await clear_unresolved(table, note="", confirmed=True) == 2
+    # Flag still standing after every refusal.
+    assert await AzureTableUnresolvedRequestStore(table).current() is not None
+
+
+async def test_operator_clear_with_yes_and_note_writes_audit() -> None:
+    table = await _flagged_table()
+    code = await clear_unresolved(
+        table, note="404, no usage billed", confirmed=True
+    )
+    assert code == 0
+    assert await AzureTableUnresolvedRequestStore(table).current() is None
+    audits = [
+        props
+        for props, _etag in table.entities.values()
+        if props.get("PartitionKey") == "spend-unresolved-clear"
+    ]
+    assert len(audits) == 1
+    assert audits[0]["note"] == "404, no usage billed"
+    assert audits[0]["request_id"] == "req-1"
+
+
+def test_operator_main_requires_table_url() -> None:
+    assert operator_main(["clear-unresolved"], environ={}) == 2
+
+
+def test_bicep_smoke_job_shape() -> None:
+    bicep = (Path(__file__).resolve().parent.parent / "infra" / "main.bicep").read_text()
+    block = bicep.split("resource smokeJob", 1)[1].split(
+        "// Builder sandbox job", 1
+    )[0]
+    assert "triggerType: 'Manual'" in block
+    assert "value: 'smoke'" in block
+    assert "image: containerImage" in block
+    assert "taskIdentity.id" in block
+    assert "webhook" not in block.lower()
+    assert "output smokeJobName string = smokeJob.name" in bicep

@@ -284,6 +284,7 @@ def _outcome(status: str = "merged") -> dict[str, Any]:
         "head_sha": "abc123",
         "tree_sha": "tree123",
         "tested_tree_sha": "tree123",
+        "tested_fingerprint": "f" * 64,
         "cost_by_role": {"planner": "0.4226", "builder": "0.5569"},
         "cost_unknown": False,
         "total_cost_usd": "0.9795",

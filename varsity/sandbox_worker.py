@@ -21,6 +21,7 @@ boundary, not this code.
 
 import base64
 import binascii
+import hashlib
 import io
 import logging
 import os
@@ -498,6 +499,69 @@ def _archive_symlink_is_safe(root: Path, path: Path) -> bool:
         return False
     root = root.resolve()
     return resolved == root or root in resolved.parents
+
+
+def tree_fingerprint(root: Path) -> str:
+    """Fingerprint the exact tree at ``root`` (issue #9).
+
+    Old-crew convention (``crew/tools.py`` candidate fingerprint):
+    every file's path, git mode, and content hash, sorted, hashed
+    together. ``.git`` and the archive skip dirs are excluded --
+    neither is part of the shipped tree -- but protected files
+    (``.env*``, ``secrets``, secret filenames) are *included*: the
+    checkout archive drops them, so a candidate carrying one
+    fingerprints differently from the materialized sandbox tree
+    and the test gate refuses instead of asserting proof it never
+    measured. Empty directories carry no content and are ignored,
+    as git ignores them.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if any(part in _ARCHIVE_SKIP_DIRS or part == ".git" for part in rel.parts):
+            continue
+        if path.is_symlink():
+            mode, blob = "120000", os.readlink(path).encode()
+        elif path.is_file():
+            mode = "100755" if os.access(path, os.X_OK) else "100644"
+            blob = path.read_bytes()
+        elif path.is_dir():
+            continue
+        else:
+            raise ValueError(f"cannot fingerprint special file: {rel.as_posix()}")
+        entry = f"{rel.as_posix()}\0{mode} {hashlib.sha256(blob).hexdigest()}\n"
+        digest.update(entry.encode())
+    return digest.hexdigest()
+
+
+# The same fingerprint as a standalone stdlib script, run by the
+# pipeline inside the test sandbox to measure the materialized tree
+# before the suite runs. Pipeline-supplied code, never candidate
+# code: importing the candidate's own module to vouch for itself
+# would rebuild the tautology issue #9 removes. A test pins this
+# script's output to tree_fingerprint on the same tree.
+FINGERPRINT_SCRIPT = """
+import hashlib, os, pathlib, sys
+root = pathlib.Path.cwd()
+skip = {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".git"}
+digest = hashlib.sha256()
+for path in sorted(root.rglob("*")):
+    rel = path.relative_to(root)
+    if any(part in skip for part in rel.parts):
+        continue
+    if path.is_symlink():
+        mode, blob = "120000", os.readlink(path).encode()
+    elif path.is_file():
+        mode = "100755" if os.access(path, os.X_OK) else "100644"
+        blob = path.read_bytes()
+    elif path.is_dir():
+        continue
+    else:
+        sys.exit(f"cannot fingerprint special file: {rel.as_posix()}")
+    entry = f"{rel.as_posix()}\\0{mode} {hashlib.sha256(blob).hexdigest()}\\n"
+    digest.update(entry.encode())
+print(digest.hexdigest())
+"""
 
 
 def make_checkout_archive(checkout: Path) -> bytes:

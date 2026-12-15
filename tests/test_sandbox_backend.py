@@ -9,6 +9,8 @@ the blob hop (covered separately with fake blobs).
 import asyncio
 import io
 import os
+import subprocess
+import sys
 import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,6 +58,7 @@ from varsity.sandbox_rpc import (
     encode_response,
 )
 from varsity.sandbox_worker import (
+    FINGERPRINT_SCRIPT,
     MailboxServer,
     main as sandbox_worker_main,
     SandboxWorker,
@@ -63,6 +66,7 @@ from varsity.sandbox_worker import (
     git_config_has_credentials,
     make_checkout_archive,
     shell_env,
+    tree_fingerprint,
 )
 
 IMAGE = "example.azurecr.io/varsity-sandbox@sha256:" + "a" * 64
@@ -225,6 +229,33 @@ def test_checkout_archive_strips_credentials_and_secrets(
     assert not (dest / ".env").exists()
     assert not (dest / "secrets").exists()
     assert (dest / "src" / "app.py").exists()
+
+
+def test_tree_fingerprint_measures_materialized_tree(
+    checkout: Path, tmp_path: Path
+) -> None:
+    # The checkout fixture carries a tracked-style .env the archive
+    # drops: candidate and materialized fingerprints must differ,
+    # so the test gate can refuse proof it never measured (#9).
+    dest = tmp_path / "delivered"
+    extract_tree_archive(make_checkout_archive(checkout), dest)
+    assert tree_fingerprint(checkout) != tree_fingerprint(dest)
+    # The pipeline-supplied script measures the same fingerprint
+    # inside the sandbox as tree_fingerprint does locally.
+    measured = subprocess.run(
+        [sys.executable, "-c", FINGERPRINT_SCRIPT],
+        cwd=dest,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert measured.stdout.strip() == tree_fingerprint(dest)
+    # Without the filtered file, archive delivery is exact:
+    # .git/config sanitization does not move the fingerprint.
+    (checkout / ".env").unlink()
+    clean = tmp_path / "clean"
+    extract_tree_archive(make_checkout_archive(checkout), clean)
+    assert tree_fingerprint(checkout) == tree_fingerprint(clean)
 
 
 def test_extract_refuses_escaping_member(tmp_path: Path) -> None:

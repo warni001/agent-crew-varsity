@@ -62,9 +62,11 @@
 #      the GitHub App PEM from VARSITY_GITHUB_APP_PEM_FILE when
 #      set (warns and skips otherwise; the crew cannot mint
 #      installation tokens until it is stored). Secret values
-#      are never printed; every secret-touching command runs
-#      with -o none, and the PEM is uploaded with --file so its
-#      value never appears in argv or the environment.
+#      are never printed and never enter argv: every secret-
+#      touching command runs with -o none, the PEM and a newly
+#      generated webhook secret are uploaded with --file (the
+#      latter via a chmod-600 temp file, removed after), and
+#      the webhook registration sends its JSON body on stdin.
 #   6. Registers/updates the repo webhook (issues events only)
 #      pointing at the receiver's ingress FQDN, reusing the
 #      ensured secret. Best-effort: without gh or an FQDN it
@@ -234,7 +236,16 @@ ensure_webhook_secret() {
     exit 1
   elif command -v openssl >/dev/null 2>&1; then
     WEBHOOK_SECRET="$(openssl rand -hex 32)"
-    az keyvault secret set --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --value "$WEBHOOK_SECRET" -o none
+    # Protected temp file, like the PEM --file path: the secret
+    # value never enters argv (same-user ps) or the environment.
+    local _secret_file
+    _secret_file="$(mktemp)"
+    chmod 600 "$_secret_file"
+    printf '%s' "$WEBHOOK_SECRET" > "$_secret_file"
+    local _status=0
+    az keyvault secret set --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --file "$_secret_file" --encoding utf-8 -o none || _status=$?
+    rm -f "$_secret_file"
+    [ "$_status" -eq 0 ] || return "$_status"
     echo "Stored $WEBHOOK_SECRET_NAME in Key Vault $vault_name."
   else
     echo "warning: openssl not found and $WEBHOOK_SECRET_NAME is not in the vault; generate and store one by hand, then re-run." >&2
@@ -282,6 +293,35 @@ ensure_github_app_pem() {
     echo "warning: VARSITY_GITHUB_APP_PEM_FILE not set and $GITHUB_APP_PEM_SECRET_NAME is not in the vault; the crew cannot mint GitHub installation tokens until it is stored." >&2
     echo "  Create/install the App (docs/github-app-setup.md), then export VARSITY_GITHUB_APP_PEM_FILE, VARSITY_GITHUB_APP_ID and VARSITY_GITHUB_INSTALLATION_ID and re-run." >&2
   fi
+}
+
+# upsert_webhook <hook-id-or-empty> <url>: register/update the repo
+# webhook with the secret in the JSON body on stdin (gh api --input -,
+# per `gh api --help`), never in argv. python3 builds the JSON from
+# the secret on its stdin so no shell quoting can leak or corrupt it;
+# url/method/endpoint are non-secret argv.
+upsert_webhook() {
+  local hook_id="$1" webhook_url="$2" method endpoint
+  if [ -n "$hook_id" ]; then
+    method=PATCH; endpoint="repos/$GITHUB_REPO/hooks/$hook_id"
+  else
+    method=POST; endpoint="repos/$GITHUB_REPO/hooks"
+  fi
+  printf '%s' "$WEBHOOK_SECRET" | python3 -c '
+import json, sys
+secret = sys.stdin.read()
+url = sys.argv[1]
+print(json.dumps({
+    "name": "web",
+    "active": True,
+    "events": ["issues"],
+    "config": {
+        "url": url,
+        "content_type": "json",
+        "secret": secret,
+        "insecure_ssl": "0",
+    },
+}))' "$webhook_url" | gh api "$endpoint" --method "$method" --input - >/dev/null
 }
 
 # Pre-deployment ensure: the template references both secrets, so
@@ -349,18 +389,21 @@ if [ -n "$WEBHOOK_SECRET" ]; then
       echo "warning: more than one receiver webhook found ($HOOK_IDS) — not guessing; update the right one by hand." >&2
     elif [ "$HOOK_COUNT" -eq 1 ]; then
       echo "Updating existing receiver webhook $HOOK_IDS to $WEBHOOK_URL."
-      gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -F active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null \
+      upsert_webhook "$HOOK_IDS" "$WEBHOOK_URL" \
         || echo "warning: webhook update failed; check the repo hooks by hand." >&2
     else
       echo "Creating webhook for $WEBHOOK_URL."
-      gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -F active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null \
+      upsert_webhook "" "$WEBHOOK_URL" \
         || echo "warning: webhook creation failed; check the repo hooks by hand." >&2
     fi
     gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | {id, url: .config.url, active, events}' 2>/dev/null || true
   else
     echo "warning: gh unavailable; register the webhook by hand:" >&2
-    echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
-    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -F active=true -f 'events[]=issues' -f \"config[url]=https://$WEBHOOK_FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+    echo "    # Read the secret from Key Vault $WEBHOOK_SECRET_NAME into the file; do not put it in argv." >&2
+    echo "    gh api repos/$GITHUB_REPO/hooks --method POST --input webhook.json" >&2
+    echo "    # webhook.json: {\"name\":\"web\",\"active\":true,\"events\":[\"issues\"]," >&2
+    echo "    #  \"config\":{\"url\":\"https://$WEBHOOK_FQDN/\",\"content_type\":\"json\"," >&2
+    echo "    #  \"secret\":\"<from Key Vault $WEBHOOK_SECRET_NAME>\",\"insecure_ssl\":\"0\"}}" >&2
   fi
   unset WEBHOOK_SECRET
 fi

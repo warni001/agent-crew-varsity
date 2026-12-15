@@ -1,8 +1,8 @@
-# Sandbox remote workspace backend (Phase 2, wave 1 slice D)
+# Sandbox remote workspace backend
 
-Offline-built, fake-tested. No live Azure/GitHub/model calls made;
-egress and live ACA behavior remain flagged for verification
-before the first real task (spike #3 residual risks).
+Built and deployed with Phase 2; fake-tested offline. Egress and
+live ACA behavior remain to be proven by the first organic task
+(spike #3 residual risks), which is owner-gated.
 
 ## Transport: blob mailbox
 
@@ -45,7 +45,7 @@ authority is brokered, ever. The worker strips them from shell env.
   (validate via `isolation.validate_sandbox_spec`/`builder_env`
   before the starter is ever called; invalid spec cannot start).
 
-## Wave 2 consumes
+## Pipeline consumes
 
 1. `make_checkout_archive(pipeline_checkout)` -> bytes
    (credential-free: `.git/config` sanitized, `.env*`/`secrets`
@@ -64,14 +64,17 @@ authority is brokered, ever. The worker strips them from shell env.
    commits/pushes. `mailbox.delete()` for cleanup (SAS expiry is
    the backstop).
 
-## Infra wave 2 must land (not in this slice)
+## Infra (landed)
 
-- Blob container for the mailbox in the varsity storage account;
-  task identity needs blob data contributor on it (user-delegation
-  SAS minting) -- bicep currently defines only the spend table.
-- Sandbox image containing this package + toolchain, digest-pinned;
-  bicep sandbox job command is still the `false` placeholder --
-  the start override supplies `python -m varsity.sandbox_worker`.
-- Live verification before first real task: sandbox egress
-  reachability, mailbox round-trip in ACA, SAS minting against
-  the real storage account.
+- Blob mailbox container in the varsity storage account; task
+  identity holds blob data contributor on that account
+  (user-delegation SAS minting).
+- Sandbox image published by the images workflow, digest-pinned
+  at deploy; the sandbox job template command is the `false`
+  placeholder and the start override supplies
+  `python -m varsity.sandbox_worker`.
+- Session close stops the sandbox execution, then deletes the
+  mailbox (issue #12); task-end cleanup is the backstop.
+- Live verification still owed by the first organic task:
+  sandbox egress reachability, mailbox round-trip in ACA, SAS
+  minting against the real storage account.

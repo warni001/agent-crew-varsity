@@ -224,8 +224,8 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
         # Operator kill path stops task executions through the same
-        # ARM client that starts them (receiver holds Contributor on
-        # the task job; stop is Microsoft.App/jobs/stop/execution).
+        # ARM client that starts them (receiver holds the narrow
+        # job-operator custom role on the task job, issue #12).
         stopper=arm,
         task_job_name=env["VARSITY_TASK_JOB_NAME"],
     )
@@ -557,6 +557,17 @@ def _build_pipeline_runner(
         sandbox_executions.append(execution_id)
         return execution_id
 
+    async def stopper(execution_id: str) -> None:
+        # Session close stops its execution (issue #12); drop it
+        # from the task-end cleanup list so _cleanup does not
+        # re-stop a finished execution. On stop failure it stays
+        # listed and _cleanup retries as the backstop.
+        await services.arm.stop_execution(
+            env["VARSITY_SANDBOX_JOB_NAME"], execution_id
+        )
+        if execution_id in sandbox_executions:
+            sandbox_executions.remove(execution_id)
+
     from azure.identity import DefaultAzureCredential
     from azure.storage.blob import BlobServiceClient
 
@@ -579,6 +590,7 @@ def _build_pipeline_runner(
             image=env["VARSITY_SANDBOX_IMAGE"],
             env_source=_sandbox_env_source(env),
             starter=starter,
+            stopper=stopper,
         ),
         config=config,
     )

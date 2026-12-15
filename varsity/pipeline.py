@@ -38,6 +38,7 @@ from typing import Protocol
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import RoleAgents
+from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import CheckRun, Issue, MergeResult, PullRequest, Review
@@ -525,11 +526,25 @@ class SandboxSession(Protocol):
 
 
 class RemoteSandboxSession:
-    """One sandbox execution + its mailbox; cleanup is explicit."""
+    """One sandbox execution + its mailbox; cleanup is explicit.
 
-    def __init__(self, launch: SandboxLaunch, mailbox: BlobMailbox) -> None:
+    close() stops the execution first (issue #12: deleting blobs
+    alone orphaned the worker until replicaTimeout), then deletes
+    the mailbox. Idempotent; a stop failure is logged redacted and
+    never blocks mailbox deletion or masks the caller's outcome --
+    task-end cleanup in admission._cleanup remains the backstop.
+    """
+
+    def __init__(
+        self,
+        launch: SandboxLaunch,
+        mailbox: BlobMailbox,
+        stopper: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
         self._launch = launch
         self._mailbox = mailbox
+        self._stopper = stopper
+        self._closed = False
 
     @property
     def backend(self) -> RemoteSandboxBackend:
@@ -564,6 +579,14 @@ class RemoteSandboxSession:
         )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._stopper is not None:
+            try:
+                await self._stopper(self._launch.execution_id)
+            except Exception as exc:
+                log_failure("sandbox_stop", exc)
         await self._mailbox.delete()
 
 
@@ -596,6 +619,7 @@ def make_remote_sandbox_factory(
     image: str,
     env_source: Mapping[str, str],
     starter: Callable[..., Awaitable[str]],
+    stopper: Callable[[str], Awaitable[None]] | None = None,
 ) -> SandboxFactory:
     """Production sandbox sessions; ARM starter is entrypoint-owned."""
 
@@ -609,11 +633,12 @@ def make_remote_sandbox_factory(
                 env_source=env_source,
                 mailbox=mailbox,
                 starter=starter,
+                stopper=stopper,
             )
         except Exception:
             await mailbox.delete()
             raise
-        return RemoteSandboxSession(launch, mailbox)
+        return RemoteSandboxSession(launch, mailbox, stopper)
 
     return factory
 
@@ -629,6 +654,7 @@ class _State:
     tested_tree_sha: str | None = None
     tested_fingerprint: str | None = None
     findings: list[str] = field(default_factory=list)
+    stage: str = "admission"
     build_summary: str = ""
     fence_state: str | None = None
     started: float = field(default_factory=time.monotonic)
@@ -657,18 +683,23 @@ class Pipeline:
                 admission.repo, admission.branch
             )
             state.pr = open_prs[0] if open_prs else None
+            state.stage = "workspace"
             workspace = await self.workspace_factory(admission)
             await workspace.prepare(admission)
             return await self._run_cycles(state, workspace)
         except (AdmissionsBlockedError, AdmissionRefusedError) as exc:
+            log_failure(state.stage, exc, admission_id=admission.admission_id)
             return await self._outcome(
                 state, TaskStatus.REFUSED, stall_reason=str(exc)
             )
         except SpendLimitExceeded as exc:
+            log_failure(state.stage, exc, admission_id=admission.admission_id)
             return await self._stall(state, f"budget cap refused: {exc}")
         except PipelineStall as exc:
+            log_failure(state.stage, exc, admission_id=admission.admission_id)
             return await self._stall(state, str(exc))
         except Exception as exc:  # settlement needs an outcome, not a crash
+            log_failure(state.stage, exc, admission_id=admission.admission_id)
             return await self._stall(state, f"{type(exc).__name__}: {exc}")
         finally:
             if workspace is not None:
@@ -686,12 +717,14 @@ class Pipeline:
         for cycle in range(1, MAX_CYCLES + 1):
             self._check_deadline(state)
             if plan_needed:
+                state.stage = "plan"
                 state.plan = await self._plan(state, workspace, findings)
                 self._validate_plan(state.plan)
                 plan_needed = False
                 build_needed = True
             if build_needed:
                 assert state.plan is not None
+                state.stage = "build"
                 await self._build(state, workspace, findings)
                 build_needed = False
 
@@ -706,6 +739,7 @@ class Pipeline:
             # PR must never precede the suite it claims to pass,
             # and a repair head must not land on an existing PR
             # until it has passed either.
+            state.stage = "test_gate"
             test = await self._test_gate(state, workspace)
             if test.exit_code != 0:
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
@@ -725,9 +759,11 @@ class Pipeline:
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
+            state.stage = "review"
             verdict = await self._review(state, workspace)
             state.findings = list(verdict.findings)
             if verdict.approved:
+                state.stage = "ship"
                 shipped = await self._ship(state, workspace)
                 if not isinstance(shipped, list):
                     return shipped

@@ -34,6 +34,7 @@ from varsity.control import (
     SettlementStatus,
     desired_effects,
 )
+from varsity.failures import log_failure
 from varsity.github import Comment, Issue
 from varsity.models import TaskOutcome, TaskStatus
 
@@ -236,11 +237,19 @@ class SettlementService:
         double-spend or double-push, and nothing proves it safe.
         """
         results: list[SettlementResult] = []
-        for record in await self._journal.list_outcomes():
+        outcomes = await self._journal.list_outcomes()
+        # One grouped effect scan for every settled record, not a
+        # list_effects (partition scan) per record (issue #12).
+        effects_by_admission = (
+            await self._journal.list_all_effects()
+            if any(r.status is SettlementStatus.SETTLED for r in outcomes)
+            else {}
+        )
+        for record in outcomes:
             if record.status is SettlementStatus.SETTLED:
                 # A settled flag with pending effects is inconsistent;
                 # repair it instead of skipping it forever.
-                effects = await self._journal.list_effects(record.admission_id)
+                effects = effects_by_admission.get(record.admission_id, [])
                 verified = {
                     effect.kind
                     for effect in effects
@@ -259,12 +268,13 @@ class SettlementService:
                     ):
                         try:
                             await self._journal.mark_settled(record)
-                        except Exception:
+                        except Exception as _exc:
                             # Repair failure must not block the sweep;
                             # next pass retries the disagreement.
-                            _LOG.exception(
-                                "settlement repair failed for %s",
-                                record.admission_id,
+                            log_failure(
+                                "settlement_repair",
+                                _exc,
+                                admission_id=record.admission_id,
                             )
                             results.append(
                                 SettlementResult(
@@ -290,10 +300,12 @@ class SettlementService:
                     continue
             try:
                 results.append(await self.settle(record))
-            except Exception:
+            except Exception as _exc:
                 # One poisoned outcome must not block the sweep; its
                 # effects stay journaled pending for the next pass.
-                _LOG.exception("settlement reconcile failed for %s", record.admission_id)
+                log_failure(
+                    "settlement_reconcile", _exc, admission_id=record.admission_id
+                )
                 try:
                     pending = tuple(
                         effect.kind

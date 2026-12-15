@@ -373,11 +373,19 @@ class AzureTableControlStore:
         return self._from_entity(entity)
 
     async def list_rows(self, prefix: str) -> list[StoredRow]:
-        # shortcut: partition scan at crew volume; add a RowKey
-        # range query if control history grows past a few thousand.
+        # RowKey range query (issue #12): the prefix range is
+        # server-side, so a list is bounded by its own prefix, not
+        # the whole control partition. Range form per Azure Tables
+        # query docs (ge/lt on RowKey; parameters auto-quoted).
+        # Client-side startswith stays as the exactness check --
+        # quoting can widen the range, never narrow the result.
+        low = _row_key(prefix)
+        high = low[:-1] + chr(ord(low[-1]) + 1) if low else low
         rows: list[StoredRow] = []
         async for entity in self._client.query_entities(
-            "PartitionKey eq @partition", parameters={"partition": PARTITION_KEY}
+            "PartitionKey eq @partition and RowKey ge @low "
+            "and RowKey lt @high",
+            parameters={"partition": PARTITION_KEY, "low": low, "high": high},
         ):
             row = self._from_entity(entity)
             if row.key.startswith(prefix):
@@ -813,6 +821,19 @@ class ControlJournal:
     async def list_effects(self, admission_id: str) -> list[EffectRecord]:
         rows = await self._store.list_rows(f"effect:{admission_id}:")
         return [_hydrate(EffectRecord, row) for row in rows]
+
+    async def list_all_effects(self) -> dict[str, list[EffectRecord]]:
+        """Every effect row in one prefix scan, grouped (issue #12).
+
+        Reconcile used to list_effects per settled record -- each a
+        partition scan, O(settled x partition) per minute. One
+        bounded scan serves the whole sweep.
+        """
+        grouped: dict[str, list[EffectRecord]] = {}
+        for row in await self._store.list_rows("effect:"):
+            effect = _hydrate(EffectRecord, row)
+            grouped.setdefault(effect.admission_id, []).append(effect)
+        return grouped
 
     async def update_effect(self, effect: EffectRecord, **changes: Any) -> EffectRecord:
         updated = effect.model_copy(update={**changes, "updated_at": datetime.now(UTC)})

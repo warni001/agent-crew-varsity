@@ -80,8 +80,8 @@ chmod 600 "$HOME/.config/agent-crew-varsity/github-app-private-key.pem"
 ```
 
 Adjust the source name if the download landed elsewhere. Never
-commit this file; `.gitignore`/`.dockerignore` exclude `*.pem`,
-but the rule is yours, not the tooling's.
+commit this file; `.gitignore`/`.dockerignore` exclude `*.pem`
+and `*.key`, but the rule is yours, not the tooling's.
 
 ## 4. Install the App on the repo
 

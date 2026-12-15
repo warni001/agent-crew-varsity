@@ -185,3 +185,83 @@ def test_sandbox_image_format_agrees_across_deploy_surfaces() -> None:
         text = (root / rel).read_text()
         assert "agent-crew-varsity-sandbox@sha256:" in text, rel
         assert "agent-crew-varsity-sandbox:<" not in text, rel
+
+
+def test_webhook_secret_never_in_argv_either_write(tmp_path: Path) -> None:
+    # Issue #12: both webhook-secret writes (Key Vault store and
+    # GitHub webhook registration) keep the value out of argv --
+    # protected --file for az, JSON body on stdin for gh.
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    az = stub_bin / "az"
+    az.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$AZ_LOG\"\n"
+        'if [ "$1 $2 $3" = "keyvault secret show" ]; then\n'
+        "  echo SecretNotFound >&2; exit 1\n"
+        "fi\n"
+        'if [ "$1 $2 $3" = "keyvault secret set" ]; then\n'
+        '  while [ $# -gt 0 ]; do\n'
+        '    if [ "$1" = "--file" ]; then cat "$2" >> "$AZ_FILE_LOG"; fi\n'
+        "    shift\n"
+        "  done\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    az.chmod(0o755)
+    openssl = stub_bin / "openssl"
+    openssl.write_text(f"#!/usr/bin/env bash\nprintf '%s' '{_SENTINEL}'\n")
+    openssl.chmod(0o755)
+    gh = stub_bin / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
+        'cat >> "$GH_STDIN_LOG"\n'
+        "exit 0\n"
+    )
+    gh.chmod(0o755)
+
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -eu\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "GITHUB_REPO=warni001/agent-crew-varsity\n"
+        "WEBHOOK_SECRET_NAME=github-webhook-secret\n"
+        "WEBHOOK_SECRET=\n"
+        "ensure_deployer_vault_access() { :; }\n"
+        + _extract_function(source, "vault_secret_exists")
+        + _extract_function(source, "ensure_webhook_secret")
+        + _extract_function(source, "upsert_webhook")
+        + "ensure_webhook_secret test-vault\n"
+        + "upsert_webhook '' https://receiver.example/\n"
+        + "upsert_webhook 42 https://receiver.example/\n"
+    )
+    env = dict(os.environ)
+    env.update(
+        STUB_BIN=str(stub_bin),
+        AZ_LOG=str(tmp_path / "az.log"),
+        AZ_FILE_LOG=str(tmp_path / "az-file.log"),
+        GH_LOG=str(tmp_path / "gh.log"),
+        GH_STDIN_LOG=str(tmp_path / "gh-stdin.log"),
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], env=env, capture_output=True, text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    az_log = (tmp_path / "az.log").read_text()
+    gh_log = (tmp_path / "gh.log").read_text()
+    # Sentinel delivered via file/stdin, never argv or output.
+    assert _SENTINEL not in az_log
+    assert _SENTINEL not in gh_log
+    assert _SENTINEL not in result.stdout + result.stderr
+    assert "--value" not in az_log
+    assert "--file" in az_log and "-o none" in az_log
+    assert (tmp_path / "az-file.log").read_text() == _SENTINEL
+    assert gh_log.count("--input -") == 2
+    assert "repos/warni001/agent-crew-varsity/hooks --method POST" in gh_log
+    assert "repos/warni001/agent-crew-varsity/hooks/42 --method PATCH" in gh_log
+    stdin = (tmp_path / "gh-stdin.log").read_text()
+    assert stdin.count(_SENTINEL) == 2
+    assert '"events": ["issues"]' in stdin

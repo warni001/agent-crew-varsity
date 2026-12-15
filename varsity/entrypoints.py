@@ -606,6 +606,12 @@ def _build_pipeline_runner(
 
 
 async def _task_from_env(env: Mapping[str, str]) -> int:
+    if env.get("VARSITY_TASK_MODE") == "smoke":
+        from varsity.smoke import run_smoke
+
+        return await run_smoke(
+            env, table_client=_table_client(env["VARSITY_SPEND_TABLE_URL"])
+        )
     services = _build_services(env)
     try:
         if env.get("VARSITY_TASK_MODE") == "reconcile":
@@ -650,7 +656,7 @@ def task_main(
     # Reconcile mode is started by hand/liveness without an admission;
     # it still needs every other piece of configuration.
     required: tuple[str, ...] = TASK_REQUIRED_ENV
-    if env.get("VARSITY_TASK_MODE") == "reconcile":
+    if env.get("VARSITY_TASK_MODE") in {"reconcile", "smoke"}:
         required = tuple(
             name
             for name in TASK_REQUIRED_ENV
@@ -666,7 +672,7 @@ def task_main(
         values = require_env(required, env)
         _validate_github_app_env(values)
         _validate_gate_env(env)
-        if env.get("VARSITY_TASK_MODE") != "reconcile":
+        if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke"}:
             if not env["VARSITY_ISSUE_NUMBER"].isdigit():
                 raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
             # Validate the sandbox launch contract before any

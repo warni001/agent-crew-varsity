@@ -57,6 +57,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces.protocol import validate_timeout
 
+from varsity.failures import redact
 from varsity.isolation import SandboxSpec, builder_env, validate_sandbox_spec
 
 if TYPE_CHECKING:
@@ -263,7 +264,7 @@ class BlobMailbox:
     def __init__(
         self,
         urls: MailboxUrls,
-        transport: BlobMailboxTransport,
+        transport: SandboxTransport,
         blobs: Sequence[BlobLike],
     ) -> None:
         self.urls = urls
@@ -382,14 +383,27 @@ class RemoteSandboxBackend(
     async def wait_ready(self, *, timeout: float = 300.0) -> None:
         """Poll ping until the worker has its checkout and is serving."""
         deadline = time.monotonic() + timeout
+        last: Exception | None = None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise WorkspaceUnavailableError("sandbox worker never became ready")
+                cause = (
+                    f"; last ping failure: {type(last).__name__}: {redact(str(last))}"
+                    if last is not None
+                    else ""
+                )
+                raise WorkspaceUnavailableError(
+                    f"sandbox worker never became ready{cause}"
+                )
             try:
                 await self._call(PingRequest(id=uuid4().hex), timeout=min(10.0, remaining))
                 return
-            except WorkspaceUnavailableError:
+            except Exception as exc:  # CancelledError is BaseException, propagates
+                # Any ping failure before the deadline is "not ready
+                # yet": image pull/start/checkout take minutes, and a
+                # non-WorkspaceUnavailableError escaping here killed
+                # attempt 3 ~2s after ARM start (Dec 15, 2026).
+                last = exc
                 await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
     async def export_tree(self) -> bytes:
@@ -645,6 +659,7 @@ async def launch_sandbox(
             raise
         raise SandboxLaunchError(
             execution_id,
-            f"sandbox execution {execution_id} did not become ready",
+            f"sandbox execution {execution_id} did not become ready: "
+            f"{type(exc).__name__}: {redact(str(exc))}",
         ) from exc
     return SandboxLaunch(backend=backend, spec=spec, execution_id=execution_id)

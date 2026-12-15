@@ -53,11 +53,36 @@ CMD ["python", "-m", "varsity.task"]
 
 FROM runtime AS sandbox
 
-# shortcut: toolchain is this repo's locked dev group plus git;
-# arbitrary target repos may need tools not in this image, upgrade
-# when the pipeline supports per-repo toolchain images or pinned
-# installs. The pipeline test gate defaults to `uv run pytest -q`,
-# so pytest/mypy must be present rather than merely claimed.
+# Builder shell tools, proven set from agent-crew's Dockerfile
+# (curl/file/findutils/diffutils/nodejs/npm/gh) plus ripgrep/jq/
+# openssh-client/unzip for general shell work. The shell is
+# unrestricted inside the sandbox (varsity/sandbox_worker.py), so
+# a missing binary is a builder stall, not a policy decision --
+# issue #33 attempt 6 died on exactly that class. gh comes from
+# its official apt repository, as in agent-crew. No compiler:
+# uv sync installs wheels; add build-essential when a target
+# repo actually needs an sdist build.
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      curl file findutils diffutils nodejs npm \
+      ripgrep jq openssh-client unzip \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      | tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/*
+USER varsity
+
+# shortcut: toolchain is this repo's locked dev group plus the
+# shell tools above; arbitrary target repos may need tools not
+# in this image, upgrade when the pipeline supports per-repo
+# toolchain images or pinned installs. The pipeline test gate
+# defaults to `uv run pytest -q`, so pytest/mypy must be present
+# rather than merely claimed.
 RUN uv sync --frozen \
     && chown -R varsity:varsity /app /home/varsity
 

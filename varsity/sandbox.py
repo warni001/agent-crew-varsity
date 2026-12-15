@@ -114,7 +114,7 @@ def _log_audit(audit: ShellAudit) -> None:
         "sandbox shell exit=%s duration_ms=%d command=%r",
         audit.exit_code,
         audit.duration_ms,
-        audit.command,
+        redact(audit.command),
     )
 
 
@@ -353,6 +353,35 @@ class BlobMailbox:
                 _LOG.warning("could not delete sandbox mailbox blob")
 
 
+def _request_summary(request: RpcRequest) -> str:
+    """Redacted arg summary: paths/commands, never file contents."""
+    path = getattr(request, "path", None)
+    if isinstance(path, str):
+        return redact(path)
+    command = getattr(request, "command", None)
+    if command is not None:
+        text = command if isinstance(command, str) else shlex.join(command)
+        return redact(text)
+    return "-"
+
+
+def _result_summary(result: Any) -> str:
+    """Result shape only: exit/counts/sizes, never content."""
+    exit_code = getattr(result, "exit_code", None)
+    if exit_code is not None:
+        return f"exit={exit_code}"
+    entries = getattr(result, "entries", None)
+    if entries is not None:
+        return f"entries={len(entries)}"
+    data = getattr(result, "data_b64", None)
+    if isinstance(data, str):
+        return f"bytes~{len(data) * 3 // 4}"
+    exists = getattr(result, "exists", None)
+    if exists is not None:
+        return f"exists={exists}"
+    return "ok"
+
+
 class RemoteSandboxBackend(
     WorkspaceBackend,
     SupportsCommands,
@@ -421,6 +450,7 @@ class RemoteSandboxBackend(
                     )
             try:
                 await self._call(PingRequest(id=uuid4().hex), timeout=min(10.0, remaining))
+                _LOG.info("sandbox worker ready execution=%s", self._ref.id)
                 return
             except Exception as exc:  # CancelledError is BaseException, propagates
                 # Any ping failure before the deadline is "not ready
@@ -436,16 +466,45 @@ class RemoteSandboxBackend(
         return _decode_b64(result.archive_b64)
 
     async def _call(self, request: RpcRequest, *, timeout: float | None = None) -> Any:
-        response = await self._transport.call(
-            request, timeout=self._call_timeout if timeout is None else timeout
-        )
+        started = time.monotonic()
+        try:
+            response = await self._transport.call(
+                request, timeout=self._call_timeout if timeout is None else timeout
+            )
+        except BaseException as exc:
+            if request.op != "ping":
+                _LOG.warning(
+                    "tool op=%s args=%s failed %s: %s duration_ms=%d",
+                    request.op,
+                    _request_summary(request),
+                    type(exc).__name__,
+                    redact(str(exc)),
+                    int((time.monotonic() - started) * 1000),
+                )
+            raise
         if response.id != request.id:
             raise WorkspaceUnavailableError("sandbox worker response id mismatch")
         if response.error is not None:
+            if request.op != "ping":
+                _LOG.warning(
+                    "tool op=%s args=%s error=%s duration_ms=%d",
+                    request.op,
+                    _request_summary(request),
+                    response.error.kind,
+                    int((time.monotonic() - started) * 1000),
+                )
             raise _map_error(response)
         result = response.result
         if result is None or result.op != request.op:
             raise WorkspaceUnavailableError("sandbox worker response op mismatch")
+        if request.op != "ping":
+            _LOG.info(
+                "tool op=%s args=%s result=%s duration_ms=%d",
+                request.op,
+                _request_summary(request),
+                _result_summary(result),
+                int((time.monotonic() - started) * 1000),
+            )
         return result
 
     # -- SupportsCommands / SupportsRunInDirectory ---------------------

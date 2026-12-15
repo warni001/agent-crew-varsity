@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
 import shutil
 import subprocess
@@ -38,7 +39,7 @@ from typing import Protocol
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import RoleAgents
-from varsity.failures import log_failure
+from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
@@ -69,6 +70,9 @@ from varsity.sandbox_worker import (
     make_checkout_archive,
     tree_fingerprint,
 )
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class PipelineStall(RuntimeError):
@@ -702,8 +706,21 @@ class Pipeline:
     sandbox_factory: SandboxFactory
     config: PipelineConfig = PipelineConfig()
 
+    @staticmethod
+    def _stage(state: _State, name: str, detail: str = "") -> None:
+        state.stage = name
+        _LOG.info(
+            "stage %s admission=%s issue=%s#%d %s",
+            name,
+            state.admission.admission_id,
+            state.admission.repo,
+            state.admission.issue_number,
+            detail,
+        )
+
     async def run_task(self, admission: Admission) -> TaskOutcome:
         state = _State(admission=admission)
+        self._stage(state, "admission", "start")
         workspace: GitWorkspace | None = None
         try:
             await self.gate.check_admission()
@@ -715,9 +732,11 @@ class Pipeline:
                 admission.repo, admission.branch
             )
             state.pr = open_prs[0] if open_prs else None
-            state.stage = "workspace"
+            self._stage(state, "admission", "checks passed")
+            self._stage(state, "workspace", "start")
             workspace = await self.workspace_factory(admission)
             await workspace.prepare(admission)
+            self._stage(state, "workspace", "ready")
             return await self._run_cycles(state, workspace)
         except (AdmissionsBlockedError, AdmissionRefusedError) as exc:
             log_failure(state.stage, exc, admission_id=admission.admission_id)
@@ -749,15 +768,26 @@ class Pipeline:
         for cycle in range(1, MAX_CYCLES + 1):
             self._check_deadline(state)
             if plan_needed:
-                state.stage = "plan"
+                self._stage(state, "plan", f"start cycle={cycle}")
                 state.plan = await self._plan(state, workspace, findings)
                 self._validate_plan(state.plan)
+                self._stage(
+                    state,
+                    "plan",
+                    f"finish cycle={cycle} "
+                    f"files={len(state.plan.files_touched)}",
+                )
                 plan_needed = False
                 build_needed = True
             if build_needed:
                 assert state.plan is not None
-                state.stage = "build"
+                self._stage(state, "build", f"start cycle={cycle}")
                 await self._build(state, workspace, findings)
+                self._stage(
+                    state,
+                    "build",
+                    f"finish cycle={cycle} summary={redact(state.build_summary)}",
+                )
                 build_needed = False
 
             await workspace.sync_base(admission.base_branch)
@@ -771,8 +801,13 @@ class Pipeline:
             # PR must never precede the suite it claims to pass,
             # and a repair head must not land on an existing PR
             # until it has passed either.
-            state.stage = "test_gate"
+            self._stage(state, "test_gate", f"start cycle={cycle}")
             test = await self._test_gate(state, workspace)
+            self._stage(
+                state,
+                "test_gate",
+                f"finish cycle={cycle} exit={test.exit_code}",
+            )
             if test.exit_code != 0:
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
                 state.findings = findings
@@ -791,12 +826,29 @@ class Pipeline:
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
-            state.stage = "review"
+            self._stage(state, "review", f"start cycle={cycle} head={state.head_sha}")
             verdict = await self._review(state, workspace)
+            self._stage(
+                state,
+                "review",
+                f"finish cycle={cycle} approved={verdict.approved} "
+                f"findings={len(verdict.findings)} "
+                f"fault_target={verdict.fault_target}",
+            )
             state.findings = list(verdict.findings)
             if verdict.approved:
-                state.stage = "ship"
+                self._stage(state, "ship", f"start cycle={cycle}")
                 shipped = await self._ship(state, workspace)
+                self._stage(
+                    state,
+                    "ship",
+                    f"finish cycle={cycle} "
+                    + (
+                        f"blockers={len(shipped)}"
+                        if isinstance(shipped, list)
+                        else f"status={shipped.status}"
+                    ),
+                )
                 if not isinstance(shipped, list):
                     return shipped
                 # Ship blockers the builder can repair (CI red,
@@ -1548,6 +1600,16 @@ class Pipeline:
                 f"({type(exc).__name__}: {exc}); "
                 "total_cost_usd is not evidence of zero spend",
             ]
+        _LOG.info(
+            "stage settle admission=%s status=%s pr=%s "
+            "total_cost_usd=%s cost_unknown=%s stage=%s",
+            state.admission.admission_id,
+            status,
+            state.pr.number if state.pr else None,
+            total,
+            cost_unknown,
+            state.stage,
+        )
         return TaskOutcome(
             status=status,
             admission_id=state.admission.admission_id,

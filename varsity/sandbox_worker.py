@@ -40,6 +40,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from varsity.isolation import SANDBOX_ENV_ALLOWLIST, BoundaryViolation, builder_env
+from varsity.logsetup import configure_logging
 from varsity.sandbox_rpc import (
     MAX_LIST_ENTRIES,
     MAX_MESSAGE_BYTES,
@@ -782,6 +783,7 @@ class MailboxServer:
             self._http.put(self._response_url, self._last_response)
             self._response_confirmed = True
             return True
+        started = time.monotonic()
         try:
             response = self._worker.handle(request)
         except Exception as exc:  # handle() should map errors; never die here
@@ -803,6 +805,12 @@ class MailboxServer:
                     ),
                 )
             )
+        _LOG.info(
+            "sandbox op=%s duration_ms=%d error=%s",
+            request.op,
+            int((time.monotonic() - started) * 1000),
+            response.error.kind if response.error else "-",
+        )
         self._last_id = request.id
         self._last_response = payload
         self._response_confirmed = False
@@ -848,6 +856,7 @@ def _fetch_checkout(http: MailboxHttp, url: str) -> bytes:
 
 def main(environ: Mapping[str, str] | None = None) -> None:
     """Sandbox job entrypoint: refuse secret env, fetch, verify, serve."""
+    configure_logging()
     env = os.environ if environ is None else environ
     try:
         builder_env(env)
@@ -869,6 +878,7 @@ def main(environ: Mapping[str, str] | None = None) -> None:
     for path in root.rglob("*"):
         if path.is_file() and _is_secret_filename(path.relative_to(root).parts):
             path.unlink()
+    _LOG.info("sandbox worker ready root=%s", root)
     MailboxServer(SandboxWorker(root), http, request_url, response_url).serve_forever()
 
 

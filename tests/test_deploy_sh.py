@@ -137,9 +137,10 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     tmp_path: Path,
 ) -> None:
     # Owner: deploy.sh auto-populates image digests. Unset or
-    # tag-form values fill from the latest successful images.yml
-    # run on main (stubbed gh); explicit digest pins are
-    # respected untouched; gh/run/digest absence fails loud.
+    # tag-form values fill from the latest main images.yml run
+    # whose publish jobs succeeded (stubbed gh) -- a run whose
+    # deploy job failed still counts (Dec 15 bootstrap); explicit
+    # digest pins are respected untouched; absence fails loud.
     source = _DEPLOY_SH.read_text()
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
@@ -156,12 +157,18 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
         'case "${GH_STATE:-ok}" in\n'
         "  no-run) [ \"$1 $2\" = \"run list\" ] && exit 0; exit 1 ;;\n"
+        "  publish-failed-first)\n"
+        '    if [ "$1 $2" = "run list" ]; then printf "1111\\n4242\\n"; exit 0; fi\n'
+        '    case "$*" in *--json*) [ "$3" = 1111 ] && echo "failure,success" || echo "success,success";;\n'
+        f"      *) echo 'built {runtime} and {sandbox} done';; esac; exit 0 ;;\n"
         "  no-digests)\n"
         '    if [ "$1 $2" = "run list" ]; then echo 4242;'
+        '    elif [ "$4" = "--json" ]; then echo "success,success";'
         " else echo 'no images here'; fi; exit 0 ;;\n"
         "esac\n"
         'if [ "$1 $2" = "run list" ]; then echo 4242; exit 0; fi\n'
-        f"echo 'built {runtime} and {sandbox} done'\n"
+        'case "$*" in *--json*) echo "success,success";;\n'
+        f"  *) echo 'built {runtime} and {sandbox} done';; esac\n"
     )
     gh.chmod(0o755)
 
@@ -221,8 +228,18 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     assert f"RUNTIME={runtime}" in result.stdout
     assert f"SANDBOX={sandbox}" in result.stdout
     assert "run list" in log and "--workflow images.yml" in log
-    assert "--branch main" in log and "--status success" in log
+    assert "--branch main" in log and "--status" not in log
     assert "run view 4242" in log
+
+    # Newest run published but a publish job failed: skipped for
+    # the next run whose publish jobs both succeeded.
+    result, log = run_case(
+        "publish-failed-first", runtime_value=None, sandbox_value=None,
+        gh_state="publish-failed-first",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUNTIME={runtime}" in result.stdout
+    assert "run view 4242" in log and "run view 1111 --repo" in log
 
     # Tag-form (the old hand-copied values) replaced, not refused.
     result, _ = run_case(
@@ -365,3 +382,46 @@ def test_webhook_secret_never_in_argv_either_write(tmp_path: Path) -> None:
     stdin = (tmp_path / "gh-stdin.log").read_text()
     assert stdin.count(_SENTINEL) == 2
     assert '"events": ["issues"]' in stdin
+
+
+def test_pull_checkout_reexecs_once_when_head_moves(tmp_path: Path) -> None:
+    # Dec 15 bootstrap: deploy.sh pulled itself mid-run and bash
+    # skipped the SP/secret block. HEAD moving across the pull
+    # must re-exec the pulled script exactly once (guard env).
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    git = stub_bin / "git"
+    git.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in *rev-parse*)\n'
+        '  n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1));'
+        ' echo "$n" > "$COUNT"\n'
+        '  [ "$n" -eq 1 ] && echo aaaa || echo bbbb ;;\n'
+        "esac\n"
+    )
+    git.chmod(0o755)
+    repo = tmp_path / "repo"
+    (repo / "infra").mkdir(parents=True)
+    marker = tmp_path / "marker"
+    script = repo / "infra" / "deploy.sh"
+    script.write_text(
+        "set -u\n"
+        f'echo run >> "{marker}"\n'
+        f'REPO_ROOT="{repo}"\n'
+        + _extract_function(source, "pull_checkout")
+        + 'pull_checkout "$@"\n'
+        + 'echo "done guard=${VARSITY_DEPLOY_REEXEC:-}"\n'
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_bin}:{env['PATH']}"
+    env["COUNT"] = str(tmp_path / "count")
+    env.pop("VARSITY_DEPLOY_REEXEC", None)
+    result = subprocess.run(
+        ["/bin/bash", str(script)], env=env, capture_output=True,
+        text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text().splitlines() == ["run", "run"]
+    assert "re-execing pulled deploy.sh" in result.stderr
+    assert "done guard=1" in result.stdout

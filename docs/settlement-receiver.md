@@ -1,6 +1,6 @@
 # Receiver + recoverable settlement
 
-Built and deployed (receiver live Dec 14, 2026); logic remains fake-tested offline, first organic task owner-gated.
+Built and deployed (receiver live Dec 14, 2026). First organic task (issue #33) ran Dec 15: admission, journal, fence, and settlement paths are live-proven; see docs/azure-shape-audit.md for what is still mocked-only.
 
 ## Admission
 
@@ -23,8 +23,10 @@ new generation while one is active defers to the startup-pull
 reconcile instead of double-running. A failed Job start leaves the
 admission `start_failed` for liveness, never a rejection.
 
-The receiver timer (and signed `POST /reconcile`) runs one liveness
-pass per minute: fence reconcile, settlement retry sweep, pending
+One liveness pass runs at receiver startup, on signed
+`POST /reconcile`, and from the 30-minute scheduled reconcile job
+(ca-varsity-reconcile, garbage collection for the no-wake case).
+There is no in-process polling loop (killed in PR #35). Each pass: fence reconcile, settlement retry sweep, pending
 admission driving, and startup-pull of open `crew-task` issues
 (lost deliveries still admit). Stages are isolated -- one raising
 stage is logged and later stages still run. A fresh `STARTING`

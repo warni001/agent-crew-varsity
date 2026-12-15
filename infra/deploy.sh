@@ -25,7 +25,12 @@
 #
 # What it does:
 #   0. git pull --rebase first, so the template deployed is the
-#      latest main, not a stale checkout. A failed pull (dirty
+#      latest main, not a stale checkout. If the pull moves HEAD,
+#      the script re-execs itself once (VARSITY_DEPLOY_REEXEC
+#      guard): bash reads a running script incrementally, so a
+#      mid-run replacement can silently skip whole blocks (Dec 15
+#      bootstrap landed new bicep but skipped SP/secret creation).
+#      A failed pull (dirty
 #      tree, divergence, unreachable remote) stops the run loudly
 #      and deploys nothing; the script never stashes, discards,
 #      or rewrites history to force the pull through. Then it
@@ -100,17 +105,33 @@
 # Re-running is safe: the deployment is incremental, existing
 # secrets are reused, and the webhook is updated, not duplicated.
 # Images: explicitly exported digest pins are respected;
-# unset/tag-form values auto-populate from the latest
-# successful images.yml run on main via gh (fail loud if
-# unavailable). No hand-copied digests, no placeholder restore.
+# unset/tag-form values auto-populate from the latest main
+# images.yml run whose publish jobs succeeded (a run whose
+# deploy job fails concludes failure despite publishing; that
+# must not hide its images), via gh, fail loud if unavailable.
+# No hand-copied digests, no placeholder restore.
 set -euo pipefail
 
 # Pull first, at the repo root, before cd-ing into infra/.
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-if ! git -C "$REPO_ROOT" pull --rebase; then
-  echo "error: git pull --rebase failed in $REPO_ROOT — the checkout may be dirty, diverged, or not a git checkout, or the remote may be unreachable. Nothing was deployed; fix the checkout and re-run." >&2
-  exit 1
-fi
+pull_checkout() {
+  local _before _after
+  _before="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if ! git -C "$REPO_ROOT" pull --rebase; then
+    echo "error: git pull --rebase failed in $REPO_ROOT — the checkout may be dirty, diverged, or not a git checkout, or the remote may be unreachable. Nothing was deployed; fix the checkout and re-run." >&2
+    exit 1
+  fi
+  _after="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  # Bash reads this script incrementally; if the pull replaced
+  # it, continuing can skip blocks. Re-exec the pulled version
+  # once, preserving args and environment.
+  if [ -n "$_before" ] && [ "$_before" != "$_after" ] \
+      && [ -z "${VARSITY_DEPLOY_REEXEC:-}" ]; then
+    echo "Checkout moved ($_before -> $_after); re-execing pulled deploy.sh." >&2
+    VARSITY_DEPLOY_REEXEC=1 exec bash "$REPO_ROOT/infra/deploy.sh" "$@"
+  fi
+}
+pull_checkout "$@"
 
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew-varsity}"
 LOCATION="${LOCATION:-westus3}"
@@ -151,7 +172,9 @@ unset _var _value
 # task entrypoint before planning. A commit-SHA tag can never
 # start a sandbox (issue #5). Explicitly exported digest pins
 # are respected as-is; anything unset or tag-form is filled
-# from the latest successful images.yml run on main, so the
+# from the latest main images.yml run whose publish jobs
+# succeeded (deploy-job failure must not hide published
+# images), so the
 # owner never copies digests by hand. Fail loud before any
 # Azure side effect if gh, the run, or the digests are missing.
 ensure_image_digests() {
@@ -166,12 +189,26 @@ ensure_image_digests() {
     echo "error: VARSITY_IMAGE/VARSITY_SANDBOX_IMAGE not digest-pinned and gh CLI not found to fetch them. Install gh, or export both digest-pinned (<image>@sha256:<64 hex>)." >&2
     return 1
   fi
-  local _run_id
-  _run_id="$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
-    --branch main --status success --limit 1 \
-    --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
-  if [ -z "$_run_id" ] || [ "$_run_id" = "null" ]; then
-    echo "error: no successful images.yml run on main found via gh; cannot auto-populate image digests. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned, or fix gh auth." >&2
+  # Latest main run whose publish jobs both succeeded. Run
+  # conclusion alone is wrong: a bootstrap run publishes fine,
+  # then its deploy job fails at azure/login, concluding the
+  # whole run failure and hiding the new images (Dec 15).
+  local _run_id="" _candidate _publish
+  while IFS= read -r _candidate; do
+    [ -n "$_candidate" ] && [ "$_candidate" != "null" ] || continue
+    _publish="$(gh run view "$_candidate" --repo "$GITHUB_REPO" \
+      --json jobs \
+      --jq '[.jobs[] | select(.name | startswith("publish")) | .conclusion] | join(",")' \
+      2>/dev/null || true)"
+    if [ "$_publish" = "success,success" ]; then
+      _run_id="$_candidate"
+      break
+    fi
+  done <<< "$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
+    --branch main --limit 10 \
+    --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
+  if [ -z "$_run_id" ]; then
+    echo "error: no images.yml run on main with both publish jobs successful found via gh; cannot auto-populate image digests. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned, or fix gh auth." >&2
     return 1
   fi
   local _refs

@@ -1,8 +1,10 @@
 # Sandbox remote workspace backend
 
-Built and deployed with Phase 2; fake-tested offline. Egress and
-live ACA behavior remain to be proven by the first organic task
-(spike #3 residual risks), which is owner-gated.
+Built and deployed with Phase 2; fake-tested offline. Issue #33's
+Dec 15 attempts died before sandbox start (endpoint, then Table
+shape), so egress, live ACA behavior, and the user-delegation SAS
+mailbox remain unproven live — first sandbox start is the test
+(docs/azure-shape-audit.md watch list).
 
 ## Transport: blob mailbox
 

@@ -186,13 +186,19 @@ class SpendGate:
         """Queryable totals: overall, or one admission's rollup."""
         return await self.ledger.report(admission_id)
 
+    def check_deadline(self, *, now: datetime | None = None) -> None:
+        """Refuse past the absolute hard deadline (credit expiry)."""
+        moment = now or datetime.now(UTC)
+        if moment >= self._deadline:
+            raise AdmissionsBlockedError(
+                f"past deadline {self._deadline.isoformat()}"
+            )
+
     async def check_admission(self, *, now: datetime | None = None) -> None:
         """Refuse before admitting work: blocked, deadline, $190 total."""
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(f"admissions blocked: {self._blocked_reason}")
-        moment = now or datetime.now(UTC)
-        if moment >= self._deadline:
-            raise AdmissionsBlockedError(f"past deadline {self._deadline.isoformat()}")
+        self.check_deadline(now=now)
         totals = await self._store.get_many([self._total_key()])
         spent = totals.get(self._total_key(), Spent())
         if spent.usd >= self._total_stop:

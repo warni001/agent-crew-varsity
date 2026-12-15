@@ -59,6 +59,19 @@ SANDBOX_ENV_ALLOWLIST: frozenset[str] = frozenset(
 
 SANDBOX_SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "CONNECTION_STRING")
 
+# Names baked into the python:3.12-slim base image (Dockerfile FROM),
+# present in every container's environ whether the pipeline set them
+# or not. GPG_KEY is the public CPython release-signing fingerprint;
+# it tripped the KEY marker in the worker's whole-environ guard and
+# killed issue #33 attempt 4 before serving (Dec 15, 2026). These
+# are dropped, never passed: not on the allowlist, absent from
+# builder_env output and from shell env, and validate_sandbox_spec
+# still rejects them in a start request. Exact names only -- a
+# pipeline-injected GPG_TOKEN or API_KEY still fails loud.
+BASE_IMAGE_ENV_NAMES: frozenset[str] = frozenset(
+    {"GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256"}
+)
+
 # The one image-reference contract, shared by the spec validator,
 # the task entrypoint, deploy.sh, and the images workflow summary:
 # ``<repository>[:<tag>]@sha256:<64 lowercase hex>``. A commit-SHA
@@ -100,6 +113,8 @@ def builder_env(source: Mapping[str, str]) -> dict[str, str]:
     for name, value in source.items():
         if name in SANDBOX_ENV_ALLOWLIST:
             env[name] = value
+        elif name in BASE_IMAGE_ENV_NAMES:
+            continue  # base-image metadata; dropped, never passed
         elif any(marker in name for marker in SANDBOX_SECRET_MARKERS):
             raise BoundaryViolation(f"refusing to pass {name} to the builder sandbox")
     return env

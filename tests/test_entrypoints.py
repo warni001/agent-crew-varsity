@@ -140,6 +140,10 @@ def test_sandbox_refuses_secret_env_and_missing_mailbox(
 ) -> None:
     assert sandbox_main({"GITHUB_TOKEN": "x"}) == 2
     assert "GITHUB_TOKEN" in capsys.readouterr().err
+    # Base-image env (python:3.12-slim) is not a leak: GPG_KEY must
+    # not refuse startup; the missing-mailbox check fires instead.
+    assert sandbox_main({"PATH": "/usr/bin", "GPG_KEY": "x", "PYTHON_VERSION": "3.12"}) == 2
+    assert "GPG_KEY" not in capsys.readouterr().err
     assert sandbox_main({"PATH": "/usr/bin"}) == 2
     assert "VARSITY_MAILBOX_REQUEST_URL" in capsys.readouterr().err
 

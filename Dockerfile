@@ -83,8 +83,10 @@ USER varsity
 # in this image, upgrade when the pipeline supports per-repo
 # toolchain images or pinned installs. The pipeline test gate
 # defaults to `uv run pytest -q`, so pytest/mypy must be present
-# rather than merely claimed.
+# rather than merely claimed. Mypy cache baked: cold mypy on
+# 0.5 CPU outlives the smoke replica timeout (canary Dec 15).
 RUN uv sync --frozen \
+    && .venv/bin/mypy --strict varsity \
     && chown -R varsity:varsity /app /home/varsity
 
 # Image default is the boundary shell, not the backend module:

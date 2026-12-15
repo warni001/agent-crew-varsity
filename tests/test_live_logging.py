@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_pipeline import ADMISSION, make_pipeline
 from varsity.logsetup import configure_logging
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_rpc import (
@@ -18,31 +17,6 @@ from varsity.sandbox_rpc import (
     encode_request,
 )
 from varsity.sandbox_worker import MailboxServer, SandboxWorker
-
-
-async def test_pipeline_stage_and_model_lines(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    pipeline, _, _, _ = make_pipeline(tmp_path)
-    with caplog.at_level(logging.INFO):
-        outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.pr_number == 7
-    text = caplog.text
-    for needle in (
-        "stage admission",
-        "stage plan",
-        "stage build",
-        "stage test_gate",
-        "exit=0",
-        "stage review",
-        "approved=True",
-        "stage ship",
-        "stage settle",
-        "model request start role=planner",
-        "model request finish role=builder",
-        "cost_usd=",
-    ):
-        assert needle in text, needle
 
 
 class _Transport:

@@ -1,6 +1,7 @@
 """Pipeline core tests: fake models, GitHub, workspace, sandbox. No spend."""
 
 import hashlib
+import logging
 import shutil
 import subprocess
 from collections import deque
@@ -1007,3 +1008,27 @@ async def test_armed_pending_past_watch_bound_reports_armed(
     assert outcome.fence_state == "armed"
     assert "arm" in events
     assert any("Pending delivery" in f for f in outcome.findings)
+
+
+async def test_pipeline_stage_and_model_log_lines(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pipeline, _, _, _ = make_pipeline(tmp_path)
+    with caplog.at_level(logging.INFO):
+        outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.pr_number == 7
+    for needle in (
+        "stage admission",
+        "stage plan",
+        "stage build",
+        "stage test_gate",
+        "exit=0",
+        "stage review",
+        "approved=True",
+        "stage ship",
+        "stage settle",
+        "model request start role=planner",
+        "model request finish role=builder",
+        "cost_usd=",
+    ):
+        assert needle in caplog.text, needle

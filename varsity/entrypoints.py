@@ -9,6 +9,10 @@ infra/deploy.sh, created per docs/github-app-setup.md):
 - Receiver also gets ``VARSITY_WEBHOOK_SECRET``; task executions get
   admission identity (``VARSITY_ADMISSION_ID`` and friends) injected
   by the receiver's ARM start override.
+- Optional operator knobs ``VARSITY_BUDGET_USD`` /
+  ``VARSITY_CUTOFF_AT`` (issue #13): unset = not enforced, set =
+  enforced, invalid = startup refusal. Bicep sets both explicitly
+  (owner defaults $190 / 2026-12-26T20:08:36Z).
 - The sandbox gets none of this (spike #3): no identity, no secrets,
   allowlisted env only, and its entrypoint refuses secret-looking
   env outright.
@@ -43,7 +47,7 @@ from varsity.admission import (
 )
 from varsity.control import AdmissionRecord, AzureTableControlStore, ControlJournal
 from varsity.fence import AzureTableFenceStore, KillFence
-from varsity.gate import SpendGate
+from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
 from varsity.isolation import (
     SANDBOX_ENV_ALLOWLIST,
@@ -126,6 +130,20 @@ def _validate_github_app_env(values: Mapping[str, str]) -> None:
     try:
         GitHubAppConfig.from_env(values)
     except GitHubConfigError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _validate_gate_env(env: Mapping[str, str]) -> GateConfig:
+    """gate.py owns stop-line/cutoff parsing; consume it.
+
+    Invalid VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT refuses startup
+    (issue #13) on receiver and task alike -- never silently
+    disables a configured stop. Unset is legal: that knob is
+    simply not enforced (bicep sets both explicitly by default).
+    """
+    try:
+        return GateConfig.from_env(env)
+    except ValueError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 
@@ -343,6 +361,7 @@ def receiver_main(
     try:
         values = require_env(RECEIVER_REQUIRED_ENV, env)
         _validate_github_app_env(values)
+        _validate_gate_env(env)
     except ConfigurationError as exc:
         print(f"varsity receiver: {exc}", file=sys.stderr)
         return 2
@@ -404,10 +423,13 @@ def _build_pipeline_runner(
         run_task,
     )
 
+    gate_config = _validate_gate_env(env)
     gate = SpendGate(
         AzureTableSpendStore(services.table_client),
         PriceTable.load_default(),
         ledger=AzureTableSpendLedger(services.table_client),
+        total_stop_usd=gate_config.total_stop_usd,
+        deadline=gate_config.deadline,
     )
     agents = build_role_agents(gate, AgentConfig.from_env(env))
     config = PipelineConfig.from_env(env)
@@ -514,6 +536,7 @@ def task_main(
     try:
         values = require_env(required, env)
         _validate_github_app_env(values)
+        _validate_gate_env(env)
         if env.get("VARSITY_TASK_MODE") != "reconcile":
             if not env["VARSITY_ISSUE_NUMBER"].isdigit():
                 raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")

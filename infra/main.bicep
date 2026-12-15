@@ -17,8 +17,10 @@
 //     All three start on a public placeholder image (GHCR public
 //     later, so no registry credentials / AcrPull anywhere).
 //   Storage account (LRS) with the VarsitySpend table for the
-//     spend counters ($3 admission cap, $190 stop line — enforced
-//     in code, counters durable here).
+//     spend counters ($3 admission cap; total stop line + cutoff
+//     operator-configurable via budgetUsd/cutoffAt, defaults
+//     $190 / 2026-12-26T20:08:36Z — enforced in code, counters
+//     durable here).
 //   Separate mailbox storage account (LRS) with one private blob
 //     container for the sandbox RPC mailbox. Separate from the
 //     spend account, as in agent-crew: user-delegation SAS
@@ -82,6 +84,12 @@ param githubInstallationId string = ''
 
 @description('Auto-merge arming operator switch (issue #7). Only the exact value on enables unattended arming; default off ships to a ready PR awaiting manual merge. Enabling is a deliberate operator act.')
 param autoMergeArming string = 'off'
+
+@description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
+param budgetUsd string = '190'
+
+@description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
+param cutoffAt string = '2026-12-26T20:08:36Z'
 
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
@@ -448,6 +456,17 @@ var sharedEnv = [
     // VARSITY_AUTO_MERGE_ARMING=on at deploy time (issue #7).
     name: 'VARSITY_AUTO_MERGE_ARMING'
     value: autoMergeArming
+  }
+  {
+    // Stop line + cutoff (issue #13), always explicit: unset in
+    // code means not enforced, so the template must never omit
+    // these and silently drop the owner's stop/cutoff on deploy.
+    name: 'VARSITY_BUDGET_USD'
+    value: budgetUsd
+  }
+  {
+    name: 'VARSITY_CUTOFF_AT'
+    value: cutoffAt
   }
 ]
 

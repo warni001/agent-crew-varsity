@@ -55,3 +55,16 @@ param githubInstallationId = readEnvironmentVariable('VARSITY_GITHUB_INSTALLATIO
 // value 'on' enables unattended arming; set
 // VARSITY_AUTO_MERGE_ARMING=on deliberately to enable.
 param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'off')
+
+// OWNER NUMBERS: total stop line + cutoff (issue #13). Defaults
+// preserve the current $190 stop and 2026-12-26T20:08:36Z hard
+// deadline, and both are always wired explicitly to receiver and
+// task env — in code, unset means not enforced, so omitting them
+// here would silently drop the stop on deploy. Export
+// VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT to change them (owner
+// word on the new number first); a value changed only live is
+// reset by the next deploy run without the export. The budget
+// is an absolute cap on the durable total counter, not a
+// remaining-spend allowance. Invalid values refuse startup.
+param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
+param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '2026-12-26T20:08:36Z')

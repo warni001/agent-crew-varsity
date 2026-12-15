@@ -1,7 +1,7 @@
 """The spend gate: budgets, admission checks, fail-loud blocking.
 
-$3.00 per admission (shared across roles), $190 total stop line,
-count-only per-role counters, hard deadline. Stop lines, not hard
+$3.00 per admission (shared across roles), total stop line,
+count-only per-role counters, cutoff. Stop lines, not hard
 maxima: the crossing call completes (owner decision, FEATURE-MAP.md
 section 3). A store write that ultimately fails, or missing usage,
 blocks later admissions until reconciled -- never silent undercount.
@@ -18,14 +18,24 @@ undercount. No dollars are reserved; the flag tracks uncertainty
 only. A model request that raises also leaves the flag: without
 usage evidence the gate cannot prove the provider did not bill
 it, and clearing on a guess is the silent-undercount path.
+
+The total stop and cutoff are operator-configurable (issue #13):
+``VARSITY_BUDGET_USD`` / ``VARSITY_CUTOFF_AT``, each optional.
+Unset means that knob is not enforced; set means admission refuses
+past it, naming the configured value; invalid refuses startup,
+never silently disables. infra/main.bicep sets both explicitly
+(defaults: the owner's $190 stop and 2026-12-26T20:08:36Z cutoff),
+so a deploy cannot silently drop either. Direct construction
+without arguments keeps those same defaults.
 """
 
 import logging
+import os
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
@@ -53,8 +63,88 @@ from varsity.store import (
 _LOG = logging.getLogger(__name__)
 
 TASK_CAP_USD = Decimal("3")
+# Owner numbers (AGENTS.md): defaults, preserved unless the
+# operator configures VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT.
 TOTAL_STOP_USD = Decimal("190")
 DEADLINE = datetime(2026, 12, 26, 20, 8, 36, tzinfo=UTC)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GateConfig:
+    """Operator stop line + cutoff from the environment (issue #13).
+
+    Semantics, stated plainly: ``total_stop_usd`` is an absolute
+    cap on the durable total counter -- admission refuses when
+    recorded total spend is at/over it. It is NOT a
+    remaining-spend allowance and there is no baseline offset: to
+    allow $X more than has already been recorded, set it to
+    recorded-total + $X. ``deadline`` is the cutoff instant;
+    admission refuses at/after it.
+
+    Either field None (env var unset) means that knob is not
+    enforced. The total counter still records while unenforced
+    (count-only budget), so configuring a stop later does not
+    start from an undercount.
+    """
+
+    total_stop_usd: Decimal | None = None
+    deadline: datetime | None = None
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "GateConfig":
+        values = os.environ if env is None else env
+        return cls(
+            total_stop_usd=_parse_budget_usd(values.get("VARSITY_BUDGET_USD")),
+            deadline=_parse_cutoff_at(values.get("VARSITY_CUTOFF_AT")),
+        )
+
+
+def _parse_budget_usd(raw: str | None) -> Decimal | None:
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        raise ValueError(
+            "VARSITY_BUDGET_USD is set but blank; unset it to disable "
+            "the stop line, or set a non-negative dollar amount"
+        )
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        raise ValueError(
+            f"VARSITY_BUDGET_USD must be a non-negative dollar amount, got {raw!r}"
+        ) from None
+    # Decimal() accepts NaN/Infinity; neither is a stop line.
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(
+            f"VARSITY_BUDGET_USD must be a non-negative dollar amount, got {raw!r}"
+        )
+    return amount
+
+
+def _parse_cutoff_at(raw: str | None) -> datetime | None:
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        raise ValueError(
+            "VARSITY_CUTOFF_AT is set but blank; unset it to disable "
+            "the cutoff, or set an ISO 8601 instant with timezone, "
+            "e.g. 2026-12-26T20:08:36Z"
+        )
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(
+            "VARSITY_CUTOFF_AT must be an ISO 8601 instant with "
+            f"timezone, e.g. 2026-12-26T20:08:36Z, got {raw!r}"
+        ) from None
+    if moment.tzinfo is None:
+        raise ValueError(
+            "VARSITY_CUTOFF_AT must include a timezone offset, "
+            f"e.g. 2026-12-26T20:08:36Z, got {raw!r}"
+        )
+    return moment
 
 
 class AdmissionsBlockedError(Exception):
@@ -155,9 +245,20 @@ class SpendGate:
         ledger: SpendLedger | None = None,
         unresolved: UnresolvedRequestStore | None = None,
         task_cap_usd: Decimal = TASK_CAP_USD,
-        total_stop_usd: Decimal = TOTAL_STOP_USD,
-        deadline: datetime = DEADLINE,
+        total_stop_usd: Decimal | None = TOTAL_STOP_USD,
+        deadline: datetime | None = DEADLINE,
     ) -> None:
+        # None disables that knob (issue #13); a configured value
+        # is validated here too, so no caller can install a stop
+        # line that silently never trips.
+        if total_stop_usd is not None and (
+            not total_stop_usd.is_finite() or total_stop_usd < 0
+        ):
+            raise ValueError(
+                f"total_stop_usd must be non-negative and finite, got {total_stop_usd}"
+            )
+        if deadline is not None and deadline.tzinfo is None:
+            raise ValueError("deadline must be timezone-aware")
         self._store = _BlockingStore(store, self)
         self._prices = prices
         self.ledger: SpendLedger = ledger if ledger is not None else InMemorySpendLedger()
@@ -197,7 +298,13 @@ class SpendGate:
                     scope=lambda ctx: ctx.deps.admission_id,
                     name="task",
                 ),
-                Budget(usd=self._total_stop, window="total", name="total"),
+                # Unconfigured stop: count-only (usd omitted, as
+                # for roles below) so the total counter keeps
+                # recording while unenforced. usd=0 would mean
+                # exhausted, not disabled.
+                Budget(usd=self._total_stop, window="total", name="total")
+                if self._total_stop is not None
+                else Budget(window="total", name="total"),
                 # Count-only: no ceiling. usd=0 would mean exhausted.
                 Budget(
                     window="total",
@@ -324,20 +431,26 @@ class SpendGate:
         return await self.ledger.report(admission_id)
 
     def check_deadline(self, *, now: datetime | None = None) -> None:
-        """Refuse past the absolute hard deadline (credit expiry)."""
+        """Refuse past the configured cutoff, if one is configured.
+
+        Unconfigured (None) means not enforced (issue #13); the
+        deployed default is the absolute hard deadline.
+        """
         moment = now or datetime.now(UTC)
-        if moment >= self._deadline:
+        if self._deadline is not None and moment >= self._deadline:
             raise AdmissionsBlockedError(
                 f"past deadline {self._deadline.isoformat()}"
             )
 
     async def check_admission(self, *, now: datetime | None = None) -> None:
-        """Refuse before admitting work: blocked, deadline, flag, total.
+        """Refuse before admitting work: blocked, cutoff, flag, total.
 
         The unresolved-request flag is read from durable storage on
         every check, so a fresh gate in a fresh process refuses
         work a dead process left unreconciled (issue #4). A flag
         read that fails propagates: refuse, never read as clear.
+        A knob configured None is not enforced (issue #13); a
+        configured knob refuses past it, naming its value.
         """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(f"admissions blocked: {self._blocked_reason}")
@@ -347,12 +460,13 @@ class SpendGate:
             raise AdmissionsBlockedError(
                 f"admissions blocked: {self._unresolved_detail(unresolved)}"
             )
-        totals = await self._store.get_many([self._total_key()])
-        spent = totals.get(self._total_key(), Spent())
-        if spent.usd >= self._total_stop:
-            raise AdmissionsBlockedError(
-                f"total spend ${spent.usd} at/over stop line ${self._total_stop}"
-            )
+        if self._total_stop is not None:
+            totals = await self._store.get_many([self._total_key()])
+            spent = totals.get(self._total_key(), Spent())
+            if spent.usd >= self._total_stop:
+                raise AdmissionsBlockedError(
+                    f"total spend ${spent.usd} at/over stop line ${self._total_stop}"
+                )
 
     @staticmethod
     def _total_key() -> str:

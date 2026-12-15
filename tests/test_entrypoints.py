@@ -90,6 +90,51 @@ def test_malformed_pem_rejected(capsys: pytest.CaptureFixture[str]) -> None:
     assert "PEM" in capsys.readouterr().err
 
 
+def test_invalid_gate_knobs_refuse_startup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Issue #13: invalid VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT
+    # refuses startup on receiver and task alike, before serving
+    # or running -- never silently disables a configured stop.
+    for name, bad in (
+        ("VARSITY_BUDGET_USD", "eighty"),
+        ("VARSITY_BUDGET_USD", "-80"),
+        ("VARSITY_CUTOFF_AT", "next friday"),
+        ("VARSITY_CUTOFF_AT", "2026-12-26T20:08:36"),  # naive
+    ):
+        ran: list[str] = []
+
+        def serve(env: object) -> int:
+            ran.append("receiver")
+            return 0
+
+        def run(env: object) -> int:
+            ran.append("task")
+            return 0
+
+        receiver_env = _configured(RECEIVER_REQUIRED_ENV)
+        receiver_env[name] = bad
+        assert receiver_main(receiver_env, _serve=serve) == 2
+        assert name in capsys.readouterr().err
+
+        task_env = _configured(TASK_REQUIRED_ENV)
+        task_env[name] = bad
+        assert task_main(task_env, _run=run) == 2
+        assert name in capsys.readouterr().err
+        assert ran == []
+
+
+def test_valid_gate_knobs_start(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _configured(TASK_REQUIRED_ENV)
+    env["VARSITY_BUDGET_USD"] = "190"
+    env["VARSITY_CUTOFF_AT"] = "2026-12-26T20:08:36Z"
+    assert task_main(env, _run=lambda _env: 0) == 0
+    # Unset is also legal startup: that knob is not enforced.
+    assert task_main(_configured(TASK_REQUIRED_ENV), _run=lambda _env: 0) == 0
+
+
 def test_sandbox_refuses_secret_env_and_missing_mailbox(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -192,3 +237,31 @@ def test_sandbox_spec_factory_from_task_env_with_secrets() -> None:
         "FOUNDRY_ENDPOINT",
     ):
         assert leaked not in spec.env
+
+
+def test_receiver_gate_wires_durable_flag_and_configured_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Merge of issues #4/#8/#13: the receiver gate must consult
+    # the durable unresolved-request flag and the configured
+    # stop/cutoff -- not an in-memory flag or the $190/deadline
+    # defaults -- or it admits work the task gate would refuse
+    # (and refuses work an operator deliberately un-capped).
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    import varsity.entrypoints as entrypoints
+    from varsity.store import AzureTableUnresolvedRequestStore
+
+    monkeypatch.setattr(entrypoints, "_table_client", lambda _url: object())
+    monkeypatch.setattr(
+        entrypoints.GitHubClient, "from_env", classmethod(lambda cls, env: object())
+    )
+    env = _configured(RECEIVER_REQUIRED_ENV)
+    env["VARSITY_BUDGET_USD"] = "80"
+    env["VARSITY_CUTOFF_AT"] = "2027-01-01T00:00:00Z"
+    services = entrypoints._build_services(env)
+    gate = services.receiver._gate
+    assert isinstance(gate._unresolved, AzureTableUnresolvedRequestStore)
+    assert gate._total_stop == Decimal("80")
+    assert gate._deadline == datetime(2027, 1, 1, tzinfo=UTC)

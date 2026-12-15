@@ -21,7 +21,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
 from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
-from varsity.github import CheckRun, Issue, MergeResult, PullRequest, Review
+from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
@@ -30,6 +30,7 @@ from varsity.pipeline import (
     PipelineStall,
     SuiteResult,
     _State,
+    _format_issue_comments,
     is_protected_path,
 )
 from varsity.prices import PriceTable
@@ -47,11 +48,18 @@ PLAN = {
 APPROVE = {"approved": True, "findings": [], "fault_target": "none"}
 
 
-def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate) -> Agent[Any, Any]:
+def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate, prompts: list[tuple[str, str]] | None = None) -> Agent[Any, Any]:
     queue = deque(outputs)
 
     async def fake(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append(role)
+        if prompts is not None:
+            text = "\n".join(
+                str(getattr(part, "content", ""))
+                for message in messages
+                for part in getattr(message, "parts", [])
+            )
+            prompts.append((role, text))
         args = queue.popleft()
         tool = info.output_tools[-1] if args is None else info.output_tools[0]
         if args is None:
@@ -189,6 +197,7 @@ class FakeGitHub:
         self.reviews: list[Review] | None = None  # explicit override
         # CI knobs: a deque of per-read check lists, else green.
         self.check_sequence: deque[list[CheckRun]] = deque()
+        self.comments: list[Comment] = []
         self.checks: list[CheckRun] = [
             CheckRun(name="test", status="completed", conclusion="success")
         ]
@@ -222,6 +231,9 @@ class FakeGitHub:
             html_url="https://github.com/o/r/issues/1",
             updated_at=datetime.now(UTC),
         )
+
+    async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
+        return list(self.comments)
 
     async def list_pull_requests_by_head(
         self, repo: str, head_branch: str
@@ -328,21 +340,25 @@ def make_pipeline(
     existing_pr: bool = False,
     gate: SpendGate | None = None,
     config: PipelineConfig | None = None,
+    comments: list[Comment] | None = None,
+    prompts: list[tuple[str, str]] | None = None,
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
     gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
     workspace = FakeWorkspace(tmp_path, events)
     github = FakeGitHub(events, workspace, existing_pr=existing_pr)
+    github.comments = comments or []
     results = deque(tests or [SuiteResult(exit_code=0, output="ok")])
     agents = RoleAgents(
-        planner=fake_agent(Plan, plans or [PLAN], calls, "planner", gate),
+        planner=fake_agent(Plan, plans or [PLAN], calls, "planner", gate, prompts),
         builder=fake_agent(
             BuildReport,
             [{"summary": "done. Skipped: nothing. Risk: low."}] * 4,
             calls,
             "builder",
             gate,
+            prompts,
         ),
         reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
         auditor=fake_agent(
@@ -407,6 +423,51 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     assert events.index("checks") < events.index("arm")
     assert "create-pr-ready" not in events
     assert calls == ["planner", "builder", "reviewer"]
+
+
+def test_format_issue_comments_caps_latest_and_marks_truncation() -> None:
+    comments = [
+        Comment.model_validate(
+            {
+                "body": f"note {i} " + "x" * 5000,
+                "user": {"login": f"user{i}"},
+                "created_at": "2026-12-15T10:00:00Z",
+            }
+        )
+        for i in range(25)
+    ]
+    text = _format_issue_comments(comments)
+    assert "latest 20 of 25" in text
+    assert "[5 older comment(s) omitted]" in text
+    assert "user24 @ 2026-12-15T10:00:00+00:00" in text
+    assert "note 4 " not in text
+    assert "[comment truncated]" in text
+    assert _format_issue_comments([]) == ""
+
+
+async def test_planner_sees_issue_comments_builder_does_not(
+    tmp_path: Path,
+) -> None:
+    prompts: list[tuple[str, str]] = []
+    comments = [
+        Comment.model_validate(
+            {
+                "body": "Auditor prescription: use sys.executable in tests",
+                "user": {"login": "agent-crew-varsity[bot]"},
+                "created_at": "2026-12-15T08:00:00Z",
+            }
+        )
+    ]
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path, comments=comments, prompts=prompts
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    planner_prompt = next(t for role, t in prompts if role == "planner")
+    builder_prompt = next(t for role, t in prompts if role == "builder")
+    assert "Auditor prescription: use sys.executable" in planner_prompt
+    assert "agent-crew-varsity[bot] @" in planner_prompt
+    assert "Auditor prescription" not in builder_prompt
 
 
 async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
@@ -552,6 +613,7 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     planner_instructions = cast(str, agents.planner._instructions[0].instruction)  # noqa: SLF001
     auditor_instructions = cast(str, agents.auditor._instructions[0].instruction)  # noqa: SLF001
     assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
+    assert "Enumerate shell tools (command -v <name>" in builder_instructions
     # Verbatim in every role, not substance, not a reference.
     assert text in builder_instructions
     assert text in reviewer_instructions

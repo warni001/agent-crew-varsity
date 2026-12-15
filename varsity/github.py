@@ -553,8 +553,15 @@ class Issue(_Model):
         return value
 
 
+class _User(_Model):
+    login: str
+    type: str | None = None
+
+
 class Comment(_Model):
     body: str
+    user: _User | None = None
+    created_at: datetime | None = None
 
 
 class _Ref(_Model):
@@ -564,11 +571,6 @@ class _Ref(_Model):
 
 class _AutoMerge(_Model):
     merge_method: str | None = None
-
-
-class _User(_Model):
-    login: str
-    type: str | None = None
 
 
 class PullRequest(_Model):

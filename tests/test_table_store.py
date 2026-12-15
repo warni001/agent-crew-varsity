@@ -695,21 +695,42 @@ async def test_missing_usage_leaves_flag_for_new_process() -> None:
 
 
 async def test_mark_failure_refuses_before_model_invoked() -> None:
-    class FailingMarkStore(AzureTableUnresolvedRequestStore):
-        async def mark(self, request: UnresolvedRequest) -> bool:
-            raise ConnectionError("table down")
+    mark_error = ServiceRequestError("table write interrupted")
 
-    shared: SharedTable = {}
-    gate, fake = _durable_gate(shared)
+    class FailFirstCreate(FakeTable):
+        fail_next_create = True
+
+        async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]:
+            if self.fail_next_create:
+                self.fail_next_create = False
+                raise mark_error
+            return await super().create_entity(entity)
+
+    fake = FailFirstCreate()
+    flag = AzureTableUnresolvedRequestStore(fake)
     gate = SpendGate(
         AzureTableSpendStore(fake),
         PriceTable.load_default(),
-        unresolved=FailingMarkStore(fake),
+        unresolved=flag,
+        deadline=None,
     )
     calls: list[str] = []
-    with pytest.raises(AdmissionsBlockedError, match="refusing to issue"):
-        await _flag_agent(gate, _ok_model(calls)).run(
+    agent = _flag_agent(gate, _ok_model(calls))
+    await gate.check_admission()
+    with pytest.raises(AdmissionsBlockedError, match="refusing to issue") as refused:
+        await agent.run(
             "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+        )
+    assert refused.value.__cause__ is mark_error
+    assert calls == []
+    assert await flag.current() is None  # The failed mark wrote nothing.
+
+    blocked = "admissions blocked: .*mark failed"
+    with pytest.raises(AdmissionsBlockedError, match=blocked):
+        await gate.check_admission()
+    with pytest.raises(AdmissionsBlockedError, match=blocked):
+        await agent.run(
+            "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
         )
     assert calls == []
 

@@ -362,9 +362,9 @@ class SpendGate:
         try:
             marked = await self._unresolved.mark(request)
         except Exception as exc:
-            # The mark may or may not have landed; either way this
-            # request is not issued. If it landed, the flag blocks
-            # later admissions until reconciled.
+            # The mark may or may not have landed. Block this gate
+            # even if no durable flag was written.
+            self.block(f"unresolved-request flag mark failed: {exc!r}")
             raise AdmissionsBlockedError(
                 f"cannot durably mark model request unresolved, "
                 f"refusing to issue it: {exc!r}"

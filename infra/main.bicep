@@ -80,6 +80,9 @@ param githubAppId string = ''
 @description('GitHub App installation ID on warni001/agent-crew-varsity. Owner-supplied via VARSITY_GITHUB_INSTALLATION_ID; empty until the owner installs the App. Not a secret.')
 param githubInstallationId string = ''
 
+@description('Auto-merge arming operator switch (issue #7). Only the exact value on enables unattended arming; default off ships to a ready PR awaiting manual merge. Enabling is a deliberate operator act.')
+param autoMergeArming string = 'off'
+
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
@@ -439,6 +442,12 @@ var sharedEnv = [
   {
     name: 'VARSITY_GITHUB_INSTALLATION_ID'
     value: githubInstallationId
+  }
+  {
+    // Arming switch, explicit off unless the operator sets
+    // VARSITY_AUTO_MERGE_ARMING=on at deploy time (issue #7).
+    name: 'VARSITY_AUTO_MERGE_ARMING'
+    value: autoMergeArming
   }
 ]
 

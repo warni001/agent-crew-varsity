@@ -554,7 +554,7 @@ def _durable_gate(
     *,
     ledger: InMemorySpendLedger | None = None,
     unresolved: UnresolvedRequestStore | None = None,
-    deadline: datetime | None = None,
+    deadline: datetime | None = datetime(2026, 12, 26, tzinfo=UTC),
 ) -> tuple[SpendGate, FakeTable]:
     fake = FakeTable(shared)
     gate = SpendGate(
@@ -566,7 +566,7 @@ def _durable_gate(
             if unresolved is not None
             else AzureTableUnresolvedRequestStore(fake)
         ),
-        deadline=deadline if deadline is not None else datetime(2026, 12, 26, tzinfo=UTC),
+        deadline=deadline,
     )
     return gate, fake
 
@@ -694,24 +694,37 @@ async def test_missing_usage_leaves_flag_for_new_process() -> None:
         await gate2.check_admission()
 
 
-async def test_mark_failure_refuses_before_model_invoked() -> None:
+@pytest.mark.parametrize(
+    ("commit_first", "fail_recovery"),
+    [(False, False), (True, False), (False, True)],
+    ids=["before-commit", "commit-then-error", "recovery-failure"],
+)
+async def test_mark_failure_refuses_before_model_invoked(
+    commit_first: bool, fail_recovery: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     mark_error = ServiceRequestError("table write interrupted")
 
-    class FailFirstCreate(FakeTable):
+    class FailingCreate(FakeTable):
         fail_next_create = True
+        committed: tuple[dict[str, Any], str] | None = None
 
         async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]:
             if self.fail_next_create:
                 self.fail_next_create = False
+                if commit_first:
+                    await super().create_entity(entity)
+                    props, etag = self.entities[entity["RowKey"]]
+                    self.committed = (props.copy(), etag)
                 raise mark_error
+            if fail_recovery:
+                raise ServiceRequestError("recovery write interrupted")
             return await super().create_entity(entity)
 
-    fake = FailFirstCreate()
-    flag = AzureTableUnresolvedRequestStore(fake)
+    fake = FailingCreate()
     gate = SpendGate(
         AzureTableSpendStore(fake),
         PriceTable.load_default(),
-        unresolved=flag,
+        unresolved=AzureTableUnresolvedRequestStore(fake),
         deadline=None,
     )
     calls: list[str] = []
@@ -723,16 +736,39 @@ async def test_mark_failure_refuses_before_model_invoked() -> None:
         )
     assert refused.value.__cause__ is mark_error
     assert calls == []
-    assert await flag.current() is None  # The failed mark wrote nothing.
+
+    later = AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+    shared = fake.entities
+    if not fail_recovery:
+        durable_block = "admissions blocked: unresolved model request .*issue-1"
+        admission_gate, _ = _durable_gate(shared, deadline=None)
+        with pytest.raises(AdmissionsBlockedError, match=durable_block):
+            await admission_gate.check_admission()
+        # Model entry on an untouched gate must refuse without an admission check.
+        request_gate, _ = _durable_gate(shared, deadline=None)
+        with pytest.raises(AdmissionsBlockedError, match=durable_block):
+            await _flag_agent(request_gate, _ok_model(calls)).run("x", deps=later)
 
     blocked = "admissions blocked: .*mark failed"
     with pytest.raises(AdmissionsBlockedError, match=blocked):
         await gate.check_admission()
     with pytest.raises(AdmissionsBlockedError, match=blocked):
-        await agent.run(
-            "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
-        )
+        await agent.run("x", deps=later)
     assert calls == []
+
+    if fail_recovery:
+        assert not shared
+        assert "could not confirm shared accounting block" in caplog.text
+        return
+
+    if commit_first:
+        assert shared["current"] == fake.committed  # Properties and etag unchanged.
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    current = await flag.current()
+    assert current is not None and current.admission_id == "issue-1"
+    assert await flag.clear(current.request_id)
+    reconciled_gate, _ = _durable_gate(shared, deadline=None)
+    await reconciled_gate.check_admission()
 
 
 async def test_existing_flag_refuses_admission_and_request() -> None:

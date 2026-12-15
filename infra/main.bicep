@@ -94,8 +94,8 @@ param budgetUsd string = '190'
 @description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
 param cutoffAt string = '2026-12-26T20:08:36Z'
 
-@description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Default every 5 minutes is a backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
-param reconcileCron string = '*/5 * * * *'
+@description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
+param reconcileCron string = '*/30 * * * *'
 
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true

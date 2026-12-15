@@ -363,7 +363,7 @@ def test_bicep_scheduled_reconcile_job_shape() -> None:
     bicep = (
         Path(__file__).resolve().parent.parent / "infra" / "main.bicep"
     ).read_text()
-    assert "param reconcileCron string = '*/5 * * * *'" in bicep
+    assert "param reconcileCron string = '*/30 * * * *'" in bicep
     block = bicep.split("resource reconcileJob", 1)[1].split(
         "// Builder sandbox job", 1
     )[0]

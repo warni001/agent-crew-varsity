@@ -27,6 +27,7 @@ from enum import StrEnum
 from typing import Any, Protocol, cast
 from urllib.parse import quote
 
+from azure.data.tables import TableEntity
 from pydantic import BaseModel, ConfigDict, Field
 
 from varsity.models import TaskOutcome, TaskStatus
@@ -295,9 +296,13 @@ class InMemoryControlStore:
 class ControlTableClientLike(Protocol):
     """The slice of azure.data.tables.aio.TableClient the store uses."""
 
-    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]: ...
+    async def get_entity(self, partition_key: str, row_key: str) -> TableEntity: ...
 
-    async def list_entities(self, query_filter: str) -> Any: ...
+    # SDK: plain def returning AsyncItemPaged; list_entities has
+    # no filter parameter (kwargs-only), filtering is query_entities.
+    def query_entities(
+        self, query_filter: str, *, parameters: dict[str, Any]
+    ) -> Any: ...
 
     async def submit_transaction(self, operations: list[Any]) -> list[Any]: ...
 
@@ -333,12 +338,17 @@ class AzureTableControlStore:
         }
 
     @staticmethod
-    def _from_entity(entity: Mapping[str, Any]) -> StoredRow:
+    def _from_entity(entity: TableEntity) -> StoredRow:
         return StoredRow(
             key=str(entity["journal_key"]),
             payload=dict(json.loads(str(entity["payload"]))),
             version=int(entity["version"]),
-            etag=str(entity["etag"]) if entity.get("etag") is not None else None,
+            # SDK TableEntity: etag lives in .metadata, not a key.
+            etag=(
+                str(entity.metadata["etag"])
+                if entity.metadata.get("etag") is not None
+                else None
+            ),
         )
 
     async def get_row(self, key: str) -> StoredRow | None:
@@ -354,8 +364,8 @@ class AzureTableControlStore:
         # shortcut: partition scan at crew volume; add a RowKey
         # range query if control history grows past a few thousand.
         rows: list[StoredRow] = []
-        async for entity in await self._client.list_entities(
-            f"PartitionKey eq '{PARTITION_KEY}'"
+        async for entity in self._client.query_entities(
+            "PartitionKey eq @partition", parameters={"partition": PARTITION_KEY}
         ):
             row = self._from_entity(entity)
             if row.key.startswith(prefix):
@@ -481,22 +491,35 @@ class ControlJournal:
         recorded or the issue pointer moved under us; the caller
         re-reads and classifies (duplicate vs. active admission).
         """
+        # Version and etag bind from the same read: mixing an earlier
+        # expected_version with a fresh etag defeats CAS (the write
+        # succeeds against a row that already moved, version going
+        # backwards). If the row moved since the caller's read, that
+        # is a conflict for the caller to re-classify, not a write.
+        issue_row = await self._store.get_row(_issue_key(admission.repo, admission.issue_number))
+        if (issue_row is None) != (expected_issue is None) or (
+            issue_row is not None
+            and expected_issue is not None
+            and issue_row.version != expected_issue.version
+        ):
+            raise JournalConflictError(
+                _issue_key(admission.repo, admission.issue_number)
+            )
         issue = IssueState(
             repo=admission.repo,
             issue_number=admission.issue_number,
             current_admission_id=admission.admission_id,
             generation=admission.generation,
             status=admission.status.value,
-            version=expected_issue.version if expected_issue else 0,
+            version=issue_row.version if issue_row else 0,
         )
-        issue_row = await self._store.get_row(_issue_key(admission.repo, admission.issue_number))
         operations = [
             RowOperation(key=_delivery_key(delivery.delivery_id), payload=_dump(delivery)),
             RowOperation(key=_admission_key(admission.admission_id), payload=_dump(admission)),
             RowOperation(
                 key=_issue_key(admission.repo, admission.issue_number),
                 payload=_dump(issue),
-                expected_version=expected_issue.version if expected_issue else None,
+                expected_version=issue_row.version if issue_row else None,
                 etag=issue_row.etag if issue_row else None,
             ),
         ]
@@ -521,18 +544,20 @@ class ControlJournal:
                 etag=row.etag,
             )
         ]
-        issue = await self.get_issue_state(admission.repo, admission.issue_number)
+        # One read binds issue state, version, and etag together.
+        issue_row = await self._store.get_row(
+            _issue_key(admission.repo, admission.issue_number)
+        )
+        issue = _hydrate(IssueState, issue_row) if issue_row else None
         if issue is not None and issue.current_admission_id == admission.admission_id:
-            issue_row = await self._store.get_row(
-                _issue_key(admission.repo, admission.issue_number)
-            )
+            assert issue_row is not None
             mirrored = issue.model_copy(update={"status": updated.status.value})
             operations.append(
                 RowOperation(
                     key=_issue_key(admission.repo, admission.issue_number),
                     payload=_dump(mirrored),
-                    expected_version=issue.version,
-                    etag=issue_row.etag if issue_row else None,
+                    expected_version=issue_row.version,
+                    etag=issue_row.etag,
                 )
             )
         stored = await self._store.transact(operations)

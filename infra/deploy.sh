@@ -378,6 +378,16 @@ else
   echo "warning: no Key Vault in $RESOURCE_GROUP yet — first bootstrap. The deployment below creates the vault but will fail on the missing secret references; this script then ensures the secrets, and a re-run of deploy.sh lands clean." >&2
 fi
 
+# Compile gate: a bicep syntax/validation break must abort here,
+# before any Azure side effect or webhook update. (Dec 15: an
+# unescaped apostrophe broke main.bicep; the deployment failed
+# with no operations, the empty failure list read as the known
+# RequestConflict no-op, and the script continued to the webhook
+# step against a deployment that never happened.)
+echo "Compiling infra/main.bicep + main.bicepparam ..."
+az bicep build --file main.bicep --stdout >/dev/null
+az bicep build-params --file main.bicepparam --stdout >/dev/null
+
 echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
@@ -396,7 +406,13 @@ DEPLOY_FAILED=false
 if [ "$DEPLOY_STATUS" -ne 0 ]; then
   FAILED_CODES="$(az deployment operation group list -g "$RESOURCE_GROUP" -n main --query "[?properties.provisioningState=='Failed'].properties.statusMessage.error.code" -o tsv 2>/dev/null || true)"
   NON_CONFLICT_FAILURES="$(printf '%s\n' "$FAILED_CODES" | grep -v -e '^RequestConflict$' -e '^$' || true)"
-  if [ -n "$NON_CONFLICT_FAILURES" ]; then
+  if [ -z "$(printf '%s' "$FAILED_CODES" | tr -d '[:space:]')" ]; then
+    # Nonzero exit with zero failed operations is a compile or
+    # validation failure, not a deployment outcome. Never read
+    # an empty failure list as the RequestConflict no-op.
+    echo "error: deployment command failed with no failed operations recorded (compile/validation failure?). Aborting before secret/webhook steps." >&2
+    exit 1
+  elif [ -n "$NON_CONFLICT_FAILURES" ]; then
     DEPLOY_FAILED=true
     echo "warning: deployment reported Failed (codes: $(printf '%s' "$NON_CONFLICT_FAILURES" | tr '\n' ' ')). Continuing to the secret/webhook steps; if this was first bootstrap, re-run deploy.sh after they complete." >&2
   else

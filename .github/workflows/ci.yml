@@ -14,3 +14,11 @@ jobs:
       - run: uv sync --group dev
       - run: uv run mypy
       - run: uv run pytest -q
+  bicep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Compile gate: syntax breaks (e.g. unescaped apostrophe in
+      # a @description string, Dec 15) fail the PR, not the deploy.
+      - run: az bicep build --file infra/main.bicep --stdout > /dev/null
+      - run: az bicep build-params --file infra/main.bicepparam --stdout > /dev/null

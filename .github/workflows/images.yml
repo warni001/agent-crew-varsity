@@ -108,13 +108,13 @@ jobs:
           # address of exactly what was pushed (sha256:<64 hex>).
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "$TARGET digest output missing or malformed: $DIGEST" >&2; exit 1
+          fi
           if [ "$TARGET" = sandbox ]; then
-            if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "sandbox digest output missing or malformed: $DIGEST" >&2; exit 1
-            fi
             value="$IMAGE@$DIGEST"
           else
-            value="$IMAGE:$SHA"
+            value="$IMAGE:$SHA@$DIGEST"
           fi
           {
             echo "### $TARGET image"
@@ -123,3 +123,182 @@ jobs:
             echo '```'
             echo "Export as VARSITY_IMAGE (runtime, commit-SHA tag) or VARSITY_SANDBOX_IMAGE (sandbox, digest-pinned) for infra/deploy.sh. The GHCR package must be public; no registry credentials are wired."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Auto-deploy, copied from agent-crew's crew-image.yml deploy job
+  # (built Nov 19, 2026, verified live; rollback on failed smoke
+  # verified Dec 2, 2026): a push to main deploys itself, so nobody
+  # runs deploy.sh for an image rollout — deploy.sh stays for
+  # infra/bicep/secrets changes and first bootstrap (it creates
+  # the deploy SP, sets AZURE_DEPLOY_CREDENTIALS, and creates the
+  # smoke Job; until it has run once with this code, this job
+  # fails loud at Azure login or the watch, and rolls nothing
+  # back). Guards, in order: publish must pass, the CI run for
+  # this commit must conclude success, both sha-tagged manifests
+  # must resolve, and the new revision must exist on the new
+  # image. It cannot report ready at scale-to-zero — the smoke
+  # Job in the watch step is the proof the new image works.
+  # Deploys serialize (concurrency, no cancel) so two pushes
+  # deploy in order instead of racing. A deploy restarts the
+  # receiver container, not a running Job — Jobs run to
+  # completion — so the cost is a cold receiver, not duplicated
+  # work. Fork rule: push-to-main only, never a PR, never fork
+  # code; pull_request runs above carry no secrets.
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-varsity
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RG: rg-agent-crew-varsity
+      RUNTIME_IMAGE: ghcr.io/warni001/agent-crew-varsity
+      SANDBOX_IMAGE: ghcr.io/warni001/agent-crew-varsity-sandbox
+    steps:
+      # The `gh` CLI resolves the repo from the checkout; without
+      # this step it fails with "not a git repository" (agent-crew
+      # first live deploy run, 2026-11-19).
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Wait for CI on this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # CI runs in a separate workflow, so wait for its run for
+          # this commit to conclude — deploy nothing on red/missing.
+          for _ in $(seq 1 40); do
+            RUN_JSON=$(gh run list --workflow ci.yml --limit 10 --json status,conclusion,headSha --jq "[.[] | select(.headSha == \"$GITHUB_SHA\")][0] // empty")
+            if [ -n "$RUN_JSON" ]; then
+              STATUS=$(echo "$RUN_JSON" | jq -r .status)
+              CONCLUSION=$(echo "$RUN_JSON" | jq -r .conclusion)
+              if [ "$STATUS" = "completed" ]; then
+                [ "$CONCLUSION" = "success" ] || { echo "CI concluded: $CONCLUSION — not deploying."; exit 1; }
+                echo "CI passed for $GITHUB_SHA."
+                exit 0
+              fi
+            fi
+            sleep 15
+          done
+          echo "CI did not conclude within 10 minutes — not deploying."
+          exit 1
+
+      # Digest-pin everything deployed: resolve both sha tags to
+      # digests here, so the receiver, Jobs, and the
+      # VARSITY_SANDBOX_IMAGE env all carry the exact content
+      # address this run published (the sandbox launch contract
+      # requires a digest pin; a tag is a mutable reference).
+      - name: Resolve digest-pinned images
+        id: images
+        run: |
+          for pair in "runtime $RUNTIME_IMAGE" "sandbox $SANDBOX_IMAGE"; do
+            set -- $pair
+            DIGEST=$(docker buildx imagetools inspect "$2:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+            if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "$1 digest missing or malformed: $DIGEST" >&2; exit 1
+            fi
+            echo "$1=$2:$GITHUB_SHA@$DIGEST" >> "$GITHUB_OUTPUT"
+            echo "$1 image: $2:$GITHUB_SHA@$DIGEST"
+          done
+
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_DEPLOY_CREDENTIALS }}
+
+      # The rollback step needs the revision that is good now,
+      # before the update mints a new one. If the new revision
+      # crash-loops or goes silent, the watch reactivates this one.
+      - name: Record the last good revision
+        id: last-good
+        run: |
+          # latestReadyRevisionName is null at scale-to-zero, so
+          # read the newest active revision from the revision list
+          # (oldest-first; sort by createdTime, take the last).
+          PREVIOUS=$(az containerapp revision list -g "$RG" -n ca-varsity-receiver --query 'sort_by([?properties.active==`true`], &properties.createdTime)[-1].name' -o tsv)
+          echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          echo "Last good revision: $PREVIOUS"
+
+      - name: Update the receiver
+        env:
+          IMAGE: ${{ steps.images.outputs.runtime }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          # The suffix carries the run attempt: a re-run for the
+          # same sha must mint a new revision, not collide with
+          # the first attempt's (possibly rolled-back) one
+          # (agent-crew, Nov 27).
+          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
+          az containerapp update -g "$RG" -n ca-varsity-receiver \
+            --image "$IMAGE" \
+            --revision-suffix "$SUFFIX"
+
+      - name: Update the Jobs
+        env:
+          IMAGE: ${{ steps.images.outputs.runtime }}
+          SANDBOX: ${{ steps.images.outputs.sandbox }}
+        run: |
+          # Update every Job here so a merge alone moves
+          # everything; Jobs left on the deploy.sh image are how
+          # agent-crew's smoke Job tested old code (Dec 2, 2026).
+          # Task and reconcile also carry VARSITY_SANDBOX_IMAGE:
+          # the sandbox digest they launch must move with the
+          # sandbox Job's own image, or the builder runs stale.
+          az containerapp job update -g "$RG" -n ca-varsity-task \
+            --image "$IMAGE" \
+            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          az containerapp job update -g "$RG" -n ca-varsity-reconcile \
+            --image "$IMAGE" \
+            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          az containerapp job update -g "$RG" -n ca-varsity-sandbox \
+            --image "$SANDBOX"
+          # The smoke Job is created by deploy.sh (bicep); before
+          # the first deploy.sh with it, there is nothing to
+          # update — warn, and the watch below fails loud
+          # unverifiable instead of rolling back.
+          if az containerapp job show -g "$RG" -n ca-varsity-smoke >/dev/null 2>&1; then
+            az containerapp job update -g "$RG" -n ca-varsity-smoke \
+              --image "$IMAGE"
+          else
+            echo "warning: ca-varsity-smoke does not exist yet; run infra/deploy.sh once to create it." >&2
+          fi
+
+      - name: Verify the new revision landed
+        env:
+          IMAGE: ${{ steps.images.outputs.runtime }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
+          EXPECTED="ca-varsity-receiver--$SUFFIX"
+          # A revision cannot report ready at scale-to-zero, so
+          # this only checks it exists, is active, and runs the
+          # new image. The smoke Job below is the real proof.
+          for _ in $(seq 1 12); do
+            IMAGE_GOT=$(az containerapp revision show -g "$RG" -n ca-varsity-receiver --revision "$EXPECTED" --query properties.template.containers[0].image -o tsv 2>/dev/null)
+            ACTIVE_GOT=$(az containerapp revision show -g "$RG" -n ca-varsity-receiver --revision "$EXPECTED" --query properties.active -o tsv 2>/dev/null)
+            if [ "$IMAGE_GOT" = "$IMAGE" ] && [ "$ACTIVE_GOT" = "true" ]; then
+              echo "Revision $EXPECTED is active on the new image."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Revision $EXPECTED did not land on the new image."
+          exit 1
+
+      # A bad change that passes tests still ships, and the crew
+      # cannot repair itself. The watch starts the smoke Job: a
+      # Succeeded execution means healthy; Failed/timed-out
+      # reactivates the last good revision, deactivates the new
+      # one, and fails this job loudly (exit 1). Exit 2 (cannot
+      # verify) also fails the job but rolls nothing back.
+      - name: Watch the new revision, roll back if unhealthy
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
+          python3 scripts/rollback_watch.py \
+            --new-revision "ca-varsity-receiver--$SUFFIX" \
+            --previous-revision "${{ steps.last-good.outputs.revision }}"

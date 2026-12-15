@@ -456,14 +456,16 @@ async def _reconcile_from_env(env: Mapping[str, str]) -> dict[str, int]:
     }
 
 
-def _reconcile_loop(env: Mapping[str, str], stop: threading.Event) -> None:
-    """Receiver timer: startup pull, then a liveness pass each minute."""
-    while not stop.is_set():
-        try:
-            asyncio.run(_reconcile_from_env(env))
-        except Exception:
-            _LOG.exception("receiver reconcile pass failed")
-        stop.wait(60)
+def _startup_reconcile(env: Mapping[str, str]) -> None:
+    """One reconcile/pull pass at startup: lost deliveries still admit.
+
+    Periodic reconcile belongs to the scheduled Container Apps job
+    (ca-varsity-reconcile), not an in-process polling loop.
+    """
+    try:
+        asyncio.run(_reconcile_from_env(env))
+    except Exception:
+        _LOG.exception("receiver startup reconcile failed")
 
 
 def receiver_main(
@@ -484,18 +486,15 @@ def receiver_main(
     port = int(env.get("VARSITY_RECEIVER_PORT") or "8080")
     server = ThreadingHTTPServer(("0.0.0.0", port), _receiver_handler(env))
     server.daemon_threads = True
-    stop = threading.Event()
-    timer = threading.Thread(
-        target=_reconcile_loop, args=(env, stop), daemon=True, name="varsity-reconcile"
-    )
-    timer.start()
+    threading.Thread(
+        target=_startup_reconcile, args=(env,), daemon=True, name="varsity-startup"
+    ).start()
     _LOG.info("varsity receiver listening on port %d", port)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        stop.set()
         server.server_close()
     return 0
 

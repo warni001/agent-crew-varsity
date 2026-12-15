@@ -864,10 +864,10 @@ class ReconcileSummary:
 class Reconciler:
     """One liveness pass: fence, settlement, admissions, pull.
 
-    Idempotent and safe to run from the receiver timer or a task-mode
+    Idempotent and safe to run from receiver startup or a task-mode
     reconcile execution. Stages are isolated: one raising stage is
     logged and the later stages still run, so a poisoned settlement
-    cannot block admission starts every minute.
+    cannot block admission starts.
 
     shortcut: mailbox blobs orphaned by a hard task death are not
     swept here (the pipeline deletes its mailbox on every finally

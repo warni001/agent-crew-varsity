@@ -59,6 +59,8 @@ from typing import Any, Protocol
 
 from azure.data.tables import TableEntity
 
+from varsity.store import entity_int
+
 __all__ = [
     "GLOBAL_STOP_ID",
     "AdmissionRefusedError",
@@ -242,9 +244,9 @@ def _from_entity(entity: dict[str, Any]) -> FenceRecord:
         admission_id=str(entity["RowKey"]),
         state=FenceState(str(entity["state"])),
         repo=str(entity["repo"]) if entity.get("repo") is not None else None,
-        pr_number=int(entity["pr_number"]) if entity.get("pr_number") is not None else None,
+        pr_number=entity_int(entity["pr_number"]) if entity.get("pr_number") is not None else None,
         head_sha=str(entity["head_sha"]) if entity.get("head_sha") is not None else None,
-        version=int(entity["version"]),
+        version=entity_int(entity["version"]),
     )
 
 

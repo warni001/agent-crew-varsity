@@ -673,3 +673,153 @@ async def test_arm_start_task_merges_env_preserving_secret_refs() -> None:
     }
     assert env["VARSITY_ADMISSION_ID"]["value"] == "adm-1"
     assert env["VARSITY_START_ATTEMPT"]["value"] == "attempt-1"
+
+
+async def test_pipeline_crash_settles_stalled_cost_unknown() -> None:
+    """Issue #11: a runner that raises still journals + settles.
+
+    The hand-copied stalled payload omitted cost_unknown, so
+    record_and_settle raised ValueError and the admission wedged
+    RUNNING with no outcome, comment, or stall tag.
+    """
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    result = await run_admission(
+        context, pipeline, start_attempt="attempt-1", execution_id="exec-1"
+    )
+    assert result.code == 0
+    assert result.disposition == "settled"
+    assert "stalled" in rig.github.labels
+    assert len(rig.github.comments) == 1
+    assert "RuntimeError: boom" in rig.github.comments[0].body
+    assert "Cost: unknown" in rig.github.comments[0].body
+    outcome = await rig.journal.get_outcome("adm-1")
+    assert outcome is not None
+    assert outcome.outcome["cost_unknown"] is True
+    settled = await rig.journal.get_admission("adm-1")
+    assert settled is not None
+    assert settled.status is AdmissionStatus.SETTLED
+
+
+async def test_mark_settled_one_transaction_and_reconcile_repairs_split() -> None:
+    """Issue #11: final writes commit atomically; legacy split repaired."""
+
+    class CountingStore(InMemoryControlStore):
+        transacts = 0
+
+        async def transact(self, operations: Any) -> Any:
+            self.transacts += 1
+            return await super().transact(operations)
+
+    store = CountingStore()
+    journal = ControlJournal(store)
+    github = FakeGitHub()
+    settlement = SettlementService(journal, github)
+    await journal.claim_admission(
+        AdmissionRecord(
+            admission_id="adm-1",
+            repo=REPO,
+            issue_number=7,
+            delivery_id="d-1",
+            generation="gen",
+            status=AdmissionStatus.RUNNING,
+        ),
+        DeliveryRecord(
+            delivery_id="d-1",
+            repo=REPO,
+            issue_number=7,
+            generation="gen",
+            disposition="admitted",
+            admission_id="adm-1",
+        ),
+        expected_issue=None,
+    )
+    record = await journal.record_outcome(_outcome())
+    store.transacts = 0
+    await journal.mark_settled(record)
+    assert store.transacts == 1  # outcome + admission + issue, one EGT
+    admission = await journal.get_admission("adm-1")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.SETTLED
+
+    # Simulate the pre-fix crash between the two final writes:
+    # outcome settled + effects verified, admission left behind.
+    rig = _rig()
+    await _seed_admission(rig)
+    result = await rig.settlement.record_and_settle(_outcome())
+    assert result.settled
+    await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.OUTCOME_RECORDED
+    )
+    repaired = await rig.settlement.reconcile_all()
+    assert [entry.settled for entry in repaired] == [True]
+    admission = await rig.journal.get_admission("adm-1")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.SETTLED
+    assert len(rig.github.comments) == 1  # repair duplicates nothing
+
+
+async def test_dead_running_held_stalled_fresh_running_untouched() -> None:
+    """Issue #11: hard-killed task = operator hold, never wedged/replayed."""
+    rig = _rig()
+    await _seed_admission(rig)  # RUNNING, fresh
+    assert await rig.settlement.reconcile_all() == []
+    assert await rig.journal.get_outcome("adm-1") is None
+    assert "stalled" not in rig.github.labels
+
+    await rig.journal.update_admission_retry(
+        "adm-1", claimed_at=datetime.now(UTC) - timedelta(hours=2)
+    )
+    results = await rig.settlement.reconcile_all()
+    assert [entry.settled for entry in results] == [True]
+    assert "stalled" in rig.github.labels
+    assert rig.github.state == "open"  # held, not closed
+    assert len(rig.github.comments) == 1
+    assert "Cost: unknown" in rig.github.comments[0].body
+    outcome = await rig.journal.get_outcome("adm-1")
+    assert outcome is not None
+    assert outcome.outcome["status"] == "stalled"
+    assert outcome.outcome["cost_unknown"] is True
+    admission = await rig.journal.get_admission("adm-1")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.SETTLED
+
+
+async def test_concurrent_settlement_drivers_post_one_comment() -> None:
+    """Issue #11: claim before comment post; no duplicate done-note."""
+
+    class SlowGitHub(FakeGitHub):
+        async def create_issue_comment(
+            self, repo: str, number: int, body: str
+        ) -> Comment:
+            await asyncio.sleep(0.05)  # both drivers pass the marker check
+            return await super().create_issue_comment(repo, number, body)
+
+    rig = _rig(SlowGitHub())
+    await _seed_admission(rig)
+    record = await rig.journal.record_outcome(_outcome())
+    first, second = await asyncio.gather(
+        rig.settlement.settle(record), rig.settlement.settle(record)
+    )
+    assert len(rig.github.comments) == 1
+    assert sorted([first.settled, second.settled]) == [False, True]
+    # The losing driver left it pending, not duplicated; sweep settles.
+    await rig.settlement.reconcile_all()
+    assert len(rig.github.comments) == 1
+    admission = await rig.journal.get_admission("adm-1")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.SETTLED

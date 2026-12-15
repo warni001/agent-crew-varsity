@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from varsity.control import (
     ACTIVE_ADMISSION_STATUSES,
+    CLAIM_STALE_AFTER,
     AdmissionRecord,
     AdmissionStatus,
     ControlJournal,
@@ -46,6 +47,7 @@ from varsity.control import (
 from varsity.fence import AdmissionRefusedError, KillFence
 from varsity.github import Issue
 from varsity.isolation import SandboxSpec, validate_sandbox_spec
+from varsity.models import TaskOutcome, TaskStatus
 from varsity.settlement import SettlementService
 
 __all__ = [
@@ -70,10 +72,6 @@ _ADMISSION_ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
 # start is presumed lost and liveness may claim a fresh attempt.
 # Upgrade to ARM execution lookup if starts routinely run longer.
 _STARTING_STALE_AFTER = timedelta(minutes=5)
-# shortcut: a task claim older than the 59-minute task limit plus
-# margin may be reclaimed by a retry execution; upgrade to a lease
-# heartbeat if task limits grow.
-_CLAIM_STALE_AFTER = timedelta(minutes=65)
 
 
 def verify_signature(secret: str, body: bytes, signature: str) -> bool:
@@ -776,26 +774,22 @@ def _outcome_payload(raw: Any) -> dict[str, Any]:
 
 
 def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
-    """Exact models.TaskOutcome payload for a pipeline that crashed."""
-    return {
-        "status": "stalled",
-        "admission_id": admission.admission_id,
-        "repo": admission.repo,
-        "issue_number": admission.issue_number,
-        "task_branch": f"crew/task-{admission.issue_number}",
-        "pr_number": None,
-        "pr_url": None,
-        "head_sha": None,
-        "tree_sha": None,
-        "tested_tree_sha": None,
-        "tested_fingerprint": None,
-        "cost_by_role": {},
-        "total_cost_usd": "0",
-        "findings": [],
-        "stall_reason": reason[:1000],
-        "prescription": None,
-        "fence_state": None,
-    }
+    """Exact models.TaskOutcome payload for a pipeline that crashed.
+
+    Built as the model itself, never a hand-copied field dict: the
+    hand copy omitted ``cost_unknown`` and every crash settlement
+    died in validate_outcome_payload (issue #11). Cost is unknown,
+    not zero -- a crashed pipeline may have spent before dying.
+    """
+    return TaskOutcome(
+        status=TaskStatus.STALLED,
+        admission_id=admission.admission_id,
+        repo=admission.repo,
+        issue_number=admission.issue_number,
+        task_branch=f"crew/task-{admission.issue_number}",
+        cost_unknown=True,
+        stall_reason=reason[:1000],
+    ).model_dump(mode="json")
 
 
 async def run_admission(
@@ -854,7 +848,7 @@ async def run_admission(
         and (
             current.claim_id is None
             or current.claimed_at is None
-            or claimed_at - current.claimed_at >= _CLAIM_STALE_AFTER
+            or claimed_at - current.claimed_at >= CLAIM_STALE_AFTER
         ),
         status=AdmissionStatus.RUNNING,
         execution_id=execution_id or admission.execution_id,

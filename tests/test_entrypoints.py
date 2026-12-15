@@ -90,6 +90,51 @@ def test_malformed_pem_rejected(capsys: pytest.CaptureFixture[str]) -> None:
     assert "PEM" in capsys.readouterr().err
 
 
+def test_invalid_gate_knobs_refuse_startup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Issue #13: invalid VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT
+    # refuses startup on receiver and task alike, before serving
+    # or running -- never silently disables a configured stop.
+    for name, bad in (
+        ("VARSITY_BUDGET_USD", "eighty"),
+        ("VARSITY_BUDGET_USD", "-80"),
+        ("VARSITY_CUTOFF_AT", "next friday"),
+        ("VARSITY_CUTOFF_AT", "2026-12-26T20:08:36"),  # naive
+    ):
+        ran: list[str] = []
+
+        def serve(env: object) -> int:
+            ran.append("receiver")
+            return 0
+
+        def run(env: object) -> int:
+            ran.append("task")
+            return 0
+
+        receiver_env = _configured(RECEIVER_REQUIRED_ENV)
+        receiver_env[name] = bad
+        assert receiver_main(receiver_env, _serve=serve) == 2
+        assert name in capsys.readouterr().err
+
+        task_env = _configured(TASK_REQUIRED_ENV)
+        task_env[name] = bad
+        assert task_main(task_env, _run=run) == 2
+        assert name in capsys.readouterr().err
+        assert ran == []
+
+
+def test_valid_gate_knobs_start(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _configured(TASK_REQUIRED_ENV)
+    env["VARSITY_BUDGET_USD"] = "190"
+    env["VARSITY_CUTOFF_AT"] = "2026-12-26T20:08:36Z"
+    assert task_main(env, _run=lambda _env: 0) == 0
+    # Unset is also legal startup: that knob is not enforced.
+    assert task_main(_configured(TASK_REQUIRED_ENV), _run=lambda _env: 0) == 0
+
+
 def test_sandbox_refuses_secret_env_and_missing_mailbox(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

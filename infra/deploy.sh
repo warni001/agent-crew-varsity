@@ -75,9 +75,13 @@
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
 #   VARSITY_ASTRA_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
-#   VARSITY_GITHUB_APP_PEM_FILE. Owner numbers (region, capacities,
-#   daily ingestion cap, image) need his explicit word before
-#   they go live — the defaults in main.bicepparam are proposals.
+#   VARSITY_GITHUB_APP_PEM_FILE, VARSITY_BUDGET_USD,
+#   VARSITY_CUTOFF_AT. Owner numbers (region, capacities,
+#   daily ingestion cap, image, budget stop, cutoff) need his
+#   explicit word before they go live — the defaults in
+#   main.bicepparam preserve the current $190 stop and
+#   2026-12-26T20:08:36Z cutoff and are always wired explicitly,
+#   so a deploy without the exports cannot drop them.
 #
 # Re-running is safe: the deployment is incremental, existing
 # secrets are reused, and the webhook is updated, not duplicated.
@@ -105,7 +109,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
+for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 

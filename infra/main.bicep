@@ -137,7 +137,6 @@ var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage T
 var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
-var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c' // Contributor (job start/stop is not a narrower built-in role)
 
 // --- Observability -------------------------------------------------
 
@@ -795,6 +794,46 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
+// Narrow job-operator custom role (issue #12), replacing
+// resource-scoped Contributor (full management plane on the job)
+// on receiver->task, task->sandbox, and task->itself. Actions are
+// exactly what ArmJobClient calls: GET job (read), POST start
+// with a template override (start/action + write -- start-with-
+// override is documented as needing write; without it the first
+// live start could fail), POST executions/{id}/stop
+// (stop/execution/action). No delete, no listSecrets (the
+// built-in Jobs Operator/Contributor wildcard grants it), no
+// role-assignment or other-resource authority. Shape per
+// Microsoft Learn custom-role Bicep example; action list per
+// Microsoft Learn Container Apps jobs permissions.
+// NOTE: bicep is incremental -- the old Contributor assignments
+// stay live until the owner deletes them by hand after deploy;
+// narrowing is not effective until then.
+resource jobOperatorRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(resourceGroup().id, 'varsity-job-operator')
+  properties: {
+    roleName: 'Varsity Job Operator (${baseName})'
+    description: 'Read, start (template override), and stop executions of one Container Apps job. No delete, no listSecrets.'
+    type: 'CustomRole'
+    assignableScopes: [
+      resourceGroup().id
+    ]
+    permissions: [
+      {
+        actions: [
+          'Microsoft.App/jobs/read'
+          'Microsoft.App/jobs/write'
+          'Microsoft.App/jobs/start/action'
+          'Microsoft.App/jobs/stop/execution/action'
+        ]
+        notActions: []
+        dataActions: []
+        notDataActions: []
+      }
+    ]
+  }
+}
+
 // --- Role assignments ----------------------------------------------
 // Receiver: its two vault secrets, the spend table, and starting
 // the task job. No model access — admission never calls a model.
@@ -829,10 +868,10 @@ resource receiverSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-
 }
 
 resource receiverTaskJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(taskJob.id, receiverIdentity.id, contributorRoleId)
+  name: guid(taskJob.id, receiverIdentity.id, jobOperatorRole.name)
   scope: taskJob
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    roleDefinitionId: jobOperatorRole.id
     principalId: receiverIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -890,20 +929,20 @@ resource taskFoundryAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' 
 }
 
 resource taskSandboxJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(sandboxJob.id, taskIdentity.id, contributorRoleId)
+  name: guid(sandboxJob.id, taskIdentity.id, jobOperatorRole.name)
   scope: sandboxJob
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    roleDefinitionId: jobOperatorRole.id
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
 }
 
 resource taskSelfAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(taskJob.id, taskIdentity.id, contributorRoleId)
+  name: guid(taskJob.id, taskIdentity.id, jobOperatorRole.name)
   scope: taskJob
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    roleDefinitionId: jobOperatorRole.id
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }

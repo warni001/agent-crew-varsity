@@ -1,6 +1,6 @@
-# Receiver + recoverable settlement (Phase 2, wave 2 slice C)
+# Receiver + recoverable settlement
 
-Offline-built, fake-tested. No live Azure/GitHub/model calls made.
+Built and deployed (receiver live Dec 14, 2026); logic remains fake-tested offline, first organic task owner-gated.
 
 ## Admission
 
@@ -59,34 +59,24 @@ shown as $0. Failed effects retry on a capped backoff
 attempt threshold). Reported verified/pending are the journaled
 effect statuses, never assumed.
 
-## Task execution seam (slice B)
+## Task execution seam
 
-Task main constructs the pipeline exactly as slice B's
-`run_task(admission, pipeline)` expects: `Admission` from the
+Task main constructs the pipeline for
+`run_task(admission, pipeline)`: `Admission` from the
 journaled record, `Pipeline` with the GitHub client, spend gate
 (Table store + ledger + price table), kill fence, role agents
 (`AgentConfig.from_env`), local workspace factory (installation
 token provider), and remote sandbox factory (blob service,
 mailbox container, digest-pinned `VARSITY_SANDBOX_IMAGE`, ARM
-starter). The starter wrapper records every sandbox execution id
-so cleanup stops them; `ArmJobClient.start_sandbox` accepts only
+starter). The starter wrapper records every sandbox execution id;
+session close stops its execution (issue #12) and task-end
+cleanup stops any remainder; `ArmJobClient.start_sandbox` accepts only
 a validated `SandboxSpec`. Imports are typed and direct -- no
 dynamic import, no cast.
 
-Integration seam, stated plainly: `varsity.agents`,
-`varsity.pipeline`, and `varsity.models.Admission`/`TaskOutcome`
-land with the pipeline branch, which this branch cannot import
-yet. pyproject carries a temporary mypy `ignore_missing_imports`
-override for the two absent modules, and `Admission` is imported
-from `varsity.pipeline` until integration moves it to
-`varsity.models` and deletes the override. Infra must supply
-`VARSITY_SANDBOX_IMAGE` (digest-pinned) in the task job env; it
-is in `TASK_REQUIRED_ENV`, so an unconfigured task fails loud
-naming it. Until the pipeline branch merges, task main fails loud
-naming the missing pipeline rather than faking a run.
+Integration landed: `varsity.agents`, `varsity.pipeline`, and `varsity.models.Admission`/`TaskOutcome` are on main and imported directly. Infra supplies `VARSITY_SANDBOX_IMAGE` (digest-pinned) in the task job env; it is in `TASK_REQUIRED_ENV`, so an unconfigured task fails loud naming it.
 
-The outcome is `varsity.models.TaskOutcome` -- one definition, in
-slice B. Settlement journals its exact JSON payload; there is no
+The outcome is `varsity.models.TaskOutcome` -- one definition. Settlement journals its exact JSON payload; there is no
 consumer-side copy and no alias adapter (`success`/`pr`/`cost`
 shapes are rejected loud at the journal boundary). Statuses are
 `armed`, `merged`, `already_merged`, `closed_unmerged`,

@@ -44,6 +44,7 @@ from varsity.control import (
     generation_digest,
     validate_outcome_payload,
 )
+from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import Issue
@@ -888,27 +889,27 @@ class Reconciler:
         fence_outcomes = 0
         try:
             fence_outcomes = len(await self._fence.reconcile())
-        except Exception:
-            _LOG.exception("reconcile stage failed: fence")
+        except Exception as exc:
+            log_failure("reconcile_fence", exc)
         settlements_pending = 0
         try:
             settlements = await self._settlement.reconcile_all()
             settlements_pending = sum(
                 1 for result in settlements if not result.settled
             )
-        except Exception:
-            _LOG.exception("reconcile stage failed: settlement")
+        except Exception as exc:
+            log_failure("reconcile_settlement", exc)
         admissions_driven = 0
         try:
             admissions_driven = len(await self._receiver.reconcile_pending())
-        except Exception:
-            _LOG.exception("reconcile stage failed: admissions")
+        except Exception as exc:
+            log_failure("reconcile_admissions", exc)
         pulled = 0
         if pull:
             try:
                 pulled = len(await self._receiver.pull_open_issues())
-            except Exception:
-                _LOG.exception("reconcile stage failed: pull")
+            except Exception as exc:
+                log_failure("reconcile_pull", exc)
         return ReconcileSummary(
             fence_outcomes=fence_outcomes,
             settlements_pending=settlements_pending,

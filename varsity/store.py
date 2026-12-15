@@ -38,7 +38,13 @@ from azure.core.exceptions import (
     ServiceRequestError,
     ServiceResponseError,
 )
-from azure.data.tables import TableErrorCode, TableTransactionError
+from azure.data.tables import (
+    EdmType,
+    EntityProperty,
+    TableEntity,
+    TableErrorCode,
+    TableTransactionError,
+)
 from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
     InMemorySpendStore,
@@ -85,9 +91,11 @@ def _marker_key(key: str, token: str) -> str:
 class TableClientLike(Protocol):
     """The slice of azure.data.tables.aio.TableClient this store uses."""
 
-    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]: ...
+    async def get_entity(self, partition_key: str, row_key: str) -> TableEntity: ...
     async def submit_transaction(self, operations: list[Any]) -> list[Any]: ...
-    async def list_entities(self, query_filter: str) -> Any: ...
+    # SDK: query_entities is a plain def returning AsyncItemPaged;
+    # list_entities takes no filter at all (kwargs-only).
+    def query_entities(self, query_filter: str) -> Any: ...
     async def delete_entity(self, partition_key: str, row_key: str) -> None: ...
 
 
@@ -119,7 +127,8 @@ class AzureTableSpendStore:
             requests=int(entity["requests"]),
             unpriced_requests=int(entity["unpriced"]),
         )
-        etag = entity.get("etag")
+        # SDK TableEntity carries etag in .metadata, never as a key.
+        etag = entity.metadata.get("etag")
         return spent, str(etag) if etag is not None else None
 
     async def get_many(self, keys: Sequence[str]) -> Mapping[str, Spent]:
@@ -169,7 +178,11 @@ class AzureTableSpendStore:
                 "PartitionKey": PARTITION_KEY,
                 "RowKey": _row_key(key),
                 "store_key": key,
-                "usd_billionths": int((new.usd * _NANOS).to_integral_value()),
+                # Plain int serializes Edm.Int32 and raises >= 2^31
+                # ($2.147... in billionths); explicit Int64 required.
+                "usd_billionths": EntityProperty(
+                    int((new.usd * _NANOS).to_integral_value()), EdmType.INT64
+                ),
                 "tokens": new.tokens,
                 "requests": new.requests,
                 "unpriced": new.unpriced_requests,
@@ -272,7 +285,9 @@ class AzureTableSpendStore:
         """Delete entities past expires_at. Total-window rows have none."""
         now = datetime.now(UTC).isoformat()
         deleted = 0
-        async for entity in await self._client.list_entities(f"expires_at lt datetime'{now}'"):
+        async for entity in self._client.query_entities(
+            f"expires_at lt datetime'{now}'"
+        ):
             await self._client.delete_entity(PARTITION_KEY, str(entity["RowKey"]))
             deleted += 1
         return deleted

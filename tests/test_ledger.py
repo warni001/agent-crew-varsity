@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from azure.data.tables import EdmType, EntityProperty
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -77,11 +78,17 @@ class FakeTableClient:
         self.entities: list[dict[str, Any]] = []
 
     async def create_entity(self, entity: dict[str, Any]) -> None:
+        # SDK serialization: plain int is Edm.Int32, raises >= 2^31.
+        for value in entity.values():
+            if isinstance(value, int) and not isinstance(value, bool):
+                if abs(value) >= 2**31:
+                    raise TypeError("int too large for Edm.Int32; use Int64")
         self.entities.append(entity)
 
-    async def query_entities(
+    def query_entities(
         self, query_filter: str, *, parameters: dict[str, Any]
     ) -> AsyncIterator[dict[str, Any]]:
+        # SDK shape: plain def returning AsyncItemPaged.
         rows = [
             e
             for e in self.entities
@@ -103,7 +110,10 @@ async def test_table_ledger_round_trip() -> None:
     await ledger.append(event("issue-2", Role.BUILDER, "gpt-6-2-astra", "4"))
 
     assert client.entities[0]["PartitionKey"] == "spend-events"
-    assert client.entities[0]["usd_billionths"] == 1_500_000_000
+    billionths = client.entities[0]["usd_billionths"]
+    assert isinstance(billionths, EntityProperty)
+    assert billionths.edm_type == EdmType.INT64
+    assert billionths.value == 1_500_000_000
     assert client.entities[0]["role"] == "planner"
 
     events = await ledger.events()

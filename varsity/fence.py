@@ -53,6 +53,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
+from azure.data.tables import TableEntity
+
 __all__ = [
     "GLOBAL_STOP_ID",
     "AdmissionRefusedError",
@@ -198,7 +200,7 @@ class InMemoryFenceStore:
 class FenceTableClientLike(Protocol):
     """The slice of azure.data.tables.aio.TableClient the fence store uses."""
 
-    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]: ...
+    async def get_entity(self, partition_key: str, row_key: str) -> TableEntity: ...
 
     async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -206,7 +208,11 @@ class FenceTableClientLike(Protocol):
         self, entity: dict[str, Any], *, etag: str, match_condition: Any
     ) -> dict[str, Any]: ...
 
-    async def list_entities(self, query_filter: str) -> Any: ...
+    # SDK: plain def returning AsyncItemPaged; list_entities has
+    # no filter parameter (kwargs-only), filtering is query_entities.
+    def query_entities(
+        self, query_filter: str, *, parameters: dict[str, Any]
+    ) -> Any: ...
 
 
 def _to_entity(record: FenceRecord) -> dict[str, Any]:
@@ -255,7 +261,8 @@ class AzureTableFenceStore:
             entity = await self._client.get_entity(PARTITION_KEY, admission_id)
         except ResourceNotFoundError:
             return None
-        etag = entity.get("etag")
+        # SDK TableEntity: etag lives in .metadata, not a key.
+        etag = entity.metadata.get("etag")
         if etag is not None:
             self._etags[admission_id] = str(etag)
         return _from_entity(entity)
@@ -268,6 +275,8 @@ class AzureTableFenceStore:
             result = await self._client.create_entity(_to_entity(stored))
         except ResourceExistsError as exc:
             raise VersionConflictError(record.admission_id) from exc
+        # create/update return a header mapping carrying "etag"
+        # (SDK _trim_service_metadata), unlike entity reads.
         etag = result.get("etag")
         if etag is not None:
             self._etags[record.admission_id] = str(etag)
@@ -281,10 +290,15 @@ class AzureTableFenceStore:
         if current is None or current.version != expected_version:
             raise VersionConflictError(record.admission_id)
         stored = replace(record, version=expected_version + 1)
+        etag = self._etags.get(record.admission_id)
+        if etag is None:
+            # Row exists but no etag was read for it: CAS cannot be
+            # honored, so this is a conflict, never a blind write.
+            raise VersionConflictError(record.admission_id)
         try:
             result = await self._client.update_entity(
                 _to_entity(stored),
-                etag=self._etags[record.admission_id],
+                etag=etag,
                 match_condition=MatchConditions.IfNotModified,
             )
         except ResourceModifiedError as exc:
@@ -299,8 +313,8 @@ class AzureTableFenceStore:
         # retention window passes; the audit sweep only needs rows
         # whose PR could still be armed.
         records: list[FenceRecord] = []
-        async for entity in await self._client.list_entities(
-            f"PartitionKey eq '{PARTITION_KEY}'"
+        async for entity in self._client.query_entities(
+            "PartitionKey eq @partition", parameters={"partition": PARTITION_KEY}
         ):
             records.append(_from_entity(entity))
         return records

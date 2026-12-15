@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.data.tables import TableEntity
 
 from varsity.fence import (
     AdmissionRefusedError,
@@ -311,44 +312,55 @@ async def test_cancel_is_idempotent_after_terminal() -> None:
 
 
 class FakeFenceTable:
-    """Table client fake with ETag semantics, mirroring store.py's fake."""
+    """SDK-shaped Table fake: etag in TableEntity.metadata on reads,
+    header mapping {"etag": ...} from create/update, query_entities
+    a plain def returning an async pageable."""
 
     def __init__(self) -> None:
-        self.entities: dict[str, dict[str, Any]] = {}
+        self.entities: dict[str, tuple[dict[str, Any], str]] = {}
         self._etag_seq = 0
 
     def _next_etag(self) -> str:
         self._etag_seq += 1
         return f"etag-{self._etag_seq}"
 
-    async def get_entity(self, partition_key: str, row_key: str) -> dict[str, Any]:
+    @staticmethod
+    def _entity(props: dict[str, Any], etag: str) -> TableEntity:
+        entity = TableEntity(props)
+        entity._metadata = {"etag": etag, "timestamp": None}
+        return entity
+
+    async def get_entity(self, partition_key: str, row_key: str) -> TableEntity:
         if row_key not in self.entities:
             raise ResourceNotFoundError("nope")
-        return dict(self.entities[row_key])
+        props, etag = self.entities[row_key]
+        return self._entity(props, etag)
 
     async def create_entity(self, entity: dict[str, Any]) -> dict[str, Any]:
         if entity["RowKey"] in self.entities:
             raise ResourceExistsError("exists")
-        stored = {**entity, "etag": self._next_etag()}
-        self.entities[entity["RowKey"]] = stored
-        return dict(stored)
+        etag = self._next_etag()
+        self.entities[entity["RowKey"]] = (dict(entity), etag)
+        return {"etag": etag}
 
     async def update_entity(
         self, entity: dict[str, Any], *, etag: str, match_condition: Any
     ) -> dict[str, Any]:
         from azure.core.exceptions import ResourceModifiedError
 
-        current = self.entities[entity["RowKey"]]
-        if current["etag"] != etag:
+        _props, current_etag = self.entities[entity["RowKey"]]
+        if current_etag != etag:
             raise ResourceModifiedError("etag mismatch")
-        stored = {**entity, "etag": self._next_etag()}
-        self.entities[entity["RowKey"]] = stored
-        return dict(stored)
+        new_etag = self._next_etag()
+        self.entities[entity["RowKey"]] = (dict(entity), new_etag)
+        return {"etag": new_etag}
 
-    async def list_entities(self, query_filter: str) -> Any:
+    def query_entities(
+        self, query_filter: str, *, parameters: dict[str, Any]
+    ) -> Any:
         async def gen() -> Any:
-            for entity in list(self.entities.values()):
-                yield dict(entity)
+            for props, etag in list(self.entities.values()):
+                yield self._entity(props, etag)
 
         return gen()
 

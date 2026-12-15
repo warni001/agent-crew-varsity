@@ -121,18 +121,17 @@ From your checkout of `warni001/agent-crew-varsity`, with
 export VARSITY_GITHUB_APP_ID='<app-id-from-step-2>'
 export VARSITY_GITHUB_INSTALLATION_ID='<installation-id-from-step-4>'
 export VARSITY_GITHUB_APP_PEM_FILE="$HOME/.config/agent-crew-varsity/github-app-private-key.pem"
-export VARSITY_IMAGE='ghcr.io/warni001/agent-crew-varsity:<main-sha>'
-export VARSITY_SANDBOX_IMAGE='ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:<digest>'
 ./infra/deploy.sh
 ```
 
-`<main-sha>` is the full commit SHA the images workflow built;
-the workflow run summary prints both image values ready to copy.
-The runtime value is the commit-SHA tag; the sandbox value is
-digest-pinned (`<image>@sha256:<digest>`) — the sandbox launch
-contract requires a digest, and `deploy.sh` refuses a tag-form
-sandbox image. Never deploy `:latest` — an unchanged image string
-mints no new Container Apps revision.
+Images need no exports: `deploy.sh` auto-populates both
+`VARSITY_IMAGE` and `VARSITY_SANDBOX_IMAGE` digest-pinned
+(`<image>@sha256:<digest>`) from the latest successful
+images.yml run on `main` via `gh`, failing loud if it cannot.
+Export either digest-pinned only to pin a specific build;
+explicit pins are respected, tag-form values are replaced.
+Never deploy `:latest` — an unchanged image string mints no
+new Container Apps revision.
 
 What `deploy.sh` does with these:
 

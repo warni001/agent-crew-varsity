@@ -16,8 +16,10 @@
 #   - Azure CLI installed and signed in:  az login
 #     (check the subscription printed below is the intended one
 #     before anything is created)
-#   - GitHub CLI (`gh`), authenticated, to register the webhook.
-#     Without it the script warns and prints manual steps.
+#   - GitHub CLI (`gh`), authenticated: auto-populates image
+#     digests (below) and registers the webhook. Without it the
+#     script fails loud unless both images are exported
+#     digest-pinned; the webhook step then prints manual steps.
 #   - Bicep: installed via `az bicep install` if missing.
 #   - openssl, to generate the webhook secret on first ensure.
 #
@@ -87,8 +89,10 @@
 #
 # Re-running is safe: the deployment is incremental, existing
 # secrets are reused, and the webhook is updated, not duplicated.
-# Note a re-run with VARSITY_IMAGE unset restores the placeholder
-# image once a real image exists — export it to keep the crew up.
+# Images: explicitly exported digest pins are respected;
+# unset/tag-form values auto-populate from the latest
+# successful images.yml run on main via gh (fail loud if
+# unavailable). No hand-copied digests, no placeholder restore.
 set -euo pipefail
 
 # Pull first, at the repo root, before cd-ing into infra/.
@@ -131,27 +135,65 @@ for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
 done
 unset _var _value
 
-# The sandbox image contract is a digest pin
-# (<image>@sha256:<64 hex>), enforced again by
+# Both images are digest pins (<image>@sha256:<64 hex>); the
+# sandbox contract is enforced again by
 # varsity.isolation.validate_sandbox_spec at launch and by the
-# task entrypoint before planning. A commit-SHA tag -- the old
-# images-workflow output -- can never start a sandbox (issue #5),
-# so refuse it here, before any Azure side effect. Unset stays
-# legal for first bootstrap (placeholder image); the task then
-# refuses to run until a digest is exported.
-validate_sandbox_image() {
-  if [ -z "${VARSITY_SANDBOX_IMAGE:-}" ]; then
-    echo "warning: VARSITY_SANDBOX_IMAGE not set; the placeholder sandbox image will be deployed and task runs will refuse until a digest-pinned image (from the images workflow summary) is exported." >&2
+# task entrypoint before planning. A commit-SHA tag can never
+# start a sandbox (issue #5). Explicitly exported digest pins
+# are respected as-is; anything unset or tag-form is filled
+# from the latest successful images.yml run on main, so the
+# owner never copies digests by hand. Fail loud before any
+# Azure side effect if gh, the run, or the digests are missing.
+ensure_image_digests() {
+  local _pinned='^[^@[:space:]]+@sha256:[0-9a-f]{64}$'
+  local _need_runtime=0 _need_sandbox=0
+  [[ "${VARSITY_IMAGE:-}" =~ $_pinned ]] || _need_runtime=1
+  [[ "${VARSITY_SANDBOX_IMAGE:-}" =~ $_pinned ]] || _need_sandbox=1
+  if [ "$_need_runtime" -eq 0 ] && [ "$_need_sandbox" -eq 0 ]; then
     return 0
   fi
-  if [[ "$VARSITY_SANDBOX_IMAGE" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
-    return 0
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "error: VARSITY_IMAGE/VARSITY_SANDBOX_IMAGE not digest-pinned and gh CLI not found to fetch them. Install gh, or export both digest-pinned (<image>@sha256:<64 hex>)." >&2
+    return 1
   fi
-  echo "error: VARSITY_SANDBOX_IMAGE must be digest-pinned (<image>@sha256:<64 hex>), got: $VARSITY_SANDBOX_IMAGE" >&2
-  echo "  Copy the sandbox value from the images workflow run summary; a commit-SHA tag cannot start a sandbox." >&2
-  return 1
+  local _run_id
+  _run_id="$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
+    --branch main --status success --limit 1 \
+    --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+  if [ -z "$_run_id" ] || [ "$_run_id" = "null" ]; then
+    echo "error: no successful images.yml run on main found via gh; cannot auto-populate image digests. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned, or fix gh auth." >&2
+    return 1
+  fi
+  local _refs
+  _refs="$(gh run view "$_run_id" --repo "$GITHUB_REPO" --log 2>/dev/null \
+    | grep -Eo 'ghcr\.io/warni001/agent-crew-varsity(-sandbox)?:[^[:space:]]+@sha256:[0-9a-f]{64}' \
+    | sort -u || true)"
+  local _ref
+  while IFS= read -r _ref; do
+    case "$_ref" in
+      ghcr.io/warni001/agent-crew-varsity-sandbox:*)
+        if [ "$_need_sandbox" -eq 1 ]; then
+          export VARSITY_SANDBOX_IMAGE="$_ref"
+          _need_sandbox=0
+        fi
+        ;;
+      ghcr.io/warni001/agent-crew-varsity:*)
+        if [ "$_need_runtime" -eq 1 ]; then
+          export VARSITY_IMAGE="$_ref"
+          _need_runtime=0
+        fi
+        ;;
+    esac
+  done <<< "$_refs"
+  if [ "$_need_runtime" -eq 1 ] || [ "$_need_sandbox" -eq 1 ]; then
+    echo "error: images.yml run $_run_id log held no digest-pinned ref for every unset/tag-form image; refusing to deploy. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>)." >&2
+    return 1
+  fi
+  echo "Images (auto-populated from images.yml run $_run_id):" >&2
+  echo "  VARSITY_IMAGE=$VARSITY_IMAGE" >&2
+  echo "  VARSITY_SANDBOX_IMAGE=$VARSITY_SANDBOX_IMAGE" >&2
 }
-validate_sandbox_image
+ensure_image_digests
 
 command -v az >/dev/null || { echo "error: Azure CLI not found. Install: brew install azure-cli" >&2; exit 1; }
 az account show >/dev/null 2>&1 || { echo "error: not signed in. Run: az login" >&2; exit 1; }
@@ -424,15 +466,11 @@ echo "  2. If a model deployment failed on quota, request TPM quota"
 echo "     in the portal (Foundry -> Quotas) for that model in"
 echo "     $LOCATION, then re-run. DEPLOY_MODELS=false lands infra"
 echo "     without models in the meantime."
-echo "  3. Export the GHCR images on every run (the images"
-echo "     workflow prints the exact values for a main SHA):"
-echo "       VARSITY_IMAGE=ghcr.io/warni001/agent-crew-varsity:<sha>"
-echo "       VARSITY_SANDBOX_IMAGE=ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:<digest>"
-echo "     (sandbox is digest-pinned, not tagged; the images"
-echo "     workflow summary prints the exact digest value)"
-echo "     A re-run without them restores the placeholder image,"
-echo "     whose entrypoint command fails loud. Never deploy"
-echo "     :latest: an unchanged string mints no new revision."
+echo "  3. Images auto-populate digest-pinned from the latest"
+echo "     successful images.yml run on main; export"
+echo "     VARSITY_IMAGE / VARSITY_SANDBOX_IMAGE digest-pinned"
+echo "     only to pin a specific build. Never deploy :latest:"
+echo "     an unchanged string mints no new revision."
 echo "     The GHCR packages must be public — no registry"
 echo "     credentials are wired, by design."
 echo "  4. GitHub identity is the App, not a static token: keep"

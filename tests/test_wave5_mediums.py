@@ -26,6 +26,23 @@ def test_redact_strips_secret_shapes() -> None:
     assert len(redact("word " * 5000)) == 500
 
 
+def test_redact_env_and_cli_secret_forms() -> None:
+    # Copilot P2 examples plus quoted/marker-component variants.
+    text = (
+        f"AZURE_CLIENT_SECRET={_SENTINEL} --password {_SENTINEL} "
+        f"GITHUB_TOKEN='{_SENTINEL} x' --token={_SENTINEL} "
+        f'--api-key "{_SENTINEL} y" MY_PASSWORD={_SENTINEL} '
+        f'{{"client_secret": "{_SENTINEL}"}} '
+        "MONKEY=banana keyboard=us git status"
+    )
+    out = redact(text)
+    assert _SENTINEL not in out
+    assert "AZURE_CLIENT_SECRET=[redacted]" in out
+    assert "--password [redacted]" in out
+    # Non-secret names and plain commands pass through untouched.
+    assert "MONKEY=banana keyboard=us git status" in out
+
+
 def test_log_failure_is_one_redacted_json_record(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -14,6 +14,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 from azure.data.tables import TableEntity
 
 from varsity.fence import (
+    GLOBAL_STOP_ID,
     AdmissionRefusedError,
     AzureTableFenceStore,
     FenceRecord,
@@ -46,6 +47,7 @@ class FakeGitHub:
     arm_calls: int = 0
     disarm_calls: int = 0
     fail_disarm_times: int = 0
+    fail_get_times: int = 0
     lose_disarm_response: bool = False
     on_arm: Callable[[], Awaitable[None]] | None = None
     on_disarm: Callable[[], Awaitable[None]] | None = None
@@ -61,6 +63,9 @@ class FakeGitHub:
             pr.armed = False
 
     async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState:
+        if self.fail_get_times > 0:
+            self.fail_get_times -= 1
+            raise RuntimeError("github 503")
         pr = self.pr(repo, pr_number)
         return PullRequestState(
             merged=pr.merged,
@@ -397,3 +402,180 @@ async def test_table_store_cas_round_trip() -> None:
     )
     assert [r.admission_id for r in await store.list_records()] == ["adm-1"]
     assert await store.get("adm-missing") is None
+
+
+async def test_global_stop_disarms_armed_arming_and_cancels_active() -> None:
+    store, github, job, external = make_fences()
+    await armed_admission(job, "adm-armed")
+    # ARMING: ship intent durable, arm landed, job died before ARMED.
+    await job.admit("adm-arming")
+    record = await store.get("adm-arming")
+    assert record is not None
+    await store.put(
+        FenceRecord(
+            admission_id="adm-arming",
+            state=FenceState.ARMING,
+            repo=REPO,
+            pr_number=43,
+            head_sha=HEAD,
+            version=record.version,
+        ),
+        expected_version=record.version,
+    )
+    await github.arm_auto_merge(REPO, 43, HEAD)
+    await job.admit("adm-active")
+
+    outcomes = await external.request_global_stop()
+
+    by_id = {o.admission_id: o.state for o in outcomes}
+    assert by_id == {
+        "adm-armed": FenceState.DISARMED_VERIFIED,
+        "adm-arming": FenceState.DISARMED_VERIFIED,
+        "adm-active": FenceState.DISARMED_VERIFIED,
+    }
+    assert github.pr(REPO, PR).armed is False
+    assert github.pr(REPO, 43).armed is False
+    with pytest.raises(AdmissionRefusedError):
+        await job.admit("adm-new")
+    with pytest.raises(AdmissionRefusedError):
+        await job.arm_auto_merge("adm-active", repo=REPO, pr_number=44, head_sha=HEAD)
+
+
+async def test_reconcile_under_global_stop_drives_arming_and_armed() -> None:
+    """Stop driver died after writing the stop row; reconcile finishes."""
+    store, github, job, external = make_fences()
+    await armed_admission(job, "adm-armed")
+    await job.admit("adm-arming")
+    record = await store.get("adm-arming")
+    assert record is not None
+    await store.put(
+        FenceRecord(
+            admission_id="adm-arming",
+            state=FenceState.ARMING,
+            repo=REPO,
+            pr_number=43,
+            head_sha=HEAD,
+            version=record.version,
+        ),
+        expected_version=record.version,
+    )
+    await github.arm_auto_merge(REPO, 43, HEAD)
+    await store.create(
+        FenceRecord(admission_id=GLOBAL_STOP_ID, state=FenceState.CANCEL_REQUESTED)
+    )
+
+    outcomes = await external.reconcile()
+
+    assert {o.admission_id: o.state for o in outcomes} == {
+        "adm-armed": FenceState.DISARMED_VERIFIED,
+        "adm-arming": FenceState.DISARMED_VERIFIED,
+    }
+    assert github.pr(REPO, PR).armed is False
+    assert github.pr(REPO, 43).armed is False
+
+
+async def test_reconcile_without_kill_intent_leaves_live_ship_armed() -> None:
+    _store, github, job, external = make_fences()
+    await armed_admission(job)
+
+    outcomes = await external.reconcile()
+
+    assert outcomes == []
+    assert github.pr().armed is True
+    assert github.disarm_calls == 0
+
+
+async def test_late_rearm_exhausted_retries_is_nonterminal_not_verified() -> None:
+    """Issue #7: stored DISARMED_VERIFIED + read-back armed + disarm
+    keeps failing must end CANCEL_REQUESTED, never false terminal."""
+    store, github, job, external = make_fences()
+    await armed_admission(job)
+    outcome = await external.request_cancel("adm-1")
+    assert outcome.state is FenceState.DISARMED_VERIFIED
+    await github.arm_auto_merge(REPO, PR, HEAD)  # late arm lands
+    github.fail_disarm_times = 99
+
+    outcomes = await external.reconcile(attempts=2)
+
+    assert [o.state for o in outcomes] == [FenceState.CANCEL_REQUESTED]
+    assert not outcomes[0].terminal
+    stored = await store.get("adm-1")
+    assert stored is not None and stored.state is FenceState.CANCEL_REQUESTED
+    assert github.pr().armed is True
+
+    github.fail_disarm_times = 0
+    outcomes = await external.reconcile()
+    assert [o.state for o in outcomes] == [FenceState.DISARMED_VERIFIED]
+    assert github.pr().armed is False
+
+
+async def test_global_stop_one_github_failure_does_not_block_others() -> None:
+    class FlakyGitHub(FakeGitHub):
+        async def get_pull_request(
+            self, repo: str, pr_number: int
+        ) -> PullRequestState:
+            if pr_number == 43:
+                raise RuntimeError("github 503")
+            return await super().get_pull_request(repo, pr_number)
+
+    store = InMemoryFenceStore()
+    github = FlakyGitHub()
+    job = KillFence(store, github)
+    external = KillFence(store, github)
+    await armed_admission(job, "adm-ok")
+    await job.admit("adm-flaky")
+    record = await store.get("adm-flaky")
+    assert record is not None
+    await store.put(
+        FenceRecord(
+            admission_id="adm-flaky",
+            state=FenceState.ARMED,
+            repo=REPO,
+            pr_number=43,
+            head_sha=HEAD,
+            version=record.version,
+        ),
+        expected_version=record.version,
+    )
+    github.pr(REPO, 43).armed = True
+
+    outcomes = await external.request_global_stop()
+
+    by_id = {o.admission_id: o for o in outcomes}
+    assert by_id["adm-ok"].state is FenceState.DISARMED_VERIFIED
+    assert github.pr(REPO, PR).armed is False
+    assert by_id["adm-flaky"].state is FenceState.CANCEL_REQUESTED
+    assert not by_id["adm-flaky"].terminal
+
+
+async def test_cancel_github_unreachable_is_nonterminal_not_exception() -> None:
+    store, github, job, external = make_fences()
+    await armed_admission(job)
+    github.fail_get_times = 99
+
+    outcome = await external.request_cancel("adm-1", attempts=2)
+
+    assert outcome.state is FenceState.CANCEL_REQUESTED
+    assert not outcome.terminal
+    stored = await store.get("adm-1")
+    assert stored is not None and stored.state is FenceState.CANCEL_REQUESTED
+
+    github.fail_get_times = 0
+    outcomes = await external.reconcile()
+    assert [o.state for o in outcomes] == [FenceState.DISARMED_VERIFIED]
+    assert github.pr().armed is False
+
+
+async def test_disarmed_audit_unreachable_reverts_to_nonterminal() -> None:
+    store, github, job, external = make_fences()
+    await armed_admission(job)
+    assert (await external.request_cancel("adm-1")).terminal
+    github.fail_get_times = 99
+
+    outcome = await external.request_cancel("adm-1", attempts=2)
+
+    # Stale DISARMED_VERIFIED is not reported while GitHub cannot be read.
+    assert outcome.state is FenceState.CANCEL_REQUESTED
+    assert not outcome.terminal
+    stored = await store.get("adm-1")
+    assert stored is not None and stored.state is FenceState.CANCEL_REQUESTED

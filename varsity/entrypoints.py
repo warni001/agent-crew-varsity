@@ -13,6 +13,13 @@ infra/deploy.sh, created per docs/github-app-setup.md):
   ``VARSITY_CUTOFF_AT`` (issue #13): unset = not enforced, set =
   enforced, invalid = startup refusal. Bicep sets both explicitly
   (owner defaults $190 / 2026-12-26T20:08:36Z).
+- Operator kill path (issue #7): ``POST /cancel`` with JSON
+  ``{"admission_id": "..."}`` and ``POST /global-stop`` with
+  ``{}``, HMAC-signed exactly like ``/reconcile``
+  (``X-Hub-Signature-256`` over the body, webhook secret). 200
+  means terminal (disarmed verified / already merged / closed);
+  202 means kill intent is durable but not yet terminal and
+  reconcile is still driving it. See README for the curl shape.
 - The sandbox gets none of this (spike #3): no identity, no secrets,
   allowlisted env only, and its entrypoint refuses secret-looking
   env outright.
@@ -29,7 +36,7 @@ import os
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +46,8 @@ from typing import Any
 from varsity.admission import (
     AdmissionContext,
     ArmJobClient,
+    OperatorCancelResult,
+    OperatorGlobalStopResult,
     PipelineRunner,
     ReceiverService,
     Reconciler,
@@ -206,6 +215,11 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         ),
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
+        # Operator kill path stops task executions through the same
+        # ARM client that starts them (receiver holds Contributor on
+        # the task job; stop is Microsoft.App/jobs/stop/execution).
+        stopper=arm,
+        task_job_name=env["VARSITY_TASK_JOB_NAME"],
     )
     reconciler = Reconciler(fence, settlement, receiver)
     return _Services(
@@ -241,6 +255,85 @@ def _read_webhook_body(headers: Any, rfile: Any) -> bytes | None:
         return None
     body: bytes = rfile.read(length) if length > 0 else b""
     return body if len(body) == length else None
+
+
+async def _cancel_from_env(
+    env: Mapping[str, str], admission_id: str
+) -> OperatorCancelResult:
+    services = _build_services(env)
+    try:
+        return await services.receiver.cancel_admission(admission_id)
+    finally:
+        await services.close()
+
+
+async def _global_stop_from_env(
+    env: Mapping[str, str],
+) -> OperatorGlobalStopResult:
+    services = _build_services(env)
+    try:
+        return await services.receiver.global_stop()
+    finally:
+        await services.close()
+
+
+def _operator_dispatch(
+    path: str,
+    body: bytes,
+    *,
+    secret: str,
+    signature: str,
+    cancel: Callable[[str], Coroutine[Any, Any, OperatorCancelResult]],
+    global_stop: Callable[[], Coroutine[Any, Any, OperatorGlobalStopResult]],
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Authenticated operator kill routes (issue #7), testable offline.
+
+    shortcut: operator routes reuse the webhook HMAC secret, the
+    same credential that already authenticates /reconcile and can
+    forge admission webhooks, so no new secret needs provisioning
+    before the owner can kill anything; upgrade to a dedicated
+    operator secret if the webhook secret is ever shared wider.
+    """
+    if not verify_signature(secret, body, signature):
+        return HTTPStatus.FORBIDDEN, {"error": "bad signature"}
+    if path == "/cancel":
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        admission_id = (
+            payload.get("admission_id") if isinstance(payload, dict) else None
+        )
+        if not isinstance(admission_id, str) or not admission_id.strip():
+            return HTTPStatus.BAD_REQUEST, {
+                "error": 'expected JSON {"admission_id": "..."}'
+            }
+        result = asyncio.run(cancel(admission_id))
+        status = HTTPStatus.OK if result.terminal else HTTPStatus.ACCEPTED
+        return status, {
+            "admission_id": result.admission_id,
+            "fence_state": result.fence_state,
+            "terminal": result.terminal,
+            "execution_stopped": result.execution_stopped,
+            "stop_error": result.stop_error,
+        }
+    if path == "/global-stop":
+        stop_result = asyncio.run(global_stop())
+        status = HTTPStatus.OK if stop_result.terminal else HTTPStatus.ACCEPTED
+        return status, {
+            "terminal": stop_result.terminal,
+            "outcomes": [
+                {
+                    "admission_id": outcome.admission_id,
+                    "fence_state": outcome.state.value,
+                    "terminal": outcome.terminal,
+                }
+                for outcome in stop_result.outcomes
+            ],
+            "executions_stopped": stop_result.executions_stopped,
+            "stop_errors": list(stop_result.stop_errors),
+        }
+    return HTTPStatus.NOT_FOUND, {"error": "not found"}
 
 
 def _receiver_handler(
@@ -294,6 +387,19 @@ def _receiver_handler(
                         return
                     summary = asyncio.run(_reconcile_from_env(env))
                     self._send(HTTPStatus.OK, {"reconcile": summary})
+                    return
+                if self.path in ("/cancel", "/global-stop"):
+                    status, payload = _operator_dispatch(
+                        self.path,
+                        body,
+                        secret=env["VARSITY_WEBHOOK_SECRET"],
+                        signature=self.headers.get("X-Hub-Signature-256") or "",
+                        cancel=lambda admission_id: _cancel_from_env(
+                            env, admission_id
+                        ),
+                        global_stop=lambda: _global_stop_from_env(env),
+                    )
+                    self._send(status, payload)
                     return
                 if self.path not in ("/", "/webhook"):
                     self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})

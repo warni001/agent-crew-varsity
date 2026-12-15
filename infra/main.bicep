@@ -13,7 +13,10 @@
 //     against trace fidelity when it trips.
 //   Container Apps environment; receiver container app
 //     (minReplicas 0, wakes on a webhook delivery); task job and
-//     builder sandbox job (Container Apps Jobs, manual trigger).
+//     builder sandbox job (Container Apps Jobs, manual trigger);
+//     reconcile job (schedule trigger, issue #7) so pending
+//     disarm/settlement/admission work does not depend on the
+//     receiver being awake for its in-process timer.
 //     All three start on a public placeholder image (GHCR public
 //     later, so no registry credentials / AcrPull anywhere).
 //   Storage account (LRS) with the VarsitySpend table for the
@@ -91,6 +94,9 @@ param budgetUsd string = '190'
 @description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
 param cutoffAt string = '2026-12-26T20:08:36Z'
 
+@description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Default every 5 minutes is a backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
+param reconcileCron string = '*/5 * * * *'
+
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
@@ -118,6 +124,7 @@ var containerEnvName = 'cae-${baseName}'
 var receiverAppName = 'ca-${baseName}-receiver'
 var taskJobName = 'ca-${baseName}-task'
 var sandboxJobName = 'ca-${baseName}-sandbox'
+var reconcileJobName = 'ca-${baseName}-reconcile'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
 var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
@@ -653,6 +660,98 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
+// Reconcile job (issue #7): schedule-triggered liveness pass, so a
+// pending disarm (kill driver died, GitHub was unreachable) is
+// driven even when the receiver has scaled to zero and its
+// in-process timer is not running. Same image, identity, secrets,
+// and env as the task job -- a reconcile pass needs the fence and
+// journal tables, the GitHub App PEM, and starting the task job
+// (task identity already holds all of those; no new grants, and
+// deliberately no webhook secret). VARSITY_TASK_MODE=reconcile
+// selects the pass in varsity.entrypoints.task_main. Passes are
+// idempotent and CAS-guarded, so overlapping the receiver timer
+// (or a slow previous execution) cannot double-start a task.
+resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: reconcileJobName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${taskIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Schedule'
+      scheduleTriggerConfig: {
+        cronExpression: reconcileCron
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaRetryLimit: 0
+      // Cost bound per pass, not a tuned limit: a pass is a few
+      // Table/GitHub/ARM calls; 600s is generous headroom and caps
+      // a hung execution's compute. Owner-visible with the cron.
+      replicaTimeout: 600
+      secrets: [
+        {
+          name: 'githubapppem'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
+          identity: taskIdentity.id
+        }
+        {
+          name: 'appinsights'
+          value: appInsights.properties.ConnectionString
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'task'
+          image: containerImage
+          command: [
+            'python'
+            '-m'
+            'varsity.task'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: concat(sharedEnv, [
+            {
+              name: 'VARSITY_GITHUB_APP_PRIVATE_KEY'
+              secretRef: 'githubapppem'
+            }
+            {
+              name: 'VARSITY_MAILBOX_BLOB_URL'
+              value: mailboxStorage.properties.primaryEndpoints.blob
+            }
+            {
+              name: 'VARSITY_MAILBOX_CONTAINER'
+              value: mailboxContainerName
+            }
+            {
+              name: 'VARSITY_SANDBOX_IMAGE'
+              value: sandboxImage
+            }
+            {
+              name: 'AZURE_CLIENT_ID'
+              value: taskIdentity.properties.clientId
+            }
+            {
+              name: 'VARSITY_TASK_MODE'
+              value: 'reconcile'
+            }
+          ])
+        }
+      ]
+    }
+  }
+}
+
 // Builder sandbox job: manual only, NO identity, NO secrets, NO
 // env. The task job supplies a pinned image and per-execution
 // inputs at start time; nothing here can reach the vault, the
@@ -823,6 +922,7 @@ output receiverAppName string = receiverApp.name
 output receiverUrl string = 'https://${receiverApp.properties.configuration.ingress.fqdn}'
 output taskJobName string = taskJob.name
 output sandboxJobName string = sandboxJob.name
+output reconcileJobName string = reconcileJob.name
 output storageAccountName string = storage.name
 output spendTableName string = spendTableName
 output spendTableUrl string = spendTableUrl

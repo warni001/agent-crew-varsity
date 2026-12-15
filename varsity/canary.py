@@ -204,8 +204,12 @@ async def _builder_workflow(backend: Any, cid: str, filename: str) -> str:
             {"command": f"git diff --no-index /dev/null {filename} || true"},
             "v2",
         ),
-        ("shell", {"command": "uv run pytest -q", "timeout": 270}, "passed"),
-        ("shell", {"command": "uv run mypy --strict varsity", "timeout": 270}, "Success"),
+        (
+            "shell",
+            {"command": "uv sync --frozen && .venv/bin/pytest -q", "timeout": 270},
+            "passed",
+        ),
+        ("shell", {"command": ".venv/bin/mypy --strict varsity", "timeout": 270}, "Success"),
     ]
     index = 0
 

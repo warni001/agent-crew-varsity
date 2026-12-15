@@ -620,6 +620,7 @@ def make_remote_sandbox_factory(
     env_source: Mapping[str, str],
     starter: Callable[..., Awaitable[str]],
     stopper: Callable[[str], Awaitable[None]] | None = None,
+    status_checker: Callable[[str], Awaitable[str]] | None = None,
 ) -> SandboxFactory:
     """Production sandbox sessions; ARM starter is entrypoint-owned."""
 
@@ -634,6 +635,7 @@ def make_remote_sandbox_factory(
                 mailbox=mailbox,
                 starter=starter,
                 stopper=stopper,
+                status_checker=status_checker,
             )
         except Exception:
             await mailbox.delete()

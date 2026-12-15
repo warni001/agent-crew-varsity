@@ -349,15 +349,24 @@ class FakeFenceTable:
         return {"etag": etag}
 
     async def update_entity(
-        self, entity: dict[str, Any], *, etag: str, match_condition: Any
+        self,
+        entity: dict[str, Any],
+        *,
+        mode: Any = None,
+        etag: str,
+        match_condition: Any,
     ) -> dict[str, Any]:
         from azure.core.exceptions import ResourceModifiedError
+        from azure.data.tables import UpdateMode
 
-        _props, current_etag = self.entities[entity["RowKey"]]
+        props, current_etag = self.entities[entity["RowKey"]]
         if current_etag != etag:
             raise ResourceModifiedError("etag mismatch")
+        # SDK default is MERGE (omitted properties survive); only
+        # REPLACE drops them. Production must pass REPLACE.
+        merged = dict(entity) if mode is UpdateMode.REPLACE else {**props, **entity}
         new_etag = self._next_etag()
-        self.entities[entity["RowKey"]] = (dict(entity), new_etag)
+        self.entities[entity["RowKey"]] = (merged, new_etag)
         return {"etag": new_etag}
 
     def query_entities(

@@ -137,7 +137,9 @@ class TableClientLike(Protocol):
     async def submit_transaction(self, operations: list[Any]) -> list[Any]: ...
     # SDK: query_entities is a plain def returning AsyncItemPaged;
     # list_entities takes no filter at all (kwargs-only).
-    def query_entities(self, query_filter: str) -> Any: ...
+    def query_entities(
+        self, query_filter: str, *, parameters: dict[str, Any] | None = None
+    ) -> Any: ...
     async def delete_entity(
         self, partition_key: str, row_key: str, **kwargs: Any
     ) -> None: ...
@@ -269,6 +271,38 @@ class AzureTableUnresolvedRequestStore:
         return True
 
 
+# Agent-crew crew/ledger.py:208 _IO, proven live: every Table call
+# bounded at 4s, SDK retries off (callers own conflict/ambiguous
+# retry; an SDK retry inside submit_transaction would re-apply an
+# EGT whose first attempt may have landed). Varsity constructed
+# clients with SDK defaults -- minutes of hidden retry per call.
+_TABLE_IO: dict[str, Any] = {
+    "timeout": 4,
+    "connection_timeout": 4,
+    "read_timeout": 4,
+    "retry_total": 0,
+}
+
+
+def table_client_from_url(table_url: str) -> Any:
+    """The one TableClient construction (old crew table_client shape).
+
+    Credential stays DefaultAzureCredential: varsity identities are
+    user-assigned with AZURE_CLIENT_ID wired in bicep (live-proven
+    Dec 15), where agent-crew's ManagedIdentityCredential matched
+    its system-assigned identity (crew/ledger.py:234).
+    """
+    from azure.data.tables.aio import TableClient
+    from azure.identity.aio import DefaultAzureCredential
+
+    credential: Any = DefaultAzureCredential(
+        connection_timeout=4, read_timeout=4, retry_total=0
+    )
+    return TableClient.from_table_url(
+        table_url, credential=credential, **_TABLE_IO
+    )
+
+
 class AzureTableSpendStore:
     """BatchSpendStore over Azure Table storage.
 
@@ -281,14 +315,7 @@ class AzureTableSpendStore:
 
     @classmethod
     def from_table_url(cls, table_url: str) -> "AzureTableSpendStore":
-        from azure.data.tables.aio import TableClient
-        from azure.identity.aio import DefaultAzureCredential
-
-        # SDK typing for credential/client is narrower than runtime;
-        # cast at this boundary only.
-        credential: Any = DefaultAzureCredential()
-        client = TableClient.from_table_url(table_url, credential=credential)
-        return cls(cast(TableClientLike, client))
+        return cls(cast(TableClientLike, table_client_from_url(table_url)))
 
     async def _read(self, key: str) -> tuple[Spent, str | None]:
         try:
@@ -459,10 +486,13 @@ class AzureTableSpendStore:
 
     async def sweep_expired(self) -> int:
         """Delete entities past expires_at. Total-window rows have none."""
-        now = datetime.now(UTC).isoformat()
         deleted = 0
+        # Parameterized: SDK serializes datetime parameters as
+        # datetime'...Z' (_serialize._parameter_filter_substitution);
+        # a hand-built isoformat literal carries +00:00, not the
+        # OData shape the service accepts.
         async for entity in self._client.query_entities(
-            f"expires_at lt datetime'{now}'"
+            "expires_at lt @now", parameters={"now": datetime.now(UTC)}
         ):
             await self._client.delete_entity(PARTITION_KEY, str(entity["RowKey"]))
             deleted += 1

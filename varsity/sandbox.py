@@ -141,7 +141,9 @@ class BlobLike(Protocol):
 
     def upload_blob(self, data: bytes, *, overwrite: bool) -> object: ...
 
-    def download_blob(self, *, length: int | None = None) -> BlobDownloadLike: ...
+    def download_blob(
+        self, offset: int | None = None, length: int | None = None
+    ) -> BlobDownloadLike: ...
 
     def delete_blob(self) -> object: ...
 
@@ -227,7 +229,7 @@ class BlobMailboxTransport:
     async def _poll_once(self, request_id: str) -> RpcResponse | None:
         try:
             downloader = await asyncio.to_thread(
-                self._response_blob.download_blob, length=MAX_MESSAGE_BYTES + 1
+                self._response_blob.download_blob, offset=0, length=MAX_MESSAGE_BYTES + 1
             )
             data = await asyncio.to_thread(downloader.readall)
         except ResourceNotFoundError:
@@ -380,10 +382,22 @@ class RemoteSandboxBackend(
     async def working_dir(self) -> str:
         return VIRTUAL_ROOT
 
-    async def wait_ready(self, *, timeout: float = 300.0) -> None:
-        """Poll ping until the worker has its checkout and is serving."""
+    async def wait_ready(
+        self,
+        *,
+        timeout: float = 300.0,
+        status_checker: Callable[[], Awaitable[str]] | None = None,
+    ) -> None:
+        """Poll ping until the worker has its checkout and is serving.
+
+        ``status_checker`` mirrors agent-crew ``Sandbox.receive``
+        (crew/sandbox.py:112): a terminal execution status fails
+        fast instead of burning the whole ready deadline pinging a
+        dead worker (attempts 4-5 waited the full 5 minutes).
+        """
         deadline = time.monotonic() + timeout
         last: Exception | None = None
+        next_status = time.monotonic() + 10
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -395,6 +409,16 @@ class RemoteSandboxBackend(
                 raise WorkspaceUnavailableError(
                     f"sandbox worker never became ready{cause}"
                 )
+            if status_checker is not None and time.monotonic() >= next_status:
+                next_status = time.monotonic() + 10
+                try:
+                    status = await status_checker()
+                except Exception:
+                    status = ""  # status read failure is not death evidence
+                if status in {"Failed", "Succeeded", "Stopped", "Degraded"}:
+                    raise WorkspaceUnavailableError(
+                        f"sandbox execution exited before responding (status {status})"
+                    )
             try:
                 await self._call(PingRequest(id=uuid4().hex), timeout=min(10.0, remaining))
                 return
@@ -631,6 +655,7 @@ async def launch_sandbox(
     mailbox: BlobMailbox,
     starter: SandboxStarter,
     stopper: SandboxStopper | None = None,
+    status_checker: Callable[[str], Awaitable[str]] | None = None,
     audit: AuditSink = _log_audit,
     ready_timeout: float = READY_LIMIT.total_seconds(),
 ) -> SandboxLaunch:
@@ -647,7 +672,14 @@ async def launch_sandbox(
         mailbox.transport, execution_id=execution_id, audit=audit
     )
     try:
-        await backend.wait_ready(timeout=ready_timeout)
+        await backend.wait_ready(
+            timeout=ready_timeout,
+            status_checker=(
+                (lambda: status_checker(execution_id))
+                if status_checker is not None
+                else None
+            ),
+        )
     except BaseException as exc:
         if stopper is not None:
             try:

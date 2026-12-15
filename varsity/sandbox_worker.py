@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from varsity.isolation import SANDBOX_ENV_ALLOWLIST, BoundaryViolation, builder_env
 from varsity.sandbox_rpc import (
@@ -706,9 +706,23 @@ class MailboxHttp(Protocol):
 
 
 class UrllibMailboxHttp:
+    """Blob REST over SAS URLs, agent-crew worker shape
+    (crew/sandbox_worker.py:223): x-ms-version pinned on every
+    request, no environment proxies (httpx trust_env=False there;
+    an empty ProxyHandler here) so a stray *_PROXY in the sandbox
+    env cannot route SAS traffic elsewhere."""
+
+    def __init__(self, opener: Any = None) -> None:
+        self._opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler({})
+        )
+
     def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
+        request = urllib.request.Request(
+            url, headers={"x-ms-version": "2023-11-03"}
+        )
         try:
-            with urllib.request.urlopen(url, timeout=10) as response:
+            with self._opener.open(request, timeout=10) as response:
                 data: bytes = response.read(
                     -1 if max_bytes is None else max_bytes + 1
                 )
@@ -723,9 +737,12 @@ class UrllibMailboxHttp:
             url,
             data=data,
             method="PUT",
-            headers={"x-ms-blob-type": "BlockBlob"},
+            headers={
+                "x-ms-blob-type": "BlockBlob",
+                "x-ms-version": "2023-11-03",
+            },
         )
-        with urllib.request.urlopen(request, timeout=30):
+        with self._opener.open(request, timeout=30):
             pass
 
 

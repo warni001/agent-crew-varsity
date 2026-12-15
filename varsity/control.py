@@ -333,28 +333,45 @@ class AzureTableControlStore:
 
     @classmethod
     def from_table_url(cls, table_url: str) -> "AzureTableControlStore":
-        from azure.data.tables.aio import TableClient
-        from azure.identity.aio import DefaultAzureCredential
+        from varsity.store import table_client_from_url
 
-        credential: Any = DefaultAzureCredential()
-        client = TableClient.from_table_url(table_url, credential=credential)
-        return cls(cast(ControlTableClientLike, client))
+        return cls(cast(ControlTableClientLike, table_client_from_url(table_url)))
 
     @staticmethod
     def _entity(op: RowOperation, version: int) -> dict[str, Any]:
+        # Chunked payload, agent-crew crew/ledger.py _serialize
+        # shape: Azure caps a string property at 64 KiB UTF-16, so
+        # one "payload" property breaks on a large outcome/findings
+        # row. 30k-char PayloadNN chunks, read back joined; legacy
+        # single-"payload" rows still read (see _from_entity).
+        text = json.dumps(op.payload, sort_keys=True)
+        if len(text) > 99 * 30000:
+            raise ValueError("journal payload exceeds chunked property cap")
         return {
             "PartitionKey": PARTITION_KEY,
             "RowKey": _row_key(op.key),
             "journal_key": op.key,
             "version": version,
-            "payload": json.dumps(op.payload, sort_keys=True),
+            **{
+                f"Payload{i // 30000:02}": text[i : i + 30000]
+                for i in range(0, len(text), 30000)
+            },
         }
 
     @staticmethod
     def _from_entity(entity: TableEntity) -> StoredRow:
         return StoredRow(
             key=str(entity["journal_key"]),
-            payload=dict(json.loads(str(entity["payload"]))),
+            payload=dict(
+                json.loads(
+                    "".join(
+                        str(entity[k])
+                        for k in sorted(entity)
+                        if k.startswith("Payload")
+                    )
+                    or str(entity["payload"])
+                )
+            ),
             version=entity_int(entity["version"]),
             # SDK TableEntity: etag lives in .metadata, not a key.
             etag=(

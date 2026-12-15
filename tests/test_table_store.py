@@ -49,6 +49,7 @@ from azure.data.tables import (
     TableEntity,
     TableErrorCode,
     TableTransactionError,
+    UpdateMode,
 )
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
@@ -189,9 +190,12 @@ class FakeTable:
                     raise TypeError("int too large for Edm.Int32; use Int64")
         for op in operations:
             props = {k: v for k, v in op[1].items() if k != "etag"}
+            kwargs = op[2] if len(op) > 2 else {}
+            if op[0].name == "UPDATE" and kwargs.get("mode") is not UpdateMode.REPLACE:
+                props = {**self.entities[props["RowKey"]][0], **props}
             self.entities[props["RowKey"]] = (props, self._mint_etag())
 
-    def query_entities(self, query_filter: str) -> Any:
+    def query_entities(self, query_filter: str, *, parameters: Any = None) -> Any:
         # SDK shape: plain def returning AsyncItemPaged.
         async def gen() -> Any:
             for props, etag in list(self.entities.values()):

@@ -849,6 +849,18 @@ class ArmJobClient:
             "POST", self._job_url(job_name, f"/executions/{execution_id}/stop")
         )
 
+    async def execution_status(self, job_name: str, execution_id: str) -> str:
+        """Execution status string, agent-crew crew/jobs.py:76 shape:
+        GET executions/{id}, properties.status. Raises ArmError when
+        unreadable -- never guess death from elapsed time."""
+        body = await self._request(
+            "GET", self._job_url(job_name, f"/executions/{execution_id}")
+        )
+        status = body.get("properties", {}).get("status")
+        if not isinstance(status, str) or not status:
+            raise ArmError(f"execution {execution_id} returned no status")
+        return status
+
 
 # -- reconcile -------------------------------------------------------------
 

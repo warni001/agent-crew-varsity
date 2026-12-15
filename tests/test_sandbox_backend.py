@@ -330,8 +330,17 @@ class FakeBlob:
             raise ServiceRequestError("transient upload failure")
         self.data = data
 
-    def download_blob(self, *, length: int | None = None) -> "FakeBlob":
+    def download_blob(
+        self, offset: int | None = None, length: int | None = None
+    ) -> "FakeBlob":
+        # Real SDK validation: length without offset raises
+        # ValueError("Offset value must not be None if length is
+        # set") -- the attempt 3/4/5 ping failure. The old fake
+        # accepted length alone, so CI stayed green.
+        if length is not None and offset is None:
+            raise ValueError("Offset value must not be None if length is set")
         self.download_lengths.append(length)
+        self._download_offset = offset or 0
         self._download_length = length
         if self.download_failures:
             self.download_failures -= 1
@@ -344,9 +353,10 @@ class FakeBlob:
 
     def readall(self) -> bytes:
         assert self.data is not None
+        start = getattr(self, "_download_offset", 0)
         if self._download_length is None:
-            return self.data
-        return self.data[: self._download_length]
+            return self.data[start:]
+        return self.data[start : start + self._download_length]
 
     def delete_blob(self) -> None:
         self.deleted = True

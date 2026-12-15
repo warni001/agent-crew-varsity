@@ -1180,6 +1180,32 @@ class GitHubClient:
             return False
         return True
 
+    async def close_pull_request(self, repo: str, number: int) -> PullRequest:
+        """Close a PR without merging (canary cleanup). Idempotent."""
+        _split_repo(repo)
+        response = await self._request(
+            "PATCH",
+            f"/repos/{repo}/pulls/{number}",
+            json_body={"state": "closed"},
+            idempotent=True,
+            context=f"close PR {repo}#{number}",
+        )
+        return PullRequest.model_validate(response.json())
+
+    async def delete_branch(self, repo: str, branch: str) -> None:
+        """Delete a branch ref (canary cleanup); missing is success."""
+        _split_repo(repo)
+        quoted = urllib.parse.quote(branch, safe="")
+        try:
+            await self._request(
+                "DELETE",
+                f"/repos/{repo}/git/refs/heads/{quoted}",
+                idempotent=True,
+                context=f"delete branch {repo}@{branch}",
+            )
+        except GitHubNotFoundError:
+            return
+
     # -- fence protocol (GitHubMergeClient) --------------------------------
 
     async def get_pull_request(

@@ -535,6 +535,53 @@ def _sandbox_env_source(env: Mapping[str, str]) -> dict[str, str]:
     return {name: env[name] for name in SANDBOX_ENV_ALLOWLIST if name in env}
 
 
+def _factories(
+    env: Mapping[str, str],
+    services: _Services,
+    sandbox_executions: list[str],
+    config: Any,
+) -> tuple[Any, Any]:
+    """Workspace + sandbox factories, shared by pipeline and canary."""
+    from varsity.pipeline import (
+        make_local_workspace_factory,
+        make_remote_sandbox_factory,
+    )
+
+    async def starter(spec: SandboxSpec) -> str:
+        execution_id = await services.arm.start_sandbox(spec)
+        sandbox_executions.append(execution_id)
+        return execution_id
+
+    async def stopper(execution_id: str) -> None:
+        # Session close stops its execution (issue #12); drop it
+        # from the cleanup list so task-end cleanup does not
+        # re-stop a finished execution.
+        await services.arm.stop_execution(
+            env["VARSITY_SANDBOX_JOB_NAME"], execution_id
+        )
+        if execution_id in sandbox_executions:
+            sandbox_executions.remove(execution_id)
+
+    return (
+        make_local_workspace_factory(
+            Path(env.get("VARSITY_WORKSPACE_PARENT") or tempfile.gettempdir()),
+            token_provider=services.github.installation_token,
+            config=config,
+        ),
+        make_remote_sandbox_factory(
+            blob_service=_blob_service_client(env["VARSITY_MAILBOX_BLOB_URL"]),
+            container=env["VARSITY_MAILBOX_CONTAINER"],
+            image=env["VARSITY_SANDBOX_IMAGE"],
+            env_source=_sandbox_env_source(env),
+            starter=starter,
+            stopper=stopper,
+            status_checker=lambda execution_id: services.arm.execution_status(
+                env["VARSITY_SANDBOX_JOB_NAME"], execution_id
+            ),
+        ),
+    )
+
+
 def _build_pipeline_runner(
     env: Mapping[str, str],
     services: _Services,
@@ -547,13 +594,7 @@ def _build_pipeline_runner(
     """
     from varsity.agents import AgentConfig, build_role_agents
     from varsity.models import Admission
-    from varsity.pipeline import (
-        Pipeline,
-        PipelineConfig,
-        make_local_workspace_factory,
-        make_remote_sandbox_factory,
-        run_task,
-    )
+    from varsity.pipeline import Pipeline, PipelineConfig, run_task
 
     gate_config = _validate_gate_env(env)
     gate = SpendGate(
@@ -570,44 +611,16 @@ def _build_pipeline_runner(
     agents = build_role_agents(gate, AgentConfig.from_env(env))
     config = PipelineConfig.from_env(env)
 
-    async def starter(spec: SandboxSpec) -> str:
-        execution_id = await services.arm.start_sandbox(spec)
-        sandbox_executions.append(execution_id)
-        return execution_id
-
-    async def stopper(execution_id: str) -> None:
-        # Session close stops its execution (issue #12); drop it
-        # from the task-end cleanup list so _cleanup does not
-        # re-stop a finished execution. On stop failure it stays
-        # listed and _cleanup retries as the backstop.
-        await services.arm.stop_execution(
-            env["VARSITY_SANDBOX_JOB_NAME"], execution_id
-        )
-        if execution_id in sandbox_executions:
-            sandbox_executions.remove(execution_id)
-
-    blob_service = _blob_service_client(env["VARSITY_MAILBOX_BLOB_URL"])
+    workspace_factory, sandbox_factory = _factories(
+        env, services, sandbox_executions, config
+    )
     pipeline = Pipeline(
         github=services.github,
         gate=gate,
         fence=services.fence,
         agents=agents,
-        workspace_factory=make_local_workspace_factory(
-            Path(env.get("VARSITY_WORKSPACE_PARENT") or tempfile.gettempdir()),
-            token_provider=services.github.installation_token,
-            config=config,
-        ),
-        sandbox_factory=make_remote_sandbox_factory(
-            blob_service=blob_service,
-            container=env["VARSITY_MAILBOX_CONTAINER"],
-            image=env["VARSITY_SANDBOX_IMAGE"],
-            env_source=_sandbox_env_source(env),
-            starter=starter,
-            stopper=stopper,
-            status_checker=lambda execution_id: services.arm.execution_status(
-                env["VARSITY_SANDBOX_JOB_NAME"], execution_id
-            ),
-        ),
+        workspace_factory=workspace_factory,
+        sandbox_factory=sandbox_factory,
         config=config,
     )
 
@@ -631,6 +644,20 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
         )
     services = _build_services(env)
     try:
+        if env.get("VARSITY_TASK_MODE") == "canary":
+            from varsity.canary import run_canary
+            from varsity.pipeline import PipelineConfig
+
+            executions: list[str] = []
+            workspace_factory, sandbox_factory = _factories(
+                env, services, executions, PipelineConfig.from_env(env)
+            )
+            return await run_canary(
+                repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
+                github=services.github,
+                workspace_factory=workspace_factory,
+                sandbox_factory=sandbox_factory,
+            )
         if env.get("VARSITY_TASK_MODE") == "reconcile":
             summary = await services.reconciler.reconcile_once()
             _LOG.info("task reconcile: %s", summary)
@@ -674,7 +701,7 @@ def task_main(
     # Reconcile mode is started by hand/liveness without an admission;
     # it still needs every other piece of configuration.
     required: tuple[str, ...] = TASK_REQUIRED_ENV
-    if env.get("VARSITY_TASK_MODE") in {"reconcile", "smoke"}:
+    if env.get("VARSITY_TASK_MODE") in {"reconcile", "smoke", "canary"}:
         required = tuple(
             name
             for name in TASK_REQUIRED_ENV
@@ -690,14 +717,13 @@ def task_main(
         values = require_env(required, env)
         _validate_github_app_env(values)
         _validate_gate_env(env)
-        if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke"}:
+        if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke", "canary"}:
             if not env["VARSITY_ISSUE_NUMBER"].isdigit():
                 raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
-            # Validate the sandbox launch contract before any
-            # planner spend: a tag-form image (the old deploy
-            # output) can never start a sandbox (issue #5).
-            # Reconcile mode launches nothing, so the placeholder
-            # image does not block liveness passes.
+        # Validate the sandbox launch contract before any planner
+        # spend: a tag-form image can never start a sandbox
+        # (issue #5). Reconcile/smoke launch nothing; canary does.
+        if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke"}:
             if not is_digest_pinned_image(env["VARSITY_SANDBOX_IMAGE"]):
                 raise ConfigurationError(
                     "VARSITY_SANDBOX_IMAGE must be digest-pinned "

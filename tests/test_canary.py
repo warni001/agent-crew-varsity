@@ -1,0 +1,142 @@
+"""Live canary probe: sandbox edit + ship, cleanup always."""
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from varsity.canary import run_canary
+from varsity.github import PullRequest
+
+HEAD = "a" * 40
+
+
+def _pr(number: int = 99) -> PullRequest:
+    return PullRequest.model_validate(
+        {
+            "number": number,
+            "state": "open",
+            "draft": True,
+            "node_id": "PR_1",
+            "html_url": "https://github.com/o/r/pull/99",
+            "head": {"ref": "canary/test123", "sha": HEAD},
+        }
+    )
+
+
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def create_pull_request(self, repo: str, **kw: Any) -> PullRequest:
+        self.calls.append(f"create:{kw['head']}:{kw['draft']}")
+        return _pr()
+
+    async def read_pull_request(self, repo: str, number: int) -> PullRequest:
+        self.calls.append("read")
+        return _pr(number)
+
+    async def close_pull_request(self, repo: str, number: int) -> PullRequest:
+        self.calls.append("close")
+        return _pr(number)
+
+    async def delete_branch(self, repo: str, branch: str) -> None:
+        self.calls.append(f"delete:{branch}")
+
+
+class FakeWorkspace:
+    root = Path("/tmp/canary-ws")
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def prepare(self, admission: Any) -> None:
+        self.calls.append(f"prepare:{admission.branch}")
+
+    async def apply_export(self, archive: bytes) -> list[str]:
+        self.calls.append("apply")
+        return [".varsity-canary-test123.txt"]
+
+    async def commit(self, paths: Any, message: str) -> str:
+        self.calls.append(f"commit:{list(paths)}")
+        return HEAD
+
+    async def push(self, branch: str) -> None:
+        self.calls.append(f"push:{branch}")
+
+    async def close(self) -> None:
+        self.calls.append("close")
+
+
+class FakeBackend:
+    def __init__(self) -> None:
+        self.written: tuple[str, bytes] | None = None
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.written = (path, data)
+
+    async def run(self, command: Any, **kw: Any) -> Any:
+        return SimpleNamespace(
+            exit_code=0, stdout="/usr/bin/git\nvarsity canary test123\n", stderr=""
+        )
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.backend = FakeBackend()
+        self.closed = False
+
+    async def export_tree(self) -> bytes:
+        return b"archive"
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_canary_proves_and_cleans_up() -> None:
+    github, workspace, session = FakeGitHub(), FakeWorkspace(), FakeSession()
+
+    async def ws_factory(admission: Any) -> Any:
+        return workspace
+
+    async def sb_factory(checkout: Path, admission: Any) -> Any:
+        return session
+
+    code = await run_canary(
+        repo="o/r",
+        github=github,
+        workspace_factory=ws_factory,
+        sandbox_factory=sb_factory,
+        canary_id="test123",
+    )
+    assert code == 0
+    assert session.closed
+    assert session.backend.written is not None
+    assert session.backend.written[0] == "/workspace/.varsity-canary-test123.txt"
+    assert github.calls == [
+        "create:canary/test123:True",
+        "read",
+        "close",
+        "delete:canary/test123",
+    ]
+    assert workspace.calls[-1] == "close"
+
+
+async def test_canary_failure_still_cleans_up() -> None:
+    github, workspace = FakeGitHub(), FakeWorkspace()
+
+    async def ws_factory(admission: Any) -> Any:
+        return workspace
+
+    async def sb_factory(checkout: Path, admission: Any) -> Any:
+        raise RuntimeError("sandbox launch failed sig=secret")
+
+    code = await run_canary(
+        repo="o/r",
+        github=github,
+        workspace_factory=ws_factory,
+        sandbox_factory=sb_factory,
+        canary_id="test123",
+    )
+    assert code == 1
+    assert github.calls == []  # nothing pushed, nothing to close/delete
+    assert workspace.calls[-1] == "close"

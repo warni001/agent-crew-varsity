@@ -34,6 +34,15 @@
 #   1. Creates the resource group (default rg-agent-crew-varsity;
 #      RESOURCE_GROUP / LOCATION override). New group, new
 #      everything — nothing here touches agent-crew resources.
+#      Then ensures the CI deploy service principal
+#      (github-varsity-deploy, Contributor on this resource
+#      group only) and, when its credential is created or
+#      rotated (ROTATE_DEPLOY_CREDENTIAL=true), sets the
+#      AZURE_DEPLOY_CREDENTIALS repo secret via gh — never
+#      printed. That is what lets images.yml auto-deploy every
+#      merge (smoke Job + rollback watch included); this script
+#      is for infra/bicep/secrets and first bootstrap, not
+#      image rollouts.
 #   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.2-astra.
 #      Zero quota fails the model deployments, not the rest;
 #      re-run with DEPLOY_MODELS=false to land infra first.
@@ -80,7 +89,8 @@
 #   VARSITY_ASTRA_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
 #   VARSITY_GITHUB_APP_PEM_FILE, VARSITY_BUDGET_USD,
-#   VARSITY_CUTOFF_AT. Owner numbers (region, capacities,
+#   VARSITY_CUTOFF_AT, DEPLOY_SP_NAME,
+#   ROTATE_DEPLOY_CREDENTIAL. Owner numbers (region, capacities,
 #   daily ingestion cap, image, budget stop, cutoff) need his
 #   explicit word before they go live — the defaults in
 #   main.bicepparam preserve the current $190 stop and
@@ -216,11 +226,67 @@ fi
 
 echo "Subscription: $(az account show --query '{name:name, id:id}' -o tsv)"
 SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
-echo "Tenant: $(az account show --query tenantId -o tsv)"
+TENANT_ID="$(az account show --query tenantId -o tsv)"
+echo "Tenant: $TENANT_ID"
 echo "Resource group: $RESOURCE_GROUP ($LOCATION)"
 
 echo "Creating resource group $RESOURCE_GROUP in $LOCATION ..."
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
+
+# Deploy service principal for CI auto-deploy, copied from
+# agent-crew's deploy.sh (the working model): the images.yml
+# deploy job logs in as this SP (AZURE_DEPLOY_CREDENTIALS repo
+# secret) and updates the receiver + Jobs on every merge, so
+# image rollouts never wait on this script. Contributor scoped
+# to this resource group only — its own SP, not agent-crew's.
+# Created once; a plain re-run leaves the credential alone (the
+# repo secret cannot be read back, so there is nothing to
+# re-set without rotating). ROTATE_DEPLOY_CREDENTIAL=true
+# rotates it. The credential JSON is piped to `gh secret set`
+# and never printed; the password never enters argv (it reaches
+# the JSON builder through the environment, unset after).
+DEPLOY_SP_NAME="${DEPLOY_SP_NAME:-github-varsity-deploy}"
+echo "Ensuring deploy service principal '$DEPLOY_SP_NAME' ..."
+DEPLOY_SP_APP_ID="$(az ad sp list --display-name "$DEPLOY_SP_NAME" --query "[0].appId" -o tsv)"
+RG_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
+CREDENTIAL_JSON=""
+if [ -n "$DEPLOY_SP_APP_ID" ] && [ "${ROTATE_DEPLOY_CREDENTIAL:-}" != true ]; then
+  echo "Deploy SP '$DEPLOY_SP_NAME' already exists (appId $DEPLOY_SP_APP_ID); leaving its credential alone. ROTATE_DEPLOY_CREDENTIAL=true rotates it."
+elif [ -n "$DEPLOY_SP_APP_ID" ]; then
+  echo "Deploy SP '$DEPLOY_SP_NAME' already exists (appId $DEPLOY_SP_APP_ID); rotating its credential (requested)..."
+  DEPLOY_SP_PASSWORD="$(az ad sp credential reset --id "$DEPLOY_SP_APP_ID" --query password -o tsv)"
+  [ -n "$DEPLOY_SP_PASSWORD" ] || { echo "Failed to rotate deploy SP credential."; exit 1; }
+  CREDENTIAL_JSON="$(DEPLOY_SP_PASSWORD="$DEPLOY_SP_PASSWORD" python3 -c 'import json,os,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": os.environ["DEPLOY_SP_PASSWORD"], "subscriptionId": sys.argv[2], "tenantId": sys.argv[3], "activeDirectoryEndpointUrl": "https://login.microsoftonline.com/", "resourceManagerEndpointUrl": "https://management.azure.com/", "activeDirectoryGraphResourceId": "https://graph.windows.net/", "sqlManagementEndpointUrl": "https://management.core.windows.net:8443/", "galleryEndpointUrl": "https://gallery.azure.com/", "managementEndpointUrl": "https://management.core.windows.net/"}, indent=2))' "$DEPLOY_SP_APP_ID" "$SUBSCRIPTION_ID" "$TENANT_ID")"
+  unset DEPLOY_SP_PASSWORD
+else
+  echo "Creating deploy SP '$DEPLOY_SP_NAME' with Contributor on $RESOURCE_GROUP ..."
+  CREDENTIAL_JSON="$(az ad sp create-for-rbac --name "$DEPLOY_SP_NAME" --role Contributor --scopes "$RG_SCOPE" --sdk-auth)"
+  DEPLOY_SP_APP_ID="$(printf '%s' "$CREDENTIAL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientId"])')"
+fi
+
+# Set AZURE_DEPLOY_CREDENTIALS only when a credential was just
+# created or rotated; a plain re-run leaves the repo secret
+# alone. Piped on stdin, never printed.
+if [ -n "$CREDENTIAL_JSON" ]; then
+  if [ "$GH_OK" = true ]; then
+    printf '%s' "$CREDENTIAL_JSON" | gh secret set AZURE_DEPLOY_CREDENTIALS --repo "$GITHUB_REPO"
+    echo "Set AZURE_DEPLOY_CREDENTIALS in $GITHUB_REPO."
+  else
+    echo "warning: gh unavailable; AZURE_DEPLOY_CREDENTIALS was NOT set in $GITHUB_REPO — CI auto-deploy cannot log in until it is. Re-run with gh authenticated and ROTATE_DEPLOY_CREDENTIAL=true." >&2
+  fi
+  unset CREDENTIAL_JSON
+fi
+
+# Ensure the Contributor assignment exists (idempotent — covers
+# the already-exists path and any drift).
+if [ -n "$DEPLOY_SP_APP_ID" ]; then
+  if [ -z "$(az role assignment list --assignee "$DEPLOY_SP_APP_ID" --role Contributor --scope "$RG_SCOPE" --query "[0].id" -o tsv)" ]; then
+    az role assignment create --assignee "$DEPLOY_SP_APP_ID" --role Contributor --scope "$RG_SCOPE" -o none
+    echo "Granted Contributor on $RESOURCE_GROUP to '$DEPLOY_SP_NAME'."
+  else
+    echo "Contributor on $RESOURCE_GROUP already assigned to '$DEPLOY_SP_NAME'."
+  fi
+fi
 
 # Quota pre-check (warn-only). -o tsv drops model names (they
 # render as None), so the query pulls name.value out explicitly.

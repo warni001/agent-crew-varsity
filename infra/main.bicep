@@ -88,10 +88,10 @@ param githubInstallationId string = ''
 @description('Auto-merge arming operator switch (issue #7). Only the exact value on enables unattended arming; default off ships to a ready PR awaiting manual merge. Enabling is a deliberate operator act.')
 param autoMergeArming string = 'off'
 
-@description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
+@description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
 param budgetUsd string = '190'
 
-@description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner's word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
+@description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
 param cutoffAt string = '2026-12-26T20:08:36Z'
 
 @description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')

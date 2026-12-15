@@ -128,6 +128,15 @@ Images need no exports: `deploy.sh` auto-populates both
 `VARSITY_IMAGE` and `VARSITY_SANDBOX_IMAGE` digest-pinned
 (`<image>@sha256:<digest>`) from the latest successful
 images.yml run on `main` via `gh`, failing loud if it cannot.
+Auto-fetch selects the latest main run whose publish jobs both
+succeeded, not the latest successful run: a bootstrap run whose
+deploy job fails at azure/login concludes failure but its images
+are published and current (Dec 15). Pin both images explicitly
+to override. If the script's self-pull moves HEAD it re-execs
+itself once, so a mid-run replacement cannot skip blocks. This same run also bootstraps auto-deploy: it creates
+the `github-varsity-deploy` SP, sets `AZURE_DEPLOY_CREDENTIALS`,
+and creates the `ca-varsity-smoke` job; until then the images.yml
+deploy job fails loud at `azure/login`.
 Export either digest-pinned only to pin a specific build;
 explicit pins are respected, tag-form values are replaced.
 Never deploy `:latest` — an unchanged image string mints no

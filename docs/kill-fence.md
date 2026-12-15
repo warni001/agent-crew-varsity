@@ -68,6 +68,7 @@ closed-unmerged; global stop; idempotent cancel; Table-store CAS.
 - Table store is fake-tested, not live-tested (same status as
   `store.py`); row pruning after PR close + retention is production
   wiring, noted in code.
-- Reconciler scheduling (timer in receiver/liveness) is pipeline
-  wiring; `reconcile()` itself is idempotent and tested.
+- Reconciler scheduling is startup pass + signed `POST /reconcile`
+  + 30-minute scheduled job (no in-process polling loop, PR #35);
+  `reconcile()` itself is idempotent and tested.
 - No backoff/sleep between disarm attempts; caller schedules retries.

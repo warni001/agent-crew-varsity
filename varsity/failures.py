@@ -17,14 +17,28 @@ import re
 
 _LOG = logging.getLogger("varsity.failures")
 
+# A name carrying a secret marker as a component: AZURE_CLIENT_SECRET,
+# GITHUB_TOKEN, --api-key, "client_secret". Components are split on
+# -/_ so MONKEY= and keyboard= stay untouched.
+_MARKER = (
+    r"(?:sig|secret|password|passwd|token|api[-_]?key|access[-_]?key"
+    r"|private[-_]?key|credential|authorization|connection[-_]?string)"
+)
+_NAME = rf"(?:[A-Za-z0-9]+[-_])*{_MARKER}(?:[-_][A-Za-z0-9]+)*"
+_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s&\"',;]+)"
+
 # Order matters: structured secrets first, then opaque blobs.
 _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.DOTALL), "[redacted-pem]"),
     (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [redacted]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}"), "[redacted-token]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "[redacted-token]"),
-    (re.compile(r"(?i)\b(sig|secret|password|passwd|token|api[-_]?key|authorization)=[^\s&\"']+"), r"\1=[redacted]"),
-    (re.compile(r"(?i)\"(secret|password|token|api[-_]?key)\"\s*:\s*\"[^\"]*\""), r'"\1": "[redacted]"'),
+    # Env/assignment form: AZURE_CLIENT_SECRET=x, token='x y'
+    (re.compile(rf"(?i)\b({_NAME})\s*=\s*{_VALUE}"), r"\1=[redacted]"),
+    # CLI form: --password x, --token=x, --api-key "x y"
+    (re.compile(rf"(?i)(--{_NAME})(?:=|\s+){_VALUE}"), r"\1 [redacted]"),
+    # JSON form: "client_secret": "x"
+    (re.compile(rf"(?i)\"({_NAME})\"\s*:\s*\"[^\"]*\""), r'"\1": "[redacted]"'),
     # Long hex / base64-ish blobs (HMACs, SAS signatures, keys).
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[redacted-hex]"),
     (re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b"), "[redacted-blob]"),

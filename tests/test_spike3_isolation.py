@@ -162,6 +162,29 @@ def test_builder_env_fails_loud_on_secret_names(name: str) -> None:
         builder_env({name: "x"})
 
 
+def test_builder_env_drops_base_image_names() -> None:
+    # python:3.12-slim bakes these into every container's environ;
+    # GPG_KEY (public release fingerprint) tripped the KEY marker in
+    # the worker guard and killed issue #33 attempt 4 (Dec 15, 2026).
+    # Dropped, never passed -- and exact names only, so an injected
+    # lookalike still fails loud below.
+    env = builder_env(
+        {
+            "PATH": "/usr/bin",
+            "LANG": "C.UTF-8",
+            "GPG_KEY": "7169605F62C751356D05476A8D725A4C5E5C31F5",
+            "PYTHON_VERSION": "3.12.12",
+            "PYTHON_SHA256": "x",
+            "CONTAINER_APP_NAME": "ca-varsity-sandbox",
+            "HOSTNAME": "sandbox-abc",
+        }
+    )
+    assert env == {"PATH": "/usr/bin", "LANG": "C.UTF-8"}
+    for name in ("GPG_TOKEN", "MY_GPG_KEY", "API_KEY"):
+        with pytest.raises(BoundaryViolation):
+            builder_env({name: "x"})
+
+
 def test_builder_env_drops_unmarked_non_allowlisted_names() -> None:
     # The marker list only decides loud-vs-quiet; the allowlist is
     # the boundary, so an unmarked authority pointer still never

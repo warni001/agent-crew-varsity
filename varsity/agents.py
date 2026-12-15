@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
+from urllib.parse import urlparse
 
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
@@ -139,13 +140,36 @@ class RoleAgents:
     auditor: Agent[AdmissionDeps, Prescription | None]
 
 
-def _azure_models(config: AgentConfig) -> dict[Role, Model]:
-    """Deployment-name models on the Foundry endpoint, Entra auth.
+def _classic_endpoint(value: str) -> str:
+    """Classic Azure OpenAI endpoint for a Foundry account value.
 
-    Provider fidelity is spike #2, deferred to the first organic job
-    by owner decision. This is wiring only: no call is made here.
-    SDK/provider retries are disabled in model settings so a retry
-    cannot spend outside the gate's accounting.
+    Mirrors agent-crew's derive_classic_endpoint (crew/config.py),
+    proven live there Nov 19, 2026: the project endpoint returns
+    hollow 200s and the cognitiveservices host is not the surface
+    that serves Responses; https://<account>.openai.azure.com is.
+    A classic endpoint passes through unchanged. Anything else
+    fails loud instead of silently routing to a wrong surface.
+    """
+    host = urlparse(value).hostname or ""
+    for suffix in (".services.ai.azure.com", ".cognitiveservices.azure.com"):
+        if host.endswith(suffix):
+            return f"https://{host[: -len(suffix)]}.openai.azure.com"
+    if host.endswith(".openai.azure.com"):
+        return f"https://{host}"
+    raise ValueError(f"cannot derive classic Azure OpenAI endpoint from {value!r}")
+
+
+def _azure_models(config: AgentConfig) -> dict[Role, Model]:
+    """Deployment-name models on the classic endpoint, Entra auth.
+
+    Wiring copied from agent-crew's working examples, not reinvented:
+    derive the classic endpoint, then base_url=<classic>/openai/v1/
+    with api_version="preview" (crew/clients.py build_smoke_client,
+    Dec 2, 2026). Passing azure_endpoint instead sends Responses to
+    <endpoint>/openai/responses, which 404s for these deployments --
+    that was spike #2, answered by issue #33's stall on the first
+    organic job. SDK/provider retries are disabled so a retry cannot
+    spend outside the gate's accounting.
     """
     from azure.identity import DefaultAzureCredential, get_bearer_token_provider
     from openai import AsyncAzureOpenAI
@@ -158,7 +182,7 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
         return sync_token()
 
     client = AsyncAzureOpenAI(
-        azure_endpoint=config.foundry_endpoint,
+        base_url=f"{_classic_endpoint(config.foundry_endpoint)}/openai/v1/",
         api_version="preview",
         azure_ad_token_provider=token_provider,
         max_retries=0,

@@ -446,6 +446,7 @@ async def test_every_pipeline_status_settles_by_its_own_effects() -> None:
     expectations = {
         # status: (issue state after, stalled label present)
         "armed": ("open", False),  # armed is not merged: no close
+        "ready": ("open", False),  # pending delivery: no close, no stall tag
         "merged": ("closed", False),
         "already_merged": ("closed", False),
         "closed_unmerged": ("open", True),

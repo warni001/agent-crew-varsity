@@ -406,8 +406,11 @@ def _pr_payload(**overrides: Any) -> dict[str, Any]:
         "merged_at": None,
         "node_id": "PR_node42",
         "html_url": "https://example.invalid/pr/42",
+        "user": {"login": "agent-crew-varsity[bot]", "type": "Bot"},
         "head": {"ref": "crew/task-1", "sha": "abc123"},
         "base": {"ref": "main", "sha": "def456"},
+        "mergeable": True,
+        "mergeable_state": "clean",
         "auto_merge": None,
     }
     payload.update(overrides)
@@ -672,12 +675,16 @@ async def test_label_close_and_create_pr_payloads() -> None:
         REPO, title="task", head="crew/task-1", base="main", body="body"
     )
     assert pr.number == 42
+    # Draft by default (issue #10): ready only after tests+verdict.
     assert seen[-1].json_body == {
         "title": "task",
         "head": "crew/task-1",
         "base": "main",
         "body": "body",
+        "draft": True,
     }
+    assert pr.base_ref == "main"
+    assert pr.author_login == "agent-crew-varsity[bot]"
 
 
 async def test_graphql_transient_never_retried() -> None:
@@ -869,3 +876,71 @@ async def test_list_issue_comments_paginates_past_page_one() -> None:
     assert len(pages) == 2
     assert "page=1" in pages[0]
     assert "page=2" in pages[1]
+
+
+async def test_mark_ready_convert_draft_and_reviews_and_permission() -> None:
+    # Issue #10 ship surface: GraphQL stage changes verified by
+    # re-read, paginated reviews with authors, collaborator
+    # permission (404 reads as none).
+    state = {"draft": True}
+    graphql: list[str] = []
+
+    def handler(call: Call) -> HttpResponse:
+        if call.url.endswith("/graphql"):
+            assert call.json_body is not None
+            query = str(call.json_body["query"])
+            graphql.append(query)
+            if "markPullRequestReadyForReview" in query:
+                state["draft"] = False
+            elif "convertPullRequestToDraft" in query:
+                state["draft"] = True
+            else:  # pragma: no cover - unexpected mutation
+                raise AssertionError(query)
+            return _json(200, {"data": {"ok": True}})
+        if "/reviews" in call.url:
+            page = 2 if "page=2" in call.url else 1
+            if page == 1:
+                return _json(
+                    200,
+                    [
+                        {
+                            "id": i,
+                            "state": "COMMENTED",
+                            "commit_id": "abc123",
+                            "user": {"login": "muse-code-agent", "type": "User"},
+                        }
+                        for i in range(100)
+                    ],
+                )
+            return _json(
+                200,
+                [
+                    {
+                        "id": 100,
+                        "state": "APPROVED",
+                        "commit_id": "abc123",
+                        "user": {"login": "muse-code-agent", "type": "User"},
+                    }
+                ],
+            )
+        if "/collaborators/muse-code-agent/permission" in call.url:
+            return _json(200, {"permission": "write"})
+        if "/collaborators/" in call.url:
+            return _json(404, {"message": "Not Found"})
+        return _json(200, _pr_payload(draft=state["draft"]))
+
+    client, _ = _client(_with_mint(handler))
+    pr = await client.mark_pull_request_ready(REPO, 42)
+    assert not pr.draft
+    pr = await client.convert_pull_request_to_draft(REPO, 42)
+    assert pr.draft
+    assert len(graphql) == 2
+
+    reviews = await client.list_reviews(REPO, 42)
+    assert len(reviews) == 101
+    assert reviews[-1].state == "APPROVED"
+    assert reviews[-1].author_login == "muse-code-agent"
+    assert reviews[-1].commit_id == "abc123"
+
+    assert await client.collaborator_permission(REPO, "muse-code-agent") == "write"
+    assert await client.collaborator_permission(REPO, "outsider") == "none"

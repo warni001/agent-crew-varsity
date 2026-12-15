@@ -38,9 +38,9 @@ Repository permissions — set exactly these, everything else
 | Permission | Access | Why |
 |---|---|---|
 | Contents | Read and write | branches, commits, pushes |
-| Pull requests | Read and write | open/update PRs, reviews, auto-merge |
+| Pull requests | Read and write | draft/ready PRs, reviews, auto-merge, direct merge |
 | Issues | Read and write | admission labels, comments, settlement |
-| Metadata | Read-only | mandatory for every App |
+| Metadata | Read-only | mandatory for every App; collaborator-permission reads (approval verification, issue #10) |
 
 No organization permissions. No account permissions.
 

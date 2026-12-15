@@ -21,7 +21,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
 from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
-from varsity.github import Issue, PullRequest
+from varsity.github import CheckRun, Issue, MergeResult, PullRequest, Review
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
@@ -164,23 +164,51 @@ class FakeSandbox:
 
 
 class FakeGitHub:
+    """Simulated GitHub ship surface (issue #10).
+
+    Defaults are the happy path: a write collaborator has
+    approved the current head, CI is green, and arming merges.
+    Tests move one knob at a time off that path.
+    """
+
     def __init__(self, events: list[str], workspace: FakeWorkspace, *, existing_pr: bool = False) -> None:
         self.events = events
         self.workspace = workspace
-        self.pr = self._make_pr() if existing_pr else None
+        self.draft = False
         self.armed = False
         self.merged = False
+        self.closed = False
+        self.pr = self._make_pr() if existing_pr else None
+        self.merge_on_arm = True
+        self.arm_error: Exception | None = None
+        # Collaborator approval knobs.
+        self.approver = "muse-code-agent"
+        self.approver_permission = "write"
+        self.review_state = "APPROVED"
+        self.review_head: str | None = None  # None = current head
+        self.reviews: list[Review] | None = None  # explicit override
+        # CI knobs: a deque of per-read check lists, else green.
+        self.check_sequence: deque[list[CheckRun]] = deque()
+        self.checks: list[CheckRun] = [
+            CheckRun(name="test", status="completed", conclusion="success")
+        ]
 
     def _make_pr(self) -> PullRequest:
         return PullRequest.model_validate(
             {
                 "number": 7,
                 "title": "x",
-                "state": "open",
+                "state": "closed" if (self.merged or self.closed) else "open",
+                "draft": self.draft,
+                "merged": self.merged,
                 "node_id": "PR_7",
                 "html_url": "https://github.com/o/r/pull/7",
+                "user": {"login": "agent-crew-varsity[bot]", "type": "Bot"},
                 "head": {"ref": "crew/task-1", "sha": self.workspace.head},
                 "base": {"ref": "main", "sha": "base"},
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "auto_merge": {"merge_method": "MERGE"} if self.armed else None,
             }
         )
 
@@ -201,30 +229,88 @@ class FakeGitHub:
         return [self.pr] if self.pr else []
 
     async def create_pull_request(
-        self, repo: str, *, title: str, head: str, base: str, body: str
+        self,
+        repo: str,
+        *,
+        title: str,
+        head: str,
+        base: str,
+        body: str,
+        draft: bool = True,
     ) -> PullRequest:
-        self.events.append("create-pr")
+        self.events.append("create-pr-draft" if draft else "create-pr-ready")
+        self.draft = draft
         self.pr = self._make_pr()
         return self.pr
 
     async def read_pull_request(self, repo: str, number: int) -> PullRequest:
         assert self.pr is not None
-        # Head moves with the fake workspace after commits.
-        return self.pr.model_copy(
-            update={"head": self.pr.head.model_copy(update={"sha": self.workspace.head})}
-        )
+        # Head moves with the fake workspace after commits; draft /
+        # armed / merged reflect the simulated GitHub state.
+        self.pr = self._make_pr()
+        return self.pr
+
+    async def mark_pull_request_ready(
+        self, repo: str, number: int
+    ) -> PullRequest:
+        self.events.append("mark-ready")
+        self.draft = False
+        return await self.read_pull_request(repo, number)
+
+    async def convert_pull_request_to_draft(
+        self, repo: str, number: int
+    ) -> PullRequest:
+        self.events.append("convert-draft")
+        self.draft = True
+        return await self.read_pull_request(repo, number)
+
+    async def list_reviews(self, repo: str, number: int) -> list[Review]:
+        self.events.append("list-reviews")
+        if self.reviews is not None:
+            return list(self.reviews)
+        return [
+            Review.model_validate(
+                {
+                    "id": 1,
+                    "state": self.review_state,
+                    "commit_id": self.review_head or self.workspace.head,
+                    "user": {"login": self.approver, "type": "User"},
+                }
+            )
+        ]
+
+    async def collaborator_permission(self, repo: str, login: str) -> str:
+        return self.approver_permission if login == self.approver else "none"
+
+    async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]:
+        self.events.append("checks")
+        if self.check_sequence:
+            return self.check_sequence.popleft()
+        return list(self.checks)
+
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str
+    ) -> MergeResult:
+        self.events.append("direct-merge")
+        assert head_sha == self.workspace.head
+        self.merged = True
+        return MergeResult(sha="merge-sha", merged=True)
 
     async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState:
         return PullRequestState(
             merged=self.merged,
-            closed=False,
+            closed=self.closed and not self.merged,
             auto_merge_armed=self.armed,
             head_sha=self.workspace.head,
         )
 
     async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None:
         self.events.append("arm")
+        if self.arm_error is not None:
+            raise self.arm_error
         self.armed = True
+        if self.merge_on_arm:
+            self.merged = True
 
     async def disarm_auto_merge(self, repo: str, pr_number: int) -> None:
         self.armed = False
@@ -290,7 +376,7 @@ def make_pipeline(
         sandbox_factory=sandbox_factory,
         # Existing ship tests exercise the arming path; the
         # default-off switch has its own tests below.
-        config=config or PipelineConfig(auto_merge_arming=True),
+        config=config or PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0),
     )
     return pipeline, events, calls, workspace
 
@@ -298,17 +384,28 @@ def make_pipeline(
 ADMISSION = Admission(admission_id="adm-1", repo="o/r", issue_number=1)
 
 
-async def test_happy_path_arms_after_sync_test_review(tmp_path: Path) -> None:
+async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     pipeline, events, calls, _ = make_pipeline(tmp_path)
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    # Approval verified + CI green + fence arm + verified merge.
+    assert outcome.status is TaskStatus.MERGED
     assert outcome.pr_number == 7
     assert outcome.tested_tree_sha == outcome.tree_sha
     assert outcome.tested_fingerprint == tree_fingerprint(tmp_path)
     assert set(outcome.cost_by_role) == {"planner", "builder", "reviewer"}
     assert outcome.total_cost_usd > Decimal(0)
-    assert events.index("sync") < events.index("test") < events.index("diff")
-    assert events.index("test") < events.index("arm")
+    # Issue #10 ordering: test gate before push, draft PR before
+    # review, mark-ready only after the verdict, approval + CI
+    # verified before the arm.
+    assert events.index("sync") < events.index("test")
+    assert events.index("test") < events.index("push")
+    assert events.index("push") < events.index("create-pr-draft")
+    assert events.index("create-pr-draft") < events.index("diff")
+    assert events.index("diff") < events.index("mark-ready")
+    assert events.index("mark-ready") < events.index("list-reviews")
+    assert events.index("list-reviews") < events.index("checks")
+    assert events.index("checks") < events.index("arm")
+    assert "create-pr-ready" not in events
     assert calls == ["planner", "builder", "reviewer"]
 
 
@@ -323,7 +420,7 @@ async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "reviewer", "planner", "builder", "reviewer"]
 
 
@@ -337,7 +434,7 @@ async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
 
 
@@ -361,7 +458,7 @@ async def test_test_gate_failure_repairs_then_passes(tmp_path: Path) -> None:
         tmp_path, tests=[SuiteResult(1, "boom"), SuiteResult(0, "ok")]
     )
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "builder", "reviewer"]
     assert events.count("test") == 2
 
@@ -381,7 +478,7 @@ async def test_budget_refuses_before_any_model_call(tmp_path: Path) -> None:
 async def test_verify_only_skips_planner_and_builder(tmp_path: Path) -> None:
     pipeline, _, calls, _ = make_pipeline(tmp_path, existing_pr=True)
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    assert outcome.status is TaskStatus.MERGED
     assert calls == ["reviewer"]
 
 
@@ -600,7 +697,11 @@ async def test_arming_default_off_ships_ready_without_arming(
     assert outcome.status is TaskStatus.READY
     assert outcome.pr_number == 7
     assert "arm" not in events
-    assert any("awaiting manual merge" in f for f in outcome.findings)
+    # Deliberate handoff: draft until the verdict, then ready
+    # for collaborator approval / manual merge.
+    assert events.index("create-pr-draft") < events.index("mark-ready")
+    assert any("awaiting collaborator" in f for f in outcome.findings)
+    assert any("manual merge" in f for f in outcome.findings)
 
 
 async def test_arming_garbage_value_does_not_arm(tmp_path: Path) -> None:
@@ -619,7 +720,7 @@ async def test_arming_explicit_on_arms(tmp_path: Path) -> None:
         config=PipelineConfig.from_env({"VARSITY_AUTO_MERGE_ARMING": "on"}),
     )
     outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.ARMED
+    assert outcome.status is TaskStatus.MERGED
     assert "arm" in events
 
 
@@ -666,6 +767,7 @@ async def test_ship_refuses_to_arm_past_hard_deadline(
     )
     github = pipeline.github
     assert isinstance(github, FakeGitHub)
+    github.draft = True
     github.pr = github._make_pr()
     state = _State(
         admission=ADMISSION,
@@ -678,4 +780,168 @@ async def test_ship_refuses_to_arm_past_hard_deadline(
     with pytest.raises(AdmissionsBlockedError, match="past deadline"):
         await pipeline._ship(state, workspace)
     assert "arm" not in events
+    assert "mark-ready" not in events
+    assert "list-reviews" not in events
+    assert "checks" not in events
     assert not github.armed
+
+
+# -- issue #10: shipping completion -------------------------------------------
+
+
+def _fake_github(pipeline: Pipeline) -> FakeGitHub:
+    github = pipeline.github
+    assert isinstance(github, FakeGitHub)
+    return github
+
+
+async def test_no_push_or_pr_before_test_gate_passes(tmp_path: Path) -> None:
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path,
+        tests=[SuiteResult(1, "boom"), SuiteResult(1, "boom again")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.pr_number is None
+    assert "push" not in events
+    assert "create-pr-draft" not in events
+    assert "create-pr-ready" not in events
+    assert calls.count("builder") == 2
+
+
+async def test_missing_collaborator_approval_ships_ready_not_armed(
+    tmp_path: Path,
+) -> None:
+    # The reviewer LLM approved; nobody with write access has.
+    # That verdict must not be confused with collaborator approval.
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.reviews = []
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.READY
+    assert "mark-ready" in events
+    assert "arm" not in events
+    assert "direct-merge" not in events
+    assert any("awaiting collaborator approval" in f for f in outcome.findings)
+
+
+@pytest.mark.parametrize(
+    ("knob", "value", "finding"),
+    [
+        ("review_head", "superseded-head", "superseded head"),
+        ("approver_permission", "read", "awaiting collaborator approval"),
+        ("review_state", "CHANGES_REQUESTED", "requested changes"),
+    ],
+)
+async def test_unusable_approval_does_not_arm(
+    tmp_path: Path, knob: str, value: str, finding: str
+) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    setattr(github, knob, value)
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.READY
+    assert "arm" not in events
+    assert any(finding in f for f in outcome.findings)
+
+
+async def test_ci_watch_waits_for_green_before_arming(tmp_path: Path) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    pending = [CheckRun(name="test", status="in_progress", conclusion=None)]
+    green = [CheckRun(name="test", status="completed", conclusion="success")]
+    github.check_sequence = deque([pending, pending, green, green])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert events.count("checks") >= 3
+    assert events.index("checks") < events.index("arm")
+
+
+async def test_ci_failure_repairs_then_ships(tmp_path: Path) -> None:
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path,
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+        verdicts=[APPROVE, APPROVE],
+    )
+    github = _fake_github(pipeline)
+    red = [CheckRun(name="build", status="completed", conclusion="failure")]
+    green = [CheckRun(name="build", status="completed", conclusion="success")]
+    github.check_sequence = deque([red, green, green])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls.count("builder") == 2
+    # Ready PR went back to draft for the repair cycle.
+    assert "convert-draft" in events
+    assert events.count("create-pr-draft") == 1
+
+
+async def test_direct_merge_fallback_when_already_eligible(
+    tmp_path: Path,
+) -> None:
+    # Approval + CI green: GitHub rejects the arm as already
+    # eligible (old crew's AutoMergeAlreadyEligible); ship falls
+    # back to a head-pinned direct merge and verifies it.
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.arm_error = RuntimeError("Pull request is in clean status")
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert events.index("arm") < events.index("direct-merge")
+
+
+def _ship_state(
+    tmp_path: Path, github: FakeGitHub, workspace: FakeWorkspace
+) -> _State:
+    github.pr = github._make_pr()
+    return _State(
+        admission=ADMISSION,
+        pr=github.pr,
+        head_sha=workspace.head,
+        tree_sha=workspace.tree,
+        tested_tree_sha=workspace.tree,
+        tested_fingerprint=tree_fingerprint(tmp_path),
+    )
+
+
+async def test_ci_pending_past_watch_bound_ships_ready(tmp_path: Path) -> None:
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.checks = [
+        CheckRun(name="test", status="queued", conclusion=None)
+    ]
+    from dataclasses import replace
+
+    pipeline = replace(
+        pipeline,
+        config=PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0.05),
+    )
+    state = _ship_state(tmp_path, github, workspace)
+    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.READY
+    assert "arm" not in events
+    assert any("CI still pending" in f for f in outcome.findings)
+
+
+async def test_armed_pending_past_watch_bound_reports_armed(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.merge_on_arm = False
+    from dataclasses import replace
+
+    pipeline = replace(
+        pipeline,
+        config=PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0.05),
+    )
+    state = _ship_state(tmp_path, github, workspace)
+    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.ARMED
+    assert outcome.fence_state == "armed"
+    assert "arm" in events
+    assert any("Pending delivery" in f for f in outcome.findings)

@@ -251,11 +251,12 @@ def test_receiver_gate_wires_durable_flag_and_configured_knobs(
     from decimal import Decimal
 
     import varsity.entrypoints as entrypoints
+    from varsity.github import GitHubClient
     from varsity.store import AzureTableUnresolvedRequestStore
 
     monkeypatch.setattr(entrypoints, "_table_client", lambda _url: object())
     monkeypatch.setattr(
-        entrypoints.GitHubClient, "from_env", classmethod(lambda cls, env: object())
+        GitHubClient, "from_env", classmethod(lambda cls, env: object())
     )
     env = _configured(RECEIVER_REQUIRED_ENV)
     env["VARSITY_BUDGET_USD"] = "80"

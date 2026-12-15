@@ -206,6 +206,9 @@ class TaskOutcome(_Contract):
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
+    # Fingerprint measured in the test sandbox (issue #9); set
+    # only when it matched the candidate tree fingerprint.
+    tested_fingerprint: str | None = None
     cost_by_role: dict[str, Decimal] = Field(default_factory=dict)
     cost_unknown: bool = False
     total_cost_usd: Decimal = Decimal(0)

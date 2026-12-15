@@ -52,11 +52,13 @@ from varsity.sandbox import (
     launch_sandbox,
 )
 from varsity.sandbox_worker import (
+    FINGERPRINT_SCRIPT,
     extract_tree_archive,
     is_archive_excluded_path,
     is_protected_path as is_protected_path,  # explicit re-export
     is_safe_archive_symlink,
     make_checkout_archive,
+    tree_fingerprint,
 )
 
 
@@ -454,6 +456,10 @@ class LocalGitWorkspace:
 class SuiteResult:
     exit_code: int
     output: str
+    # Fingerprint of the tree materialized in the test sandbox,
+    # measured there before the suite ran (issue #9). None means
+    # unmeasured; the test gate refuses unmeasured proof.
+    tested_fingerprint: str | None = None
 
 
 class SandboxSession(Protocol):
@@ -486,10 +492,26 @@ class RemoteSandboxSession:
     async def run_tests(
         self, command: Sequence[str], *, timeout: float
     ) -> SuiteResult:
+        # Measure the materialized tree first, with pipeline-supplied
+        # code, before the suite can mutate it. A failed measurement
+        # is unmeasured proof, not a suite result.
+        measured = await self.backend.run(
+            ["python3", "-c", FINGERPRINT_SCRIPT], shell=False, timeout=timeout
+        )
+        fingerprint = measured.stdout.strip()
+        if measured.exit_code != 0 or len(fingerprint) != 64:
+            return SuiteResult(
+                exit_code=1,
+                output=(
+                    "tested-tree fingerprint measurement failed: "
+                    + (measured.stdout + measured.stderr)[-2000:]
+                ),
+            )
         result = await self.backend.run(list(command), shell=False, timeout=timeout)
         return SuiteResult(
             exit_code=result.exit_code,
             output=(result.stdout + result.stderr)[-20_000:],
+            tested_fingerprint=fingerprint,
         )
 
     async def close(self) -> None:
@@ -556,6 +578,7 @@ class _State:
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
+    tested_fingerprint: str | None = None
     findings: list[str] = field(default_factory=list)
     build_summary: str = ""
     fence_state: str | None = None
@@ -627,6 +650,7 @@ class Pipeline:
             state.head_sha = await workspace.head_sha()
             state.tree_sha = await workspace.tree_sha()
             state.tested_tree_sha = None
+            state.tested_fingerprint = None
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
@@ -643,6 +667,7 @@ class Pipeline:
                 build_needed = True
                 continue
             state.tested_tree_sha = state.tree_sha
+            state.tested_fingerprint = test.tested_fingerprint
 
             verdict = await self._review(state, workspace)
             state.findings = list(verdict.findings)
@@ -762,9 +787,16 @@ class Pipeline:
         self, state: _State, workspace: GitWorkspace
     ) -> SuiteResult:
         self._check_deadline(state)
+        # Candidate fingerprint from the shipped checkout itself;
+        # the sandbox reports the fingerprint it materialized.
+        # Archive filtering (protected files, unsafe symlinks) or
+        # any other divergence makes them differ, and proof is
+        # refused rather than asserted (issue #9). A repair cycle
+        # cannot fix divergence, so this stalls, not retries.
+        candidate = await asyncio.to_thread(tree_fingerprint, workspace.root)
         session = await self.sandbox_factory(workspace.root, state.admission)
         try:
-            return await session.run_tests(
+            result = await session.run_tests(
                 self.config.test_command,
                 timeout=min(
                     _TEST_TIMEOUT_SECONDS, self._remaining(state)
@@ -772,6 +804,14 @@ class Pipeline:
             )
         finally:
             await session.close()
+        if result.tested_fingerprint != candidate:
+            raise PipelineStall(
+                "tested-tree gate: sandbox tree fingerprint "
+                f"{result.tested_fingerprint} != candidate tree "
+                f"fingerprint {candidate}; the suite did not run "
+                "on the exact tree to ship"
+            )
+        return result
 
     async def _review(
         self, state: _State, workspace: GitWorkspace
@@ -812,7 +852,17 @@ class Pipeline:
         assert state.pr is not None
         head = await workspace.head_sha()
         tree = await workspace.tree_sha()
-        if state.tested_tree_sha != tree or state.head_sha != head:
+        # Re-measure the ship tree against the fingerprint measured
+        # in the test sandbox; comparing git tree SHAs alone was
+        # the tautology issue #9 removes.
+        ship_fingerprint = await asyncio.to_thread(
+            tree_fingerprint, workspace.root
+        )
+        if (
+            state.tested_tree_sha != tree
+            or state.head_sha != head
+            or state.tested_fingerprint != ship_fingerprint
+        ):
             return await self._stall(
                 state, "tested-tree gate: reviewed/tested tree is not the ship tree"
             )
@@ -958,6 +1008,7 @@ class Pipeline:
             head_sha=state.head_sha,
             tree_sha=state.tree_sha,
             tested_tree_sha=state.tested_tree_sha,
+            tested_fingerprint=state.tested_fingerprint,
             cost_by_role=cost_by_role,
             cost_unknown=cost_unknown,
             total_cost_usd=total,

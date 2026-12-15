@@ -45,7 +45,12 @@ from varsity.control import AdmissionRecord, AzureTableControlStore, ControlJour
 from varsity.fence import AzureTableFenceStore, KillFence
 from varsity.gate import SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
-from varsity.isolation import SANDBOX_SECRET_MARKERS, SandboxSpec
+from varsity.isolation import (
+    SANDBOX_ENV_ALLOWLIST,
+    SANDBOX_SECRET_MARKERS,
+    SandboxSpec,
+    is_digest_pinned_image,
+)
 from varsity.ledger import AzureTableSpendLedger
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
@@ -359,6 +364,20 @@ def receiver_main(
 # -- task ------------------------------------------------------------------
 
 
+def _sandbox_env_source(env: Mapping[str, str]) -> dict[str, str]:
+    """The explicitly intended nonsecret inputs for the sandbox.
+
+    The task env carries pipeline authority (the GitHub App private
+    key above all); handing it whole to the sandbox factory made
+    ``builder_env`` refuse every launch on the ``KEY`` marker
+    (issue #5). Construct the map from the allowlist instead --
+    ``builder_env`` keeps its fail-loud refusal for any caller that
+    still tries to pass a credential through. Admission id and
+    mailbox URLs are set by ``build_sandbox_spec`` itself.
+    """
+    return {name: env[name] for name in SANDBOX_ENV_ALLOWLIST if name in env}
+
+
 def _build_pipeline_runner(
     env: Mapping[str, str],
     services: _Services,
@@ -412,7 +431,7 @@ def _build_pipeline_runner(
             blob_service=blob_service,
             container=env["VARSITY_MAILBOX_CONTAINER"],
             image=env["VARSITY_SANDBOX_IMAGE"],
-            env_source=env,
+            env_source=_sandbox_env_source(env),
             starter=starter,
         ),
         config=config,
@@ -489,10 +508,20 @@ def task_main(
     try:
         values = require_env(required, env)
         _validate_github_app_env(values)
-        if env.get("VARSITY_TASK_MODE") != "reconcile" and not env[
-            "VARSITY_ISSUE_NUMBER"
-        ].isdigit():
-            raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
+        if env.get("VARSITY_TASK_MODE") != "reconcile":
+            if not env["VARSITY_ISSUE_NUMBER"].isdigit():
+                raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
+            # Validate the sandbox launch contract before any
+            # planner spend: a tag-form image (the old deploy
+            # output) can never start a sandbox (issue #5).
+            # Reconcile mode launches nothing, so the placeholder
+            # image does not block liveness passes.
+            if not is_digest_pinned_image(env["VARSITY_SANDBOX_IMAGE"]):
+                raise ConfigurationError(
+                    "VARSITY_SANDBOX_IMAGE must be digest-pinned "
+                    "(<image>@sha256:<64 hex>), got "
+                    f"{env['VARSITY_SANDBOX_IMAGE']!r}"
+                )
     except ConfigurationError as exc:
         print(f"varsity task: {exc}", file=sys.stderr)
         return 2

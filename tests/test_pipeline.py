@@ -35,6 +35,7 @@ from varsity.prices import PriceTable
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_worker import export_tree_archive
 from varsity.sandbox_rpc import RpcRequest, RpcResponse
+from varsity.sandbox_worker import tree_fingerprint
 
 PLAN = {
     "files_touched": [{"path": "varsity/x.py", "change_kind": "modify"}],
@@ -128,9 +129,12 @@ class FakeWorkspace:
 
 
 class FakeSandbox:
-    def __init__(self, events: list[str], results: deque[SuiteResult]) -> None:
+    def __init__(
+        self, events: list[str], results: deque[SuiteResult], root: Path
+    ) -> None:
         self.events = events
         self.results = results
+        self.root = root
         self._backend = RemoteSandboxBackend(FakeTransport(), execution_id="fake")
 
     @property
@@ -143,7 +147,16 @@ class FakeSandbox:
 
     async def run_tests(self, command: Sequence[str], *, timeout: float) -> SuiteResult:
         self.events.append("test")
-        return self.results.popleft()
+        result = self.results.popleft()
+        if result.tested_fingerprint is None:
+            # Measure the candidate root, as the real session
+            # measures the materialized sandbox tree.
+            from dataclasses import replace
+
+            result = replace(
+                result, tested_fingerprint=tree_fingerprint(self.root)
+            )
+        return result
 
     async def close(self) -> None:
         self.events.append("sandbox-close")
@@ -265,7 +278,7 @@ def make_pipeline(
 
     async def sandbox_factory(root: Path, admission: Admission) -> FakeSandbox:
         events.append("sandbox")
-        return FakeSandbox(events, results)
+        return FakeSandbox(events, results, root)
 
     pipeline = Pipeline(
         github=github,
@@ -290,6 +303,7 @@ async def test_happy_path_arms_after_sync_test_review(tmp_path: Path) -> None:
     assert outcome.status is TaskStatus.ARMED
     assert outcome.pr_number == 7
     assert outcome.tested_tree_sha == outcome.tree_sha
+    assert outcome.tested_fingerprint == tree_fingerprint(tmp_path)
     assert set(outcome.cost_by_role) == {"planner", "builder", "reviewer"}
     assert outcome.total_cost_usd > Decimal(0)
     assert events.index("sync") < events.index("test") < events.index("diff")
@@ -388,6 +402,27 @@ async def test_tested_tree_gate_refuses_changed_tree(tmp_path: Path) -> None:
     assert outcome.status is TaskStatus.STALLED
     assert outcome.stall_reason is not None and "tested-tree" in outcome.stall_reason
     assert "arm" not in events
+
+
+async def test_test_gate_refuses_unmeasured_or_diverged_tree(
+    tmp_path: Path,
+) -> None:
+    # Sandbox materialized a different tree than the candidate
+    # (e.g. archive filtering dropped a tracked .env.example):
+    # proof is refused, never asserted from the local tree SHA.
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path,
+        tests=[SuiteResult(0, "ok", tested_fingerprint="0" * 64)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "tested-tree gate" in outcome.stall_reason
+    assert "fingerprint" in outcome.stall_reason
+    assert outcome.tested_tree_sha is None
+    assert outcome.tested_fingerprint is None
+    assert "arm" not in events
+    assert "reviewer" not in calls
 
 
 def test_ponytail_vendored_and_in_role_instructions() -> None:

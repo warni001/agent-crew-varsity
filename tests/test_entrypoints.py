@@ -10,11 +10,17 @@ from varsity.entrypoints import (
     TASK_REQUIRED_ENV,
     _MAX_WEBHOOK_BYTES,
     _read_webhook_body,
+    _sandbox_env_source,
     _Services,
     receiver_main,
     sandbox_main,
     task_main,
 )
+from varsity.sandbox import MailboxUrls, build_sandbox_spec
+
+# Exact deployment output format for the sandbox (images workflow
+# summary / deploy.sh): digest-pinned, never a commit-SHA tag.
+_SANDBOX_IMAGE = "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "a" * 64
 
 _PEM = "-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n"
 
@@ -25,6 +31,7 @@ def _configured(names: tuple[str, ...]) -> dict[str, str]:
     env["VARSITY_GITHUB_INSTALLATION_ID"] = "67890"
     env["VARSITY_GITHUB_APP_PRIVATE_KEY"] = _PEM
     env["VARSITY_ISSUE_NUMBER"] = "7"
+    env["VARSITY_SANDBOX_IMAGE"] = _SANDBOX_IMAGE
     return env
 
 
@@ -128,3 +135,60 @@ async def test_services_close_revokes_token() -> None:
     await services.close()
     assert revoked == [True]
     assert closed == [True]
+
+
+def test_task_refuses_tag_form_sandbox_image_before_running(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Issue #5: the old deploy output was image:<commit-sha>; the
+    # launch validator requires a digest. Refuse at startup, before
+    # the runner (and any planner spend), not at sandbox launch.
+    env = _configured(TASK_REQUIRED_ENV)
+    env["VARSITY_SANDBOX_IMAGE"] = (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40
+    )
+    ran: list[str] = []
+
+    def run(_env: object) -> int:
+        ran.append("ran")
+        return 0
+
+    assert task_main(env, _run=run) == 2
+    assert ran == []
+    assert "VARSITY_SANDBOX_IMAGE" in capsys.readouterr().err
+
+
+def test_sandbox_spec_factory_from_task_env_with_secrets() -> None:
+    # Issue #5: the whole task env (GitHub App private key included)
+    # used to reach builder_env, which refuses KEY names -- every
+    # sandbox launch died. The entrypoint now constructs the env
+    # source from the allowlist; run the actual spec factory with
+    # synthetic task secret names and the deployment image format.
+    env = _configured(TASK_REQUIRED_ENV)
+    env.update(
+        {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/task",
+            "LANG": "C.UTF-8",
+            "AZURE_CLIENT_SECRET": "synthetic",
+            "GITHUB_TOKEN": "synthetic",
+            "APPLICATIONINSIGHTS_CONNECTION_STRING": "synthetic",
+        }
+    )
+    spec = build_sandbox_spec(
+        image=env["VARSITY_SANDBOX_IMAGE"],
+        admission_id=env["VARSITY_ADMISSION_ID"],
+        env_source=_sandbox_env_source(env),
+        urls=MailboxUrls(request="req", response="resp", checkout="co"),
+    )
+    assert spec.image == _SANDBOX_IMAGE
+    assert spec.env["PATH"] == "/usr/bin:/bin"
+    assert spec.env["VARSITY_MAILBOX_REQUEST_URL"] == "req"
+    for leaked in (
+        "VARSITY_GITHUB_APP_PRIVATE_KEY",
+        "AZURE_CLIENT_SECRET",
+        "GITHUB_TOKEN",
+        "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        "FOUNDRY_ENDPOINT",
+    ):
+        assert leaked not in spec.env

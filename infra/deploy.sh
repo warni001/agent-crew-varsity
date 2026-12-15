@@ -125,6 +125,28 @@ for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
 done
 unset _var _value
 
+# The sandbox image contract is a digest pin
+# (<image>@sha256:<64 hex>), enforced again by
+# varsity.isolation.validate_sandbox_spec at launch and by the
+# task entrypoint before planning. A commit-SHA tag -- the old
+# images-workflow output -- can never start a sandbox (issue #5),
+# so refuse it here, before any Azure side effect. Unset stays
+# legal for first bootstrap (placeholder image); the task then
+# refuses to run until a digest is exported.
+validate_sandbox_image() {
+  if [ -z "${VARSITY_SANDBOX_IMAGE:-}" ]; then
+    echo "warning: VARSITY_SANDBOX_IMAGE not set; the placeholder sandbox image will be deployed and task runs will refuse until a digest-pinned image (from the images workflow summary) is exported." >&2
+    return 0
+  fi
+  if [[ "$VARSITY_SANDBOX_IMAGE" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+    return 0
+  fi
+  echo "error: VARSITY_SANDBOX_IMAGE must be digest-pinned (<image>@sha256:<64 hex>), got: $VARSITY_SANDBOX_IMAGE" >&2
+  echo "  Copy the sandbox value from the images workflow run summary; a commit-SHA tag cannot start a sandbox." >&2
+  return 1
+}
+validate_sandbox_image
+
 command -v az >/dev/null || { echo "error: Azure CLI not found. Install: brew install azure-cli" >&2; exit 1; }
 az account show >/dev/null 2>&1 || { echo "error: not signed in. Run: az login" >&2; exit 1; }
 az bicep version >/dev/null 2>&1 || az bicep install
@@ -358,7 +380,9 @@ echo "     without models in the meantime."
 echo "  3. Export the GHCR images on every run (the images"
 echo "     workflow prints the exact values for a main SHA):"
 echo "       VARSITY_IMAGE=ghcr.io/warni001/agent-crew-varsity:<sha>"
-echo "       VARSITY_SANDBOX_IMAGE=ghcr.io/warni001/agent-crew-varsity-sandbox:<sha>"
+echo "       VARSITY_SANDBOX_IMAGE=ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:<digest>"
+echo "     (sandbox is digest-pinned, not tagged; the images"
+echo "     workflow summary prints the exact digest value)"
 echo "     A re-run without them restores the placeholder image,"
 echo "     whose entrypoint command fails loud. Never deploy"
 echo "     :latest: an unchanged string mints no new revision."

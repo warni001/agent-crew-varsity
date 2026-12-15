@@ -788,6 +788,7 @@ def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
         "head_sha": None,
         "tree_sha": None,
         "tested_tree_sha": None,
+        "tested_fingerprint": None,
         "cost_by_role": {},
         "total_cost_usd": "0",
         "findings": [],

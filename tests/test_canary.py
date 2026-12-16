@@ -164,7 +164,7 @@ async def test_canary_cleanup_reconciles_lost_create_response(monkeypatch: Any) 
         github.calls.append(f"list:{head}")
         return [_pr(77)]
     github.create_pull_request = create  # type: ignore[method-assign]
-    github.list_pull_requests_by_head = list_by_head  # type: ignore[method-assign]
+    github.list_pull_requests_by_head = list_by_head  # type: ignore[assignment]
     async def ws_factory(admission: Any) -> Any: return workspace
     async def sb_factory(checkout: Path, admission: Any) -> Any: return session
     code = await run_canary(repo="o/r", github=github, workspace_factory=ws_factory,

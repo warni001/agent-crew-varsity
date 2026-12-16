@@ -190,3 +190,15 @@ def test_builder_env_drops_unmarked_non_allowlisted_names() -> None:
     # the boundary, so an unmarked authority pointer still never
     # reaches the builder.
     assert builder_env({"IDENTITY_HEADER": "x", "IDENTITY_ENDPOINT": "y"}) == {}
+
+
+def test_builder_env_drops_session_public_key() -> None:
+    # Sandbox app verifies session signatures with this public key;
+    # the KEY marker crash-looped it before serving (Dec 16, 2026
+    # canary ReadTimeout). Dropped, never passed; private counterpart
+    # and lookalikes still fail loud.
+    env = builder_env({"PATH": "/usr/bin", "VARSITY_SESSION_PUBLIC_KEY": "-----BEGIN PUBLIC KEY-----"})
+    assert env == {"PATH": "/usr/bin"}
+    for name in ("VARSITY_SESSION_SIGNING_KEY", "MY_SESSION_PUBLIC_KEY"):
+        with pytest.raises(BoundaryViolation):
+            builder_env({name: "x"})

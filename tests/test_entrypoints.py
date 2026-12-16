@@ -146,6 +146,12 @@ def test_sandbox_refuses_secret_env_and_missing_mailbox(
     assert "GPG_KEY" not in capsys.readouterr().err
     assert sandbox_main({"PATH": "/usr/bin"}) == 2
     assert "VARSITY_MAILBOX_REQUEST_URL" in capsys.readouterr().err
+    # Session public key is server-only public material, not a leak:
+    # missing-mailbox fires, not the secret-env refusal (Dec 16, 2026).
+    assert sandbox_main({"PATH": "/usr/bin", "VARSITY_SESSION_PUBLIC_KEY": "x"}) == 2
+    err = capsys.readouterr().err
+    assert "VARSITY_SESSION_PUBLIC_KEY" not in err
+    assert "VARSITY_MAILBOX_REQUEST_URL" in err
 
 
 def test_webhook_body_bounded_before_hmac() -> None:

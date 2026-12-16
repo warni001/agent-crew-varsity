@@ -74,6 +74,7 @@ from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
 from varsity.isolation import (
     BASE_IMAGE_ENV_NAMES,
+    SERVER_ONLY_ENV_NAMES,
     SANDBOX_ENV_ALLOWLIST,
     SANDBOX_SECRET_MARKERS,
     SandboxSpec,
@@ -989,6 +990,7 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
         name
         for name in env
         if name not in BASE_IMAGE_ENV_NAMES
+        and name not in SERVER_ONLY_ENV_NAMES
         and any(marker in name for marker in SANDBOX_SECRET_MARKERS)
     ]
     if leaked:

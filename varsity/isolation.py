@@ -72,6 +72,16 @@ BASE_IMAGE_ENV_NAMES: frozenset[str] = frozenset(
     {"GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256"}
 )
 
+# Server-only env the sandbox app itself needs: the Ed25519 public
+# key that verifies session-create signatures. Public material, not
+# authority -- but the name trips the KEY marker, so the whole-env
+# guard crash-looped the sandbox app before serving (Dec 16, 2026
+# canary ReadTimeout). Dropped, never passed to builder/shell env.
+# Exact name only: VARSITY_SESSION_SIGNING_KEY still fails loud.
+SERVER_ONLY_ENV_NAMES: frozenset[str] = frozenset(
+    {"VARSITY_SESSION_PUBLIC_KEY"}
+)
+
 # The one image-reference contract, shared by the spec validator,
 # the task entrypoint, deploy.sh, and the images workflow summary:
 # ``<repository>[:<tag>]@sha256:<64 lowercase hex>``. A commit-SHA
@@ -113,8 +123,8 @@ def builder_env(source: Mapping[str, str]) -> dict[str, str]:
     for name, value in source.items():
         if name in SANDBOX_ENV_ALLOWLIST:
             env[name] = value
-        elif name in BASE_IMAGE_ENV_NAMES:
-            continue  # base-image metadata; dropped, never passed
+        elif name in BASE_IMAGE_ENV_NAMES or name in SERVER_ONLY_ENV_NAMES:
+            continue  # base-image/server-only; dropped, never passed
         elif any(marker in name for marker in SANDBOX_SECRET_MARKERS):
             raise BoundaryViolation(f"refusing to pass {name} to the builder sandbox")
     return env

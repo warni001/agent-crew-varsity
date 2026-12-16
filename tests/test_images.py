@@ -30,5 +30,15 @@ def test_runtime_smoke_attaches_stdin_and_probes_workspace() -> None:
     # the smoke passes having executed no assertions (issue #84).
     assert "docker run --rm -i varsity-runtime:ci python -" in images
     assert "docker run --rm varsity-runtime:ci python -" not in images
-    # The smoke proves /workspace writable as varsity (issue #74).
-    assert "/workspace/.smoke-write" in images
+    # The smoke proves /workspace varsity-owned and the production
+    # wipe succeeding as varsity (issue #74), not just writable.
+    assert 'pwd.getpwuid(os.getuid()).pw_name == "varsity"' in images
+    assert 'os.stat("/workspace").st_uid' in images
+    assert "wipe_and_verify([Path(\"/workspace\")])" in images
+    # Success markers are asserted by the workflow, not merely
+    # printed: a smoke that never ran (or died mid-script) cannot
+    # pass on exit 0 alone.
+    assert "echo sandbox-builder-smoke-ok" in images
+    assert "grep -qx sandbox-builder-smoke-ok" in images
+    assert "grep -qx 'runtime role smoke ok'" in images
+    assert images.count("set -o pipefail") >= 2

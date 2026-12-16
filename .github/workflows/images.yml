@@ -75,11 +75,16 @@ jobs:
       - name: Sandbox image builder smoke (tools + suite inside)
         if: matrix.target == 'sandbox'
         run: |
+          # Marker asserted below: exit 0 alone does not prove the
+          # in-image script ran to completion (issue #84 class).
+          set -o pipefail
           docker run --rm -v "$PWD:/probe:ro" varsity-sandbox:ci sh -ec '
             for t in python3 uv git gh node npm rg jq curl ssh unzip file find diff; do
               command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
             done
             gh --version | head -1
+            test "$(id -un)" = varsity
+            test "$(stat -c %U /workspace)" = varsity
             test -w /workspace && cd /workspace && cp -r /probe/. /workspace/ && cd /workspace
             uv sync --frozen
             uv run pytest -q
@@ -87,7 +92,9 @@ jobs:
             echo smoke >> README.md && git add README.md \
               && git -c user.name=smoke -c user.email=smoke@example.invalid \
                    commit -qm smoke
-          '
+            echo sandbox-builder-smoke-ok
+          ' | tee /tmp/sandbox-smoke.log
+          grep -qx sandbox-builder-smoke-ok /tmp/sandbox-smoke.log
       # Same proof for the runtime image's roles (receiver, task,
       # reconcile, smoke): every module imports (the aiohttp
       # lesson), each entrypoint refuses honestly without env,
@@ -98,19 +105,28 @@ jobs:
         run: |
           # -i is load-bearing (issue #84): without it stdin is not
           # attached, python reads EOF, exits 0, and every assert
-          # below silently never runs.
-          docker run --rm -i varsity-runtime:ci python - <<'PY'
-          import importlib, os, pkgutil, subprocess, sys, time
+          # below silently never runs. The success marker is also
+          # asserted after the run, so a disarmed smoke fails even
+          # if the invocation shape changes again.
+          set -o pipefail
+          docker run --rm -i varsity-runtime:ci python - <<'PY' | tee /tmp/runtime-smoke.log
+          import importlib, os, pkgutil, pwd, subprocess, sys, time
+          from pathlib import Path
           import urllib.error, urllib.request
           import varsity
           for m in pkgutil.iter_modules(varsity.__path__):
               importlib.import_module(f"varsity.{m.name}")
           assert open("/app/ponytail.md").read().startswith("# Ponytail")
           # Issue #74: task app wipes /workspace as varsity before
-          # claiming; it must exist and be writable in this image.
-          with open("/workspace/.smoke-write", "w") as f:
-              f.write("x")
-          os.unlink("/workspace/.smoke-write")
+          # claiming; it must exist, be varsity-owned, and the
+          # production wipe must succeed as this user in this image.
+          assert pwd.getpwuid(os.getuid()).pw_name == "varsity"
+          assert pwd.getpwuid(os.stat("/workspace").st_uid).pw_name == "varsity"
+          Path("/workspace/.smoke-dir").mkdir()
+          Path("/workspace/.smoke-dir/nested").write_text("x")
+          from varsity.task_queue import wipe_and_verify
+          assert wipe_and_verify([Path("/workspace")])
+          assert not any(Path("/workspace").iterdir())
           for argv, env in [
               (["-m", "varsity.receiver"], {}),
               (["-m", "varsity.task"], {}),
@@ -163,6 +179,7 @@ jobs:
               proc.terminate()
           print("runtime role smoke ok")
           PY
+          grep -qx 'runtime role smoke ok' /tmp/runtime-smoke.log
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

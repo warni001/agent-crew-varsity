@@ -136,6 +136,8 @@ def _workload_runner(
                 return ""  # update accepted, state never moves
             image = cmd[cmd.index("--image") + 1] if "--image" in cmd else state[name][0]
             sandbox = state[name][1]
+            if "--remove-env-vars" in cmd:
+                sandbox = ""
             for part in cmd:
                 if part.startswith("VARSITY_SANDBOX_IMAGE="):
                     sandbox = part.split("=", 1)[1]
@@ -310,3 +312,81 @@ def test_images_workflow_rolls_back_on_deploy_step_failure() -> None:
     # Optional-workload checks distinguish not-found from other errors.
     assert '"(ResourceNotFound)"' in workflow
     assert ">/dev/null 2>&1; then" not in workflow
+
+
+def test_rollback_removes_sandbox_env_absent_before_deploy() -> None:
+    """Whole set: env absent at capture, set by deploy, must be
+    removed on rollback -- restoring only the image would leave
+    the old release launching the failed sandbox. The sandbox
+    workloads never get the env from deploy, so they are not
+    touched for it."""
+    old = {
+        name: (image, "") for name, (image, _sandbox) in _OLD_STATE.items()
+    }
+    state = {
+        name: (
+            image.replace("old", "new"),
+            "sandbox@sha256:new"
+            if name in rollback_watch._SANDBOX_ENV_WORKLOADS
+            else "",
+        )
+        for name, (image, _sandbox) in old.items()
+    }
+    calls: list[list[str]] = []
+    runner = _workload_runner(state, calls)
+    previous = {
+        "receiver_revision": "rev-old",
+        "workloads": [
+            {"kind": kind, "name": name, "image": image, "sandbox_image": sandbox}
+            for (kind, name, _required), (image, sandbox) in zip(
+                rollback_watch.WORKLOADS, old.values(), strict=True
+            )
+        ],
+    }
+    rollback_watch.rollback(
+        runner, "rg-agent-crew-varsity", "ca-varsity-receiver",
+        "rev-old", "rev-new", previous_state=previous,
+    )
+    assert state == old
+    removals = {
+        cmd[cmd.index("-n") + 1]
+        for cmd in calls
+        if "--remove-env-vars" in cmd
+    }
+    assert removals == set(rollback_watch._SANDBOX_ENV_WORKLOADS)
+
+
+def test_capture_no_active_receiver_revision_fails() -> None:
+    """No previous revision means no rollback target: capture must
+    fail before the deploy moves anything, not after."""
+    state = dict(_OLD_STATE)
+    calls: list[list[str]] = []
+    base = _workload_runner(state, calls)
+
+    def run(cmd: list[str]) -> str:
+        if cmd[2] == "revision" and cmd[3] == "list":
+            return ""
+        return base(cmd)
+
+    try:
+        rollback_watch.capture_previous(run, "rg-agent-crew-varsity")
+    except RuntimeError as exc:
+        assert "no active revision" in str(exc)
+    else:
+        raise AssertionError("capture without a rollback target must fail")
+
+
+def test_capture_optional_workload_without_image_fails() -> None:
+    """An existing optional workload with an unreadable image is
+    still updated by deploy; skipping it at capture would leave
+    it out of the rollback set."""
+    state = dict(_OLD_STATE)
+    state["ca-varsity-smoke"] = ("", "")
+    calls: list[list[str]] = []
+    runner = _workload_runner(state, calls)
+    try:
+        rollback_watch.capture_previous(runner, "rg-agent-crew-varsity")
+    except RuntimeError as exc:
+        assert "ca-varsity-smoke" in str(exc)
+    else:
+        raise AssertionError("unreadable optional image must fail capture")

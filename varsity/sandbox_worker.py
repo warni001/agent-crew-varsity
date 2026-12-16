@@ -553,18 +553,51 @@ def is_archive_excluded_path(path: str) -> bool:
     the pipeline checkout untouched. Protected paths outside this
     set (``.github/workflows/*``, ``.envrc``, ``*.pem``, ``*.key``)
     do travel, so the importer can tell unchanged from changed.
+
+    One explicit exception (issue #75): a file whose basename is
+    exactly ``.env.example`` is a tracked, non-secret template, so
+    it travels like a workflow file -- still protected
+    (``is_protected_path``), so the importer refuses a changed,
+    created, or deleted one, and ``tree_fingerprint`` includes it
+    on both sides of the test gate. Every other ``.env*`` name,
+    and anything under a ``.env*`` directory, stays excluded.
     """
     parts = PurePosixPath(path).parts
     return (
         any(
-            part in _PROTECTED_NAMES
-            or part == ".env"
-            or part.startswith(".env.")
+            part in _PROTECTED_NAMES or part in _ARCHIVE_SKIP_DIRS
             for part in parts
         )
+        or any(
+            part == ".env" or part.startswith(".env.") for part in parts[:-1]
+        )
+        or (
+            bool(parts)
+            and (
+                parts[-1] == ".env"
+                or (
+                    parts[-1].startswith(".env.")
+                    and parts[-1] != ".env.example"
+                )
+            )
+        )
         or _is_secret_filename(parts)
-        or any(part in _ARCHIVE_SKIP_DIRS for part in parts)
     )
+
+
+def remove_stray_env_files(root: Path) -> None:
+    """Delete top-level ``.env*`` strays after checkout extraction.
+
+    Defense in depth behind the archive filter, shared by the
+    mailbox worker and the HTTP sandbox so the two cleanups cannot
+    diverge. ``.env.example`` is exempt (issue #75): it is the
+    tracked non-secret template the archive deliberately carries,
+    and deleting it here would diverge the sandbox tree from the
+    candidate fingerprint exactly as excluding it did.
+    """
+    for stray in root.glob(".env*"):
+        if stray.name != ".env.example":
+            stray.unlink()
 
 
 def _is_git_config(parts: tuple[str, ...]) -> bool:
@@ -622,7 +655,10 @@ def tree_fingerprint(root: Path) -> str:
     checkout archive drops them, so a candidate carrying one
     fingerprints differently from the materialized sandbox tree
     and the test gate refuses instead of asserting proof it never
-    measured. Empty directories carry no content and are ignored,
+    measured. ``.env.example`` is the one ``.env*`` file the
+    archive carries (issue #75), so it is included on both sides
+    and the gate can pass for a checkout that tracks it. Empty
+    directories carry no content and are ignored,
     as git ignores them.
     """
     digest = hashlib.sha256()
@@ -679,7 +715,8 @@ def make_checkout_archive(checkout: Path) -> bytes:
 
     .git travels (the builder may diff/commit locally), but every
     .git/**/config is sanitized for known credential shapes.
-    .env*, secrets paths, and known secret filenames never ship.
+    .env* (except the tracked non-secret .env.example, issue #75),
+    secrets paths, and known secret filenames never ship.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -714,8 +751,9 @@ def export_tree_archive(root: Path) -> bytes:
 
     Archive-excluded paths never travel back (a builder-planted
     .env must not land in the pipeline checkout, and their absence
-    is not a deletion). Other protected paths travel so the
-    importer can accept them unchanged and reject changes.
+    is not a deletion). Other protected paths -- .env.example
+    included (issue #75) -- travel so the importer can accept
+    them unchanged and reject changes or deletions.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -941,8 +979,7 @@ def main(environ: Mapping[str, str] | None = None) -> None:
             raise SystemExit(
                 "checkout git config carries credentials; refusing to serve"
             )
-    for stray in root.glob(".env*"):
-        stray.unlink()
+    remove_stray_env_files(root)
     for path in root.rglob("*"):
         if path.is_file() and _is_secret_filename(path.relative_to(root).parts):
             path.unlink()

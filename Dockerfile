@@ -41,9 +41,14 @@ FROM base AS runtime
 COPY --chown=varsity:varsity pyproject.toml uv.lock README.md ponytail.md ./
 COPY --chown=varsity:varsity varsity ./varsity
 
+# /workspace must exist varsity-owned in the runtime image: the
+# task app wipe_and_verify(/workspace) before claiming an
+# admission, and non-root cannot create it under / (issue #74).
+# The sandbox target inherits it from runtime.
 RUN pip install uv==0.13.7 \
     && uv sync --frozen --no-dev \
-    && chown -R varsity:varsity /app /home/varsity
+    && mkdir -p /workspace \
+    && chown -R varsity:varsity /app /home/varsity /workspace
 
 USER varsity
 
@@ -75,7 +80,6 @@ RUN apt-get update \
     && apt-get update \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /workspace && chown varsity:varsity /workspace
 USER varsity
 
 # shortcut: toolchain is this repo's locked dev group plus the

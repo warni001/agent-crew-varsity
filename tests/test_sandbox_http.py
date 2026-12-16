@@ -32,6 +32,7 @@ class FakeCheckout:
 def _setup(tmp_path: Path) -> tuple[TestClient, str, Path]:
     checkout = tmp_path / "checkout"; checkout.mkdir()
     (checkout / "a.txt").write_text("hi")
+    (checkout / ".env.example").write_text("KEY=placeholder\n")
     archive = make_checkout_archive(checkout)
     private, public = generate_signing_keypair()
     root = tmp_path / "workspace"; root.mkdir()
@@ -57,6 +58,8 @@ def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
     assert client.post("/sessions", json=_create(private)).status_code == 201
     assert not (root / "stale.txt").exists()
     assert (root / "a.txt").read_text() == "hi"
+    # Stray-env cleanup must not delete the tracked template (#75).
+    assert (root / ".env.example").read_text() == "KEY=placeholder\n"
     # busy
     assert client.post("/sessions", json=_create(private, "s2")).status_code == 409
     headers = {"Authorization": "Bearer tok"}

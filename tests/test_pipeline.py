@@ -620,7 +620,7 @@ async def test_test_gate_refuses_unmeasured_or_diverged_tree(
     tmp_path: Path,
 ) -> None:
     # Sandbox materialized a different tree than the candidate
-    # (e.g. archive filtering dropped a tracked .env.example):
+    # (e.g. archive filtering dropped a tracked .env):
     # proof is refused, never asserted from the local tree SHA.
     pipeline, events, calls, _ = make_pipeline(
         tmp_path,
@@ -680,6 +680,10 @@ def test_protected_paths_at_any_depth() -> None:
         ".env",
         "sub/.env",
         "sub/.env.local",
+        # .env.example travels (issue #75) but stays protected:
+        # plan/commit/import may never change it.
+        ".env.example",
+        "sub/.env.example",
         ".git/config",
         "sub/.git/config",
         "a/secrets/key.txt",
@@ -706,6 +710,9 @@ def _git_checkout(tmp_path: Path) -> tuple[LocalGitWorkspace, Path]:
     (root / ".github" / "workflows" / "images.yml").write_text("name: images\n")
     (root / "src").mkdir()
     (root / "src" / "app.py").write_text("print('hi')\n")
+    # Tracked non-secret template (issue #75): travels in archives
+    # like a workflow file, protected against change/deletion.
+    (root / ".env.example").write_text("KEY=placeholder\n")
     # Tracked but archive-excluded: absence from an export must not
     # read as a deletion (exporter/importer symmetry, issue #6).
     (root / ".npmrc").write_text("registry=https://example.invalid\n")
@@ -744,6 +751,8 @@ async def test_apply_export_accepts_unchanged_workflows(tmp_path: Path) -> None:
     # and preserve the latter.
     changed = await workspace.apply_export(export_tree_archive(builder))
     assert changed == ["src/app.py"]
+    # Unchanged .env.example travelled back and was accepted (#75).
+    assert (workspace.root / ".env.example").read_text() == "KEY=placeholder\n"
     assert (workspace.root / ".npmrc").exists()
     assert (workspace.root / "__pycache__" / "app.pyc").exists()
     assert (
@@ -772,6 +781,40 @@ async def test_apply_export_rejects_deleted_workflow(tmp_path: Path) -> None:
     with pytest.raises(PipelineStall, match="protected"):
         await workspace.apply_export(export_tree_archive(builder))
     assert (workspace.root / ".github" / "workflows" / "ci.yml").exists()
+
+
+async def test_apply_export_rejects_changed_env_example(
+    tmp_path: Path,
+) -> None:
+    # Issue #75: .env.example travels, so a builder change is
+    # visible to the importer and refused before any mutation.
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / ".env.example").write_text("KEY=pwned\n")
+    (builder / "src" / "app.py").write_text("print('changed')\n")
+    with pytest.raises(PipelineStall, match="protected"):
+        await workspace.apply_export(export_tree_archive(builder))
+    assert (workspace.root / "src" / "app.py").read_text() == "print('hi')\n"
+    assert (workspace.root / ".env.example").read_text() == "KEY=placeholder\n"
+
+
+async def test_apply_export_rejects_deleted_env_example(
+    tmp_path: Path,
+) -> None:
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / ".env.example").unlink()
+    with pytest.raises(PipelineStall, match="protected"):
+        await workspace.apply_export(export_tree_archive(builder))
+    assert (workspace.root / ".env.example").exists()
+
+
+async def test_apply_export_rejects_created_env_example(
+    tmp_path: Path,
+) -> None:
+    workspace, builder = _git_checkout(tmp_path)
+    (builder / "src" / ".env.example").write_text("KEY=planted\n")
+    with pytest.raises(PipelineStall, match="protected"):
+        await workspace.apply_export(export_tree_archive(builder))
+    assert not (workspace.root / "src" / ".env.example").exists()
 
 
 def test_admission_refuses_base_or_protected_task_branch() -> None:

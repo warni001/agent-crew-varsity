@@ -39,6 +39,7 @@ from varsity.fence import (
     PullRequestState,
 )
 from varsity.gate import SpendGate
+from varsity.ledger import AdmissionCost, CostBucket, CostReport
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
 from varsity.prices import PriceTable
@@ -1361,3 +1362,66 @@ def test_cost_unknown_comment_shows_recorded_subtotal() -> None:
     assert "recorded subtotal" in body
     assert "$0.9795" in body
     assert "Cost: unknown" in body
+
+
+def _subtotal_report(admission_id: str) -> CostReport:
+    return CostReport(
+        by_admission={
+            admission_id: AdmissionCost(
+                usd=Decimal("0.1234"),
+                by_role={"planner": CostBucket(usd=Decimal("0.1234"))},
+            )
+        }
+    )
+
+
+async def test_cancel_and_crash_outcomes_carry_recorded_subtotal() -> None:
+    """#94: known spend is a labelled subtotal, never hidden."""
+    for mode in ("cancel", "crash"):
+        rig = _rig()
+        await _seed_admission(rig)
+        admission = await rig.journal.update_admission_retry(
+            "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+        )
+        await rig.fence.admit("adm-1")
+
+        async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+            if mode == "crash":
+                raise RuntimeError("boom")
+            await asyncio.sleep(60)
+            return _outcome()  # pragma: no cover - cancelled first
+
+        async def cost_report(admission_id: str) -> CostReport:
+            return _subtotal_report(admission_id)
+
+        context = AdmissionContext(
+            admission=admission,
+            journal=rig.journal,
+            github=rig.github,
+            settlement=rig.settlement,
+            arm=None,
+            fence=rig.fence,
+            cost_report=cost_report,
+        )
+        run = asyncio.create_task(
+            run_admission(
+                context,
+                pipeline,
+                start_attempt="attempt-1",
+                execution_id="queue:msg-1",
+                cancel_poll_seconds=0.01,
+            )
+        )
+        if mode == "cancel":
+            await asyncio.sleep(0.05)
+            await rig.fence.request_cancel("adm-1")
+        result = await asyncio.wait_for(run, timeout=5)
+        assert result.code == 0, mode
+        outcome = await rig.journal.get_outcome("adm-1")
+        assert outcome is not None, mode
+        assert outcome.outcome["cost_unknown"] is True, mode
+        assert Decimal(str(outcome.outcome["total_cost_usd"])) == Decimal(
+            "0.1234"
+        ), mode
+        assert "recorded subtotal $0.1234" in rig.github.comments[0].body, mode
+        assert "no cost report" not in rig.github.comments[0].body, mode

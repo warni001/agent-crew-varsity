@@ -242,6 +242,7 @@ class _Services:
     github: GitHubClient
     arm: ArmJobClient
     settlement: SettlementService
+    gate: SpendGate
     receiver: ReceiverService
     reconciler: Reconciler
     table_client: Any
@@ -283,6 +284,14 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         if queue_mode
         else None
     )
+    gate = SpendGate(
+        AzureTableSpendStore(table_client),
+        PriceTable.load_default(),
+        ledger=AzureTableSpendLedger(table_client),
+        unresolved=AzureTableUnresolvedRequestStore(table_client),
+        total_stop_usd=gate_config.total_stop_usd,
+        deadline=gate_config.deadline,
+    )
     receiver = ReceiverService(
         journal,
         fence,
@@ -294,13 +303,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         # as the task gate, never defaults or an in-memory flag.
         # Prices are unused on this path; check_admission reads
         # only the flag and the total counter.
-        gate=SpendGate(
-            AzureTableSpendStore(table_client),
-            PriceTable.load_default(),
-            unresolved=AzureTableUnresolvedRequestStore(table_client),
-            total_stop_usd=gate_config.total_stop_usd,
-            deadline=gate_config.deadline,
-        ),
+        gate=gate,
         repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
         # Operator kill path stops task executions through the same
@@ -322,6 +325,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         github=github,
         arm=arm,
         settlement=settlement,
+        gate=gate,
         receiver=receiver,
         reconciler=reconciler,
         table_client=table_client,
@@ -670,18 +674,10 @@ def _build_pipeline_runner(
     from varsity.models import Admission
     from varsity.pipeline import Pipeline, PipelineConfig, run_task
 
-    gate_config = _validate_gate_env(env)
-    gate = SpendGate(
-        AzureTableSpendStore(services.table_client),
-        PriceTable.load_default(),
-        ledger=AzureTableSpendLedger(services.table_client),
-        # Durable unresolved-request flag on the same spend table
-        # (issue #4): without this the gate falls back to an
-        # in-memory flag and the block dies with the task process.
-        unresolved=AzureTableUnresolvedRequestStore(services.table_client),
-        total_stop_usd=gate_config.total_stop_usd,
-        deadline=gate_config.deadline,
-    )
+    # Same gate instance services built (durable unresolved flag,
+    # ledger, stop/cutoff): admission cost subtotals read the
+    # ledger the pipeline writes (issue #94).
+    gate = services.gate
     agents = build_role_agents(gate, AgentConfig.from_env(env))
     config = PipelineConfig.from_env(env)
 
@@ -753,6 +749,7 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             arm=services.arm,
             fence=services.fence,
             sandbox_executions=sandbox_executions,
+            cost_report=services.gate.cost_report,
         )
         result = await run_admission(
             context,
@@ -860,6 +857,7 @@ async def _run_queued_admission(
             arm=services.arm,
             fence=services.fence,
             sandbox_executions=sandbox_executions,
+            cost_report=services.gate.cost_report,
         )
         result = await run_admission(
             context,
@@ -894,6 +892,7 @@ async def _journal_stall_from_env(
             github=services.github,
             settlement=services.settlement,
             arm=None,
+            cost_report=services.gate.cost_report,
         )
         await journal_stall(
             context,

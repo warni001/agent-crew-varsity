@@ -326,6 +326,7 @@ jobs:
           cat previous-state.json
 
       - name: Update the receiver
+        id: update-receiver
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
         run: |
@@ -340,6 +341,7 @@ jobs:
             --revision-suffix "$SUFFIX"
 
       - name: Update the Jobs
+        id: update-jobs
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
           SANDBOX: ${{ steps.images.outputs.sandbox }}
@@ -361,26 +363,37 @@ jobs:
             --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
           az containerapp job update -g "$RG" -n ca-varsity-sandbox \
             --image "$SANDBOX"
-          # The smoke Job is created by deploy.sh (bicep); before
-          # the first deploy.sh with it, there is nothing to
-          # update — warn, and the watch below fails loud
-          # unverifiable instead of rolling back.
-          if az containerapp job show -g "$RG" -n ca-varsity-smoke >/dev/null 2>&1; then
-            az containerapp job update -g "$RG" -n ca-varsity-smoke \
-              --image "$IMAGE" \
-              --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          else
-            echo "warning: ca-varsity-smoke does not exist yet; run infra/deploy.sh once to create it." >&2
-          fi
-          # Scale-to-zero apps alongside jobs; warn-skip pre-deploy.sh.
-          if az containerapp show -g "$RG" -n ca-varsity-task-app >/dev/null 2>&1; then
-            az containerapp update -g "$RG" -n ca-varsity-task-app --image "$IMAGE" --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          else echo "warning: ca-varsity-task-app absent; run infra/deploy.sh." >&2; fi
-          if az containerapp show -g "$RG" -n ca-varsity-sandbox-app >/dev/null 2>&1; then
-            az containerapp update -g "$RG" -n ca-varsity-sandbox-app --image "$SANDBOX"
-          else echo "warning: ca-varsity-sandbox-app absent; run infra/deploy.sh." >&2; fi
+          # Optional workloads (smoke Job, scale-to-zero apps) are
+          # created by deploy.sh (bicep); before the first
+          # deploy.sh with them there is nothing to update — warn,
+          # and the watch below fails loud unverifiable instead of
+          # rolling back. Only an explicit ResourceNotFound means
+          # absent (issue #93): any other az error fails this step
+          # (and the failure rollback restores the captured set),
+          # never silently leaves a workload on the old release.
+          update_optional() {
+            # $1: "job" or "" (app); $2: name; $3: image; $4: env or ""
+            local out
+            if out=$(az containerapp $1 show -g "$RG" -n "$2" 2>&1 >/dev/null); then
+              if [ -n "$4" ]; then
+                az containerapp $1 update -g "$RG" -n "$2" \
+                  --image "$3" --set-env-vars "$4"
+              else
+                az containerapp $1 update -g "$RG" -n "$2" --image "$3"
+              fi
+            elif [[ "$out" == *"(ResourceNotFound)"* ]]; then
+              echo "warning: $2 absent; run infra/deploy.sh." >&2
+            else
+              echo "error: cannot read $2: $out" >&2
+              return 1
+            fi
+          }
+          update_optional job ca-varsity-smoke "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          update_optional "" ca-varsity-task-app "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          update_optional "" ca-varsity-sandbox-app "$SANDBOX" ""
 
       - name: Verify the new revision landed
+        id: verify-revision
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
         run: |
@@ -409,10 +422,29 @@ jobs:
       # one, and fails this job loudly (exit 1). Exit 2 (cannot
       # verify) also fails the job but rolls nothing back.
       - name: Watch the new revision, roll back if unhealthy
+        id: watch
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
           python3 scripts/rollback_watch.py \
+            --new-revision "ca-varsity-receiver--$SUFFIX" \
+            --previous-revision "${{ steps.last-good.outputs.revision }}" \
+            --previous-state previous-state.json
+      # A deploy step failing partway (receiver updated, a Job
+      # update refused) skips the watch above and would leave a
+      # mixed deployment (issue #92). Roll the captured set back
+      # directly, without smoke. Only when capture succeeded and
+      # the watch never ran: a watch that ran already rolled back
+      # (or failed loud unverifiable, where rolling back on an
+      # unverifiable signal is wrong).
+      - name: Roll back on deploy-step failure
+        if: >-
+          failure() && steps.last-good.outcome == 'success'
+          && steps.watch.outcome == 'skipped'
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
+          python3 scripts/rollback_watch.py --rollback-only \
             --new-revision "ca-varsity-receiver--$SUFFIX" \
             --previous-revision "${{ steps.last-good.outputs.revision }}" \
             --previous-state previous-state.json

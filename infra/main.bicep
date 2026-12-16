@@ -1029,10 +1029,9 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
               identity: taskIdentity.id
             }
           }
-          {
-            name: 'http-scale'
-            http: { metadata: { concurrentRequests: '1' } }
-          }
+          // No HTTP scale rule: unauthenticated /healthz//wake must
+          // not let sandbox shell keep privileged task awake.
+          // Queue message is sole wake/scale-in signal.
         ]
       }
     }

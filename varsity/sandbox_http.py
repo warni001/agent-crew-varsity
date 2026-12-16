@@ -72,6 +72,7 @@ SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 SHELL_POLL_INTERVAL_SECONDS = 2.0
+MAX_SHELL_JOBS = 64
 
 
 class _Model(BaseModel):
@@ -126,6 +127,7 @@ class _Session:
     worker: SandboxWorker
     created: float = field(default_factory=time.monotonic)
     shells: dict[str, _ShellJob] = field(default_factory=dict)
+    closing: bool = False
 
 
 def _wipe(root: Path) -> None:
@@ -242,9 +244,19 @@ def create_sandbox_app(
 
     @app.delete("/sessions/{session_id}")
     async def close_session(session_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
-        current(session_id, authorization)
+        session = current(session_id, authorization)
         with lock:
-            state["session"] = None
+            session.closing = True
+        def stop() -> None:
+            session.worker.terminate_active()
+            for job in list(session.shells.values()):
+                if job.thread is not None:
+                    job.thread.join(timeout=10)
+            session.shells.clear()
+        await asyncio.to_thread(stop)
+        with lock:
+            if state["session"] is session:
+                state["session"] = None
             _wipe(workspace)
         return {"status": "closed"}
 
@@ -279,6 +291,13 @@ def create_sandbox_app(
             raise HTTPException(400, "shell endpoint takes run requests")
         if rpc_request.timeout is not None and rpc_request.timeout > 1800:
             raise HTTPException(400, "shell timeout exceeds 1800s cap")
+        if session.closing:
+            raise HTTPException(409, "session closing")
+        # Evict completed-unpolled results; bound outstanding jobs.
+        for shell_id in [k for k, j in session.shells.items() if j.response is not None]:
+            del session.shells[shell_id]
+        if len(session.shells) >= MAX_SHELL_JOBS:
+            raise HTTPException(429, "too many outstanding shell jobs")
         job = _ShellJob()
         def run() -> None:
             job.response = session.worker.handle(rpc_request)
@@ -295,6 +314,7 @@ def create_sandbox_app(
             raise HTTPException(404, "no such shell")
         if job.response is None:
             return JSONResponse(content={"status": "running"})
+        del session.shells[shell_id]  # ack: result evicted on delivery
         return JSONResponse(content={"status": "done", "response": json.loads(job.response.model_dump_json())})
 
     return app

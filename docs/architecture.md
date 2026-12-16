@@ -23,7 +23,7 @@ flowchart TB
         TBL[("Table VarsitySpend<br/>spend, journal, fence, ledger")]
         BLOB[("Blob mailbox<br/>sandbox tool RPC")]
         KV["Key Vault<br/>App PEM, webhook secret"]
-        FND["Foundry AIServices<br/>gpt-6-2-sol, gpt-6-2-astra"]
+        FND["Foundry AIServices<br/>gpt-6-2-sol, gpt-6-3-astra"]
         LOG["App Insights / Log Analytics<br/>0.1 GB/day cap"]
     end
     ISS --> WH --> RX
@@ -67,7 +67,7 @@ stateDiagram-v2
 
 Money rules: $3 admission cap, $190 stop line, hard deadline 2026-12-26, bound with money (no `max_tokens` cap), missing usage fails closed. Spend counters live in Table `VarsitySpend`; Azure Table returns INT64 columns as `EntityProperty`, unwrapped by `entity_int()` in `varsity/store.py` (the Dec 15 build-stage stall; regression-tested past Int32). An unresolved model request writes the `spend-unresolved/current` flag and blocks later admissions until reconciled and cleared via `python -m varsity.operator clear-unresolved` (`--yes` + `--note` required, etag-guarded, audit row written).
 
-Model wiring (`varsity/agents.py`): deployment names are hyphenated (`gpt-6-2-sol`, `gpt-6-2-astra`), model names dotted (`gpt-6.2-sol`). `_classic_endpoint()` derives `*.openai.azure.com` from the Foundry `*.cognitiveservices.azure.com` endpoint; client uses `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0`. Proven live Dec 15: planner call $0.050744 exact.
+Model wiring (`varsity/agents.py`): deployment names are hyphenated (`gpt-6-2-sol`, `gpt-6-3-astra`), model names dotted (`gpt-6.2-sol`). `_classic_endpoint()` derives `*.openai.azure.com` from the Foundry `*.cognitiveservices.azure.com` endpoint; client uses `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0`. Proven live Dec 15: planner call $0.050744 exact.
 
 ## Sandbox mailbox
 

@@ -46,7 +46,7 @@
 //     assignments exist before any revision starts). The sandbox
 //     job gets NO identity, NO secrets, NO vault/model access —
 //     builder isolation is the point of the separate job.
-//   Foundry AIServices account + gpt-6-2-sol and gpt-6-2-astra
+//   Foundry AIServices account + gpt-6-2-sol and gpt-6-3-astra
 //     deployments, GlobalStandard, per-model toggles. Model
 //     name/version/SKU mirror the agent-crew template, where they
 //     were verified live (westus3 catalog, Dec 2026). Quota on
@@ -110,13 +110,13 @@ param deployModels bool = true
 @description('Set false to skip the gpt-6-2-sol deployment only. deployModels still gates both models.')
 param deploySol bool = true
 
-@description('Set false to skip the gpt-6-2-astra deployment only. deployModels still gates both models.')
+@description('Set false to skip the gpt-6-3-astra deployment only. deployModels still gates both models.')
 param deployAstra bool = true
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
 param solCapacity int = 500
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-astra. Owner number: 500 (John, Dec 13).')
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-3-astra. Owner number: 500 (John, Dec 13).')
 param astraCapacity int = 500
 
 var suffix = uniqueString(resourceGroup().id)
@@ -389,7 +389,7 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
   ]
 }
 
-// gpt-6.2-astra, GlobalStandard, version 2026-11-17. Chained
+// gpt-6.3-astra, GlobalStandard, version 2026-12-11 (westus3 catalog verified Dec 16, 2026; same price as 6.2 per owner). Chained
 // after Sol, not parallel: the Cognitive Services RP takes one
 // write at a time per account and parallel PUTs race into
 // RequestConflict (the failure deploy.sh tolerates as a safety
@@ -397,7 +397,7 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
 // still orders Astra after the (skipped) Sol deployment.
 resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployAstra) {
   parent: foundry
-  name: 'gpt-6-2-astra'
+  name: 'gpt-6-3-astra'
   sku: {
     name: 'GlobalStandard'
     capacity: astraCapacity
@@ -405,8 +405,8 @@ resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-6.2-astra'
-      version: '2026-11-17'
+      name: 'gpt-6.3-astra'
+      version: '2026-12-11'
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
@@ -1315,7 +1315,7 @@ output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
 output solDeploymentName string = deployModels && deploySol ? 'gpt-6-2-sol' : ''
-output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-2-astra' : ''
+output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-3-astra' : ''
 output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name
 output taskIdentityName string = taskIdentity.name

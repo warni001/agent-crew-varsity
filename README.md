@@ -17,7 +17,7 @@ flowchart LR
     GH["GitHub issue<br/>crew-task label"] -->|"webhook, issues events"| RX["ca-varsity-receiver<br/>admission, dedup, kill routes"]
     RX -->|"ARM job start"| TASK["ca-varsity-task<br/>planner / builder / reviewer"]
     TASK -->|"tool RPC via blob mailbox"| SBX["ca-varsity-sandbox<br/>builder tools, no GH/Azure authority"]
-    TASK -->|"model calls"| FND["Azure Foundry<br/>gpt-6-2-sol / gpt-6-2-astra"]
+    TASK -->|"model calls"| FND["Azure Foundry<br/>gpt-6-2-sol / gpt-6-3-astra"]
     TASK --> TBL[("Azure Table VarsitySpend<br/>spend, journal, fence, ledger")]
     RX --> TBL
     REC["ca-varsity-reconcile<br/>every 30 min, garbage collection"] --> TBL
@@ -55,7 +55,7 @@ Resume after a stall takes both steps: remove the `stalled` label **and** edit t
 
 - $3 admission cap across all roles under one admission identity; $190 stop line against the $200 trial credit; hard deadline 2026-12-26 (credits expire ~15:30 EST). Spend is bounded with money, not a `max_tokens` cap. Missing usage fails closed.
 - Every model request is journaled in Table storage. An unresolved request (outcome unknown) blocks later admissions until an operator reconciles it — see the operator clear below. Nothing silently prices at $0.
-- Models: Foundry deployments `gpt-6-2-sol` / `gpt-6-2-astra` (hyphenated deployment names; dotted model names `gpt-6.2-sol`). Calls derive the classic endpoint (`*.cognitiveservices.azure.com` to `*.openai.azure.com`), `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0` — the wiring agent-crew proved live, proven again here Dec 15.
+- Models: Foundry deployments `gpt-6-2-sol` / `gpt-6-3-astra` (hyphenated deployment names; dotted model names `gpt-6.2-sol`). Calls derive the classic endpoint (`*.cognitiveservices.azure.com` to `*.openai.azure.com`), `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0` — the wiring agent-crew proved live, proven again here Dec 15.
 - Builder tools run only in the sandbox job; no GitHub or Azure authority is brokered into it. The blob mailbox uses user-delegation SAS, which is mocked-only and unproven live — the first sandbox start is its test ([docs/azure-shape-audit.md](docs/azure-shape-audit.md)).
 - Arming is default-off (`VARSITY_AUTO_MERGE_ARMING=on` at deploy time to change it); merges are manual. No admin bypass, ever; branch sync is merge-based. Crew PRs are reviewed on top of the crew reviewer verdict and approved by muse-code-agent; hand PRs are authored by muse-code-agent and approved by the owner.
 - Owner numbers, unchanged without the owner's word: westus3, model capacity 500 each, App Insights / Log Analytics cap 0.1 GB/day, $190 stop, $3 cap, 2026-12-26 deadline. Teardown is manual and enumerated; no resource group auto-deletes.

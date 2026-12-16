@@ -172,12 +172,24 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         f"  *) echo 'built {runtime} and {sandbox} done';; esac\n"
     )
     gh.chmod(0o755)
+    # Registry resolver stub: python3 - <repo> <tag> prints the
+    # digest-pinned ref; no-digests state fails resolution.
+    py = stub_bin / "python3"
+    py.write_text(
+        "#!/usr/bin/env bash\n"
+        'cat >/dev/null\n'
+        '[ "${GH_STATE:-ok}" = "no-digests" ] && exit 1\n'
+        'case "$2" in *sandbox*) echo "ghcr.io/$2:$3@sha256:' + "b"*64 + '";;'
+        ' *) echo "ghcr.io/$2:$3@sha256:' + "a"*64 + '";; esac\n'
+    )
+    py.chmod(0o755)
 
     harness = tmp_path / "harness.sh"
     harness.write_text(
         "set -u\n"
         'export PATH="$STUB_BIN:$PATH"\n'
         "GITHUB_REPO=warni001/agent-crew-varsity\n"
+        + _extract_function(source, "_resolve_ghcr_digest")
         + _extract_function(source, "ensure_image_digests")
         + "ensure_image_digests; status=$?\n"
         + 'echo "RUNTIME=${VARSITY_IMAGE:-}"\n'
@@ -223,7 +235,7 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         )
         return result, log.read_text() if log.exists() else ""
 
-    # Both unset: both auto-populated from the run log.
+    # Both unset: both auto-populated from the registry.
     result, log = run_case("unset", runtime_value=None, sandbox_value=None)
     assert result.returncode == 0, result.stderr
     assert f"RUNTIME={runtime}" in result.stdout
@@ -276,7 +288,7 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     assert f"RUNTIME={pinned_runtime}" in result.stdout
     assert f"SANDBOX={sandbox}" in result.stdout
 
-    # Fail loud: no run, no digests in log, no gh at all.
+    # Fail loud: no run, registry unresolvable, no gh at all.
     for name, kwargs in (
         ("no-run", {"gh_state": "no-run"}),
         ("no-digests", {"gh_state": "no-digests"}),
@@ -427,46 +439,52 @@ def test_pull_checkout_reexecs_once_when_head_moves(tmp_path: Path) -> None:
     assert "re-execing pulled deploy.sh" in result.stderr
     assert "done guard=1" in result.stdout
 
-def test_image_digests_pick_head_sha_refs_not_stale_log_refs(
+def test_image_digests_resolve_from_registry_not_run_log(
     tmp_path: Path,
 ) -> None:
-    # Dec 15: run log held previous sandbox ref (rollback capture)
-    # sorting before the new one; first-match deployed stale image.
+    # Dec 15 run 49714526517: publish jobs done, deploy job still
+    # running, gh run view --log refused until run completion --
+    # log scraping failed the deploy. Digests resolve from GHCR
+    # by tag=head SHA; the run log is never read.
     source = _DEPLOY_SH.read_text()
+    assert not re.search(r"run view[^\n]*--log", _extract_function(source, "ensure_image_digests"))
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
     head = "b" * 40
-    stale = "a" * 40
     digest = "c" * 64
     gh = stub_bin / "gh"
     gh.write_text(
         "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$GH_LOG"\n'
         'case "$*" in\n'
         '  *"run list"*) echo 123 ;;\n'
         '  *"--json jobs"*) echo "success,success" ;;\n'
         f'  *"--json headSha"*) echo {head} ;;\n'
-        '  *"--log"*) cat "$GH_LOG_FIXTURE" ;;\n'
+        "  *) exit 1 ;;\n"
         "esac\n"
     )
     gh.chmod(0o755)
-    fixture = tmp_path / "run.log"
-    fixture.write_text(
-        f"ghcr.io/warni001/agent-crew-varsity-sandbox:{stale}@sha256:{digest}\n"
-        f"ghcr.io/warni001/agent-crew-varsity-sandbox:{head}@sha256:{digest}\n"
-        f"ghcr.io/warni001/agent-crew-varsity:{head}@sha256:{digest}\n"
+    py = stub_bin / "python3"
+    py.write_text(
+        "#!/usr/bin/env bash\n"
+        "cat >/dev/null\n"
+        f'echo "ghcr.io/$2:$3@sha256:{digest}"\n'
     )
+    py.chmod(0o755)
     harness = tmp_path / "harness.sh"
     harness.write_text(
         "set -eu\n"
         'export PATH="$STUB_BIN:$PATH"\n'
         "GITHUB_REPO=warni001/agent-crew-varsity\n"
+        + _extract_function(source, "_resolve_ghcr_digest")
         + _extract_function(source, "ensure_image_digests")
         + "ensure_image_digests\n"
         + 'echo "RUNTIME=$VARSITY_IMAGE"\n'
         + 'echo "SANDBOX=$VARSITY_SANDBOX_IMAGE"\n'
     )
     env = dict(os.environ)
-    env.update(STUB_BIN=str(stub_bin), GH_LOG_FIXTURE=str(fixture))
+    log = tmp_path / "gh.log"
+    env.update(STUB_BIN=str(stub_bin), GH_LOG=str(log))
     env.pop("VARSITY_IMAGE", None)
     env.pop("VARSITY_SANDBOX_IMAGE", None)
     result = subprocess.run(
@@ -474,8 +492,9 @@ def test_image_digests_pick_head_sha_refs_not_stale_log_refs(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert f"agent-crew-varsity-sandbox:{head}@" in result.stdout
-    assert stale not in result.stdout
+    assert f"agent-crew-varsity:{head}@sha256:{digest}" in result.stdout
+    assert f"agent-crew-varsity-sandbox:{head}@sha256:{digest}" in result.stdout
+    assert "--log" not in log.read_text()
 
 
 def test_ensure_session_signing_generates_and_never_prints_private(

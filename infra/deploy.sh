@@ -208,6 +208,29 @@ case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_A
 # images), so the
 # owner never copies digests by hand. Fail loud before any
 # Azure side effect if gh, the run, or the digests are missing.
+# Registry digest by tag: anonymous GHCR pull token, manifest
+# HEAD, Docker-Content-Digest. Deterministic; no log scraping.
+_resolve_ghcr_digest() {
+  python3 - "$1" "$2" <<'PYEOF'
+import json, re, sys, urllib.request
+repo, tag = sys.argv[1], sys.argv[2]
+tok = json.load(urllib.request.urlopen(
+    f"https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io",
+    timeout=30))["token"]
+req = urllib.request.Request(
+    f"https://ghcr.io/v2/{repo}/manifests/{tag}", method="HEAD",
+    headers={"Authorization": f"Bearer {tok}",
+             "Accept": "application/vnd.oci.image.index.v1+json,"
+                       "application/vnd.docker.distribution.manifest.list.v2+json,"
+                       "application/vnd.oci.image.manifest.v1+json,"
+                       "application/vnd.docker.distribution.manifest.v2+json"})
+digest = urllib.request.urlopen(req, timeout=30).headers.get(
+    "Docker-Content-Digest", "")
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    sys.exit(1)
+print(f"ghcr.io/{repo}:{tag}@{digest}")
+PYEOF
+}
 ensure_image_digests() {
   local _pinned='^[^@[:space:]]+@sha256:[0-9a-f]{64}$'
   local _need_runtime=0 _need_sandbox=0
@@ -224,57 +247,50 @@ ensure_image_digests() {
   # conclusion alone is wrong: a bootstrap run publishes fine,
   # then its deploy job fails at azure/login, concluding the
   # whole run failure and hiding the new images (Dec 15).
-  local _run_id="" _candidate _publish
+  # Digests resolve from the registry by tag=head SHA, never by
+  # scraping run logs: logs are unavailable until the whole run
+  # completes (Dec 15 run 49714526517: publish done, deploy job
+  # still running, --log refused), and the deploy log echoes
+  # stale rollback refs beside the new ones.
+  local _run_id="" _candidate _publish _head_sha
+  local _runtime_ref="" _sandbox_ref=""
   while IFS= read -r _candidate; do
     [ -n "$_candidate" ] && [ "$_candidate" != "null" ] || continue
     _publish="$(gh run view "$_candidate" --repo "$GITHUB_REPO" \
       --json jobs \
       --jq '[.jobs[] | select(.name | startswith("publish")) | .conclusion] | join(",")' \
       2>/dev/null || true)"
-    if [ "$_publish" = "success,success" ]; then
-      _run_id="$_candidate"
-      break
+    [ "$_publish" = "success,success" ] || continue
+    _head_sha="$(gh run view "$_candidate" --repo "$GITHUB_REPO" \
+      --json headSha --jq .headSha 2>/dev/null || true)"
+    [ -n "$_head_sha" ] || continue
+    _runtime_ref="" _sandbox_ref=""
+    if [ "$_need_runtime" -eq 1 ]; then
+      _runtime_ref="$(_resolve_ghcr_digest \
+        warni001/agent-crew-varsity "$_head_sha" || true)"
+      [ -n "$_runtime_ref" ] || continue
     fi
+    if [ "$_need_sandbox" -eq 1 ]; then
+      _sandbox_ref="$(_resolve_ghcr_digest \
+        warni001/agent-crew-varsity-sandbox "$_head_sha" || true)"
+      [ -n "$_sandbox_ref" ] || continue
+    fi
+    _run_id="$_candidate"
+    break
   done <<< "$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
     --branch main --limit 10 \
     --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
   if [ -z "$_run_id" ]; then
-    echo "error: no images.yml run on main with both publish jobs successful found via gh; cannot auto-populate image digests. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned, or fix gh auth." >&2
+    echo "error: no images.yml run on main with both publish jobs successful and both digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
     return 1
   fi
-  # Only refs tagged with the run's head SHA: the deploy job log
-  # also echoes the previous images (rollback capture), and a
-  # sorted first-match picks the stale sandbox ref (Dec 15:
-  # 782f98c sandbox beside b5bf496 runtime).
-  local _head_sha
-  _head_sha="$(gh run view "$_run_id" --repo "$GITHUB_REPO" \
-    --json headSha --jq .headSha 2>/dev/null || true)"
-  local _refs
-  _refs="$(gh run view "$_run_id" --repo "$GITHUB_REPO" --log 2>/dev/null \
-    | grep -Eo 'ghcr\.io/warni001/agent-crew-varsity(-sandbox)?:[^[:space:]]+@sha256:[0-9a-f]{64}' \
-    | grep -F ":$_head_sha@" | sort -u || true)"
-  local _ref
-  while IFS= read -r _ref; do
-    case "$_ref" in
-      ghcr.io/warni001/agent-crew-varsity-sandbox:*)
-        if [ "$_need_sandbox" -eq 1 ]; then
-          export VARSITY_SANDBOX_IMAGE="$_ref"
-          _need_sandbox=0
-        fi
-        ;;
-      ghcr.io/warni001/agent-crew-varsity:*)
-        if [ "$_need_runtime" -eq 1 ]; then
-          export VARSITY_IMAGE="$_ref"
-          _need_runtime=0
-        fi
-        ;;
-    esac
-  done <<< "$_refs"
-  if [ "$_need_runtime" -eq 1 ] || [ "$_need_sandbox" -eq 1 ]; then
-    echo "error: images.yml run $_run_id log held no digest-pinned ref for every unset/tag-form image; refusing to deploy. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>)." >&2
-    return 1
+  if [ "$_need_runtime" -eq 1 ]; then
+    export VARSITY_IMAGE="$_runtime_ref"
   fi
-  echo "Images (auto-populated from images.yml run $_run_id):" >&2
+  if [ "$_need_sandbox" -eq 1 ]; then
+    export VARSITY_SANDBOX_IMAGE="$_sandbox_ref"
+  fi
+  echo "Images (auto-populated from GHCR, images.yml run $_run_id):" >&2
   echo "  VARSITY_IMAGE=$VARSITY_IMAGE" >&2
   echo "  VARSITY_SANDBOX_IMAGE=$VARSITY_SANDBOX_IMAGE" >&2
 }

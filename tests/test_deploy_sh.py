@@ -587,3 +587,18 @@ def test_dotenv_example_and_loader_audit() -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "'VARSITY_TASK_TRANSPORT', 'queue'" in param
     assert "'VARSITY_TRANSPORT', 'http'" in param
+
+
+def test_operator_foundry_review_grant() -> None:
+    # John Dec 16 2026: assistant SP gets Cognitive Services User
+    # scoped to the Foundry account only, for operator reviews.
+    # Principal ID script-copied live from az ad sp show.
+    bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
+    assert "resource operatorFoundryAccess" in bicep
+    assert "scope: foundry" in bicep
+    assert "principalId: operatorPrincipalId" in bicep
+    param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID', 'a37a7577-76c3-4ed1-a0e7-5f41bbd695bc'" in param
+    root = _DEPLOY_SH.parent.parent
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID=a37a7577-76c3-4ed1-a0e7-5f41bbd695bc" in (root / ".env.example").read_text()
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID" in _DEPLOY_SH.read_text()

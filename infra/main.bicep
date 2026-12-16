@@ -119,6 +119,9 @@ param solCapacity int = 500
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6-3-astra. Owner number: 500 (John, Dec 13).')
 param astraCapacity int = 500
 
+@description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
+param operatorPrincipalId string = ''
+
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
@@ -1216,6 +1219,16 @@ resource taskFoundryAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' 
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
     principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource operatorFoundryAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(operatorPrincipalId)) {
+  name: guid(foundry.id, operatorPrincipalId, cognitiveServicesUserRoleId)
+  scope: foundry
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
+    principalId: operatorPrincipalId
     principalType: 'ServicePrincipal'
   }
 }

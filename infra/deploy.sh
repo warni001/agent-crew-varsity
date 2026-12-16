@@ -707,23 +707,23 @@ echo "     $GITHUB_APP_PEM_SECRET_NAME."
 echo "  5. Teardown is manual and enumerated, on the owner's word"
 echo "     only — this script never deletes anything."
 
-# Cutover verification: a Failed deployment that partially landed
+# Deploy verification: a Failed deployment that partially landed
 # must not read as Done. When queue/http transports are requested,
 # both apps must exist Succeeded and receiver/task env must carry
 # the requested flags; anything else fails loud here.
 if [ "${VARSITY_TASK_TRANSPORT:-}" = "queue" ] || [ "${VARSITY_TRANSPORT:-}" = "http" ]; then
   for app in "ca-$BASE_NAME-task-app" "ca-$BASE_NAME-sandbox-app"; do
     state="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query properties.provisioningState -o tsv 2>/dev/null || true)"
-    [ "$state" = "Succeeded" ] || { echo "error: cutover incomplete: $app provisioningState='$state' (want Succeeded)" >&2; exit 1; }
+    [ "$state" = "Succeeded" ] || { echo "error: deploy verification failed: $app provisioningState='$state' (want Succeeded)" >&2; exit 1; }
   done
   for app in "ca-$BASE_NAME-receiver" "ca-$BASE_NAME-task-app"; do
     flags="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_TASK_TRANSPORT'||name=='VARSITY_TRANSPORT'].value" -o tsv 2>/dev/null || true)"
-    case "$flags" in *queue*http*|*http*queue*) ;; *) echo "error: cutover incomplete: $app transport flags='$flags' (want queue+http)" >&2; exit 1;; esac
+    case "$flags" in *queue*http*|*http*queue*) ;; *) echo "error: deploy verification failed: $app transport flags='$flags' (want queue+http)" >&2; exit 1;; esac
     ids="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_GITHUB_APP_ID'||name=='VARSITY_GITHUB_INSTALLATION_ID'].value" -o tsv 2>/dev/null || true)"
-    case "$ids" in *[!0-9[:space:]]*|'') echo "error: cutover incomplete: $app GitHub App IDs empty/invalid" >&2; exit 1;; esac
-    [ "$(printf '%s\n' "$ids" | grep -c '[1-9]')" = 2 ] || { echo "error: cutover incomplete: $app GitHub App IDs not both positive" >&2; exit 1; }
+    case "$ids" in *[!0-9[:space:]]*|'') echo "error: deploy verification failed: $app GitHub App IDs empty/invalid" >&2; exit 1;; esac
+    [ "$(printf '%s\n' "$ids" | grep -c '[1-9]')" = 2 ] || { echo "error: deploy verification failed: $app GitHub App IDs not both positive" >&2; exit 1; }
   done
-  echo "Cutover verified: task/sandbox apps Succeeded, queue+http flags live."
+  echo "Deploy verified: task/sandbox apps Succeeded, queue+http flags live."
 fi
 
 if [ "$DEPLOY_FAILED" = true ]; then

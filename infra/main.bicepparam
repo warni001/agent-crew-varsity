@@ -44,12 +44,13 @@ param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500
 
 // GitHub App identity (docs/github-app-setup.md). Owner-supplied
 // after creating/installing the App; not secrets. Empty until
-// then — receiver/task entrypoints fail loud unconfigured rather
-// than run without a GitHub identity. The PEM itself never goes
+// then — defaults are this repo's App/installation (not secrets);
+// a deploy without the env exported must not wipe them to empty
+// (Dec 15 2026 cutover did exactly that, canary refused). The PEM itself never goes
 // through this file: deploy.sh stores it in Key Vault from
 // VARSITY_GITHUB_APP_PEM_FILE.
-param githubAppId = readEnvironmentVariable('VARSITY_GITHUB_APP_ID', '')
-param githubInstallationId = readEnvironmentVariable('VARSITY_GITHUB_INSTALLATION_ID', '')
+param githubAppId = readEnvironmentVariable('VARSITY_GITHUB_APP_ID', '6222842')
+param githubInstallationId = readEnvironmentVariable('VARSITY_GITHUB_INSTALLATION_ID', '193013079')
 
 // Auto-merge arming (issue #7): default off. Only the exact
 // value 'on' enables unattended arming; set

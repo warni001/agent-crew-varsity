@@ -674,6 +674,9 @@ if [ "${VARSITY_TASK_TRANSPORT:-}" = "queue" ] || [ "${VARSITY_TRANSPORT:-}" = "
   for app in "ca-$BASE_NAME-receiver" "ca-$BASE_NAME-task-app"; do
     flags="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_TASK_TRANSPORT'||name=='VARSITY_TRANSPORT'].value" -o tsv 2>/dev/null || true)"
     case "$flags" in *queue*http*|*http*queue*) ;; *) echo "error: cutover incomplete: $app transport flags='$flags' (want queue+http)" >&2; exit 1;; esac
+    ids="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_GITHUB_APP_ID'||name=='VARSITY_GITHUB_INSTALLATION_ID'].value" -o tsv 2>/dev/null || true)"
+    case "$ids" in *[!0-9[:space:]]*|'') echo "error: cutover incomplete: $app GitHub App IDs empty/invalid" >&2; exit 1;; esac
+    [ "$(printf '%s\n' "$ids" | grep -c '[1-9]')" = 2 ] || { echo "error: cutover incomplete: $app GitHub App IDs not both positive" >&2; exit 1; }
   done
   echo "Cutover verified: task/sandbox apps Succeeded, queue+http flags live."
 fi

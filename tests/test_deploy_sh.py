@@ -538,3 +538,17 @@ def test_queue_reader_role_guid_and_cutover_verification() -> None:
     deploy = (_DEPLOY_SH.parent / "deploy.sh").read_text()
     assert "cutover incomplete" in deploy
     assert "Cutover verified" in deploy
+
+
+def test_github_app_id_defaults_not_wiped_by_unexported_env() -> None:
+    # Dec 15 2026 cutover: deploy without the env exported wiped
+    # both IDs to empty; canary refused. Defaults are this repo's
+    # App/installation (not secrets), copied from record.
+    param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "readEnvironmentVariable('VARSITY_GITHUB_APP_ID', '6222842')" in param
+    assert (
+        "readEnvironmentVariable('VARSITY_GITHUB_INSTALLATION_ID', '193013079')"
+        in param
+    )
+    deploy = (_DEPLOY_SH.parent / "deploy.sh").read_text()
+    assert "GitHub App IDs not both positive" in deploy

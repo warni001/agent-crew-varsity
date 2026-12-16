@@ -46,7 +46,11 @@ from varsity.control import (
 )
 from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
-from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.gate import (
+    AdmissionsBlockedError,
+    AdmissionsTemporarilyBlockedError,
+    SpendGate,
+)
 from varsity.github import Issue
 from varsity.isolation import SandboxSpec, validate_sandbox_spec
 from varsity.models import TaskOutcome, TaskStatus
@@ -78,6 +82,12 @@ _ADMISSION_ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
 # start is presumed lost and liveness may claim a fresh attempt.
 # Upgrade to ARM execution lookup if starts routinely run longer.
 _STARTING_STALE_AFTER = timedelta(minutes=5)
+# shortcut: the queue runner polls durable cancellation at the
+# crew's existing 30s poll convention (ship/queue polls); a cancel
+# landing mid-model-call stops the next stage at once via the
+# pipeline fence checks and the coroutine within one poll.
+# Upgrade to a push signal if 30s of extra spend ever matters.
+_CANCELLATION_POLL_SECONDS = 30.0
 
 
 def _slot_stealable(holder: AdmissionRecord | None, now: datetime) -> bool:
@@ -175,8 +185,14 @@ class ExecutionStopper(Protocol):
 class OperatorCancelResult:
     admission_id: str
     fence_state: str
+    # Terminal means BOTH the PR disarm is verified (fence) and
+    # task termination is verified (stopped, refused pre-start, or
+    # already outcome-recorded). Fence alone is not terminal: a
+    # queue admission keeps spending until its runner sees the
+    # fence and cancels the coroutine (issue #77).
     terminal: bool
     execution_stopped: bool
+    termination_verified: bool = False
     stop_error: str | None = None
 
 
@@ -282,14 +298,15 @@ class ReceiverService:
     async def cancel_admission(self, admission_id: str) -> OperatorCancelResult:
         """Cancel one admission: disarm its PR, refuse/stop its task."""
         outcome = await self._fence.request_cancel(admission_id)
-        stopped, error = await self._stop_admission(
+        stopped, verified, error = await self._stop_admission(
             admission_id, reason="operator cancel"
         )
         return OperatorCancelResult(
             admission_id=admission_id,
             fence_state=outcome.state.value,
-            terminal=outcome.terminal,
+            terminal=outcome.terminal and verified,
             execution_stopped=stopped,
+            termination_verified=verified,
             stop_error=error,
         )
 
@@ -299,7 +316,7 @@ class ReceiverService:
         stopped = 0
         errors: list[str] = []
         for admission in await self._journal.list_admissions():
-            was_stopped, error = await self._stop_admission(
+            was_stopped, _verified, error = await self._stop_admission(
                 admission.admission_id, reason="global stop"
             )
             stopped += 1 if was_stopped else 0
@@ -313,8 +330,17 @@ class ReceiverService:
 
     async def _stop_admission(
         self, admission_id: str, *, reason: str
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[bool, bool, str | None]:
         """Refuse a not-yet-started admission; stop a running execution.
+
+        Returns (execution_stopped, termination_verified, error).
+        Termination is verified only when nothing can still spend
+        or publish for this admission: refused before start, ARM
+        execution stopped, or an outcome already recorded. A queue
+        admission (no ARM execution to stop) is NOT verified here:
+        its runner monitors the fence and cancels the coroutine,
+        and a repeat cancel after the outcome lands reports
+        terminal. Reporting fence-terminal alone was issue #77.
 
         shortcut: a STARTING admission whose ARM start is still in
         flight has no execution name yet, so there is nothing to
@@ -326,29 +352,57 @@ class ReceiverService:
         """
         admission = await self._journal.get_admission(admission_id)
         if admission is None:
-            return False, None
+            return False, True, None
         if admission.status in (
             AdmissionStatus.PENDING_FENCE,
             AdmissionStatus.ADMITTED,
             AdmissionStatus.START_FAILED,
         ):
             await self._refuse(admission_id, reason)
-            return False, None
-        if admission.status not in (
-            AdmissionStatus.STARTING,
-            AdmissionStatus.RUNNING,
-        ) or not admission.execution_id:
-            return False, None
+            # _refuse only transitions a not-yet-started row; if it
+            # moved to STARTING/RUNNING under us, termination is
+            # not verified by this call.
+            current = await self._journal.get_admission(admission_id)
+            if current is not None and current.status in (
+                AdmissionStatus.STARTING,
+                AdmissionStatus.RUNNING,
+            ):
+                return (
+                    False,
+                    False,
+                    "admission started during cancel; "
+                    "termination not verified",
+                )
+            return False, True, None
+        if admission.status in (
+            AdmissionStatus.OUTCOME_RECORDED,
+            AdmissionStatus.SETTLED,
+            AdmissionStatus.REFUSED,
+        ):
+            return False, True, None
+        # STARTING / RUNNING from here: something may still spend.
+        if not admission.execution_id:
+            return (
+                False,
+                False,
+                "execution not yet journaled; termination not verified",
+            )
         if self._stopper is None or not self._task_job_name:
-            return False, "execution stopper not configured"
+            return (
+                False,
+                False,
+                "execution stopper not configured (queue admission: "
+                "runner cancels on fence poll; termination not "
+                "verified by this call)",
+            )
         try:
             await self._stopper.stop_execution(
                 self._task_job_name, admission.execution_id
             )
         except Exception as exc:
             _LOG.exception("could not stop execution for %s", admission_id)
-            return False, f"{type(exc).__name__}: {exc}"
-        return True, None
+            return False, False, f"{type(exc).__name__}: {exc}"
+        return True, True, None
 
     async def admit_issue(
         self, issue: Issue, *, delivery_id: str, trigger: str
@@ -385,9 +439,23 @@ class ReceiverService:
                     if current.generation == generation
                     else "deferred_active"
                 )
-                await self._record_quietly(
-                    delivery_id, issue, generation, disposition, current.admission_id
-                )
+                # A synthetic pull delivery is not a real delivery:
+                # finalizing it for a deferred generation consumes
+                # that generation forever, because the next pull
+                # mints the same deterministic id and dedups
+                # against it (issue #88). Leave it unrecorded so
+                # the pull after the active admission settles
+                # admits the new generation. A real webhook
+                # delivery is still recorded (its dedup is real;
+                # the pull remains the eligibility path).
+                if not (disposition == "deferred_active" and trigger == "pull"):
+                    await self._record_quietly(
+                        delivery_id,
+                        issue,
+                        generation,
+                        disposition,
+                        current.admission_id,
+                    )
                 return WebhookResult(
                     status=HTTPStatus.ACCEPTED,
                     disposition=disposition,
@@ -562,11 +630,22 @@ class ReceiverService:
                     return "starting"
         # Spend/deadline gate before ARM start (issue #8,
         # FEATURE-MAP diagram: deadline, $190 total, one task at
-        # a time). Blocked is terminal for this admission, same
-        # as a fence refusal; a store failure is not -- it defers
-        # to reconcile, fail-closed, never starts unchecked.
+        # a time). Deadline/total-stop blocked is terminal for
+        # this admission, same as a fence refusal. A temporary
+        # accounting block (unresolved flag standing during a
+        # healthy model request, issue #78) is NOT a refusal:
+        # leave the admission pending for reconcile, never start
+        # unchecked and never terminally refuse unrelated work.
+        # A store failure likewise defers, fail-closed.
         try:
             await self._gate.check_admission(now=self._now())
+        except AdmissionsTemporarilyBlockedError:
+            _LOG.info(
+                "admission %s deferred: accounting temporarily "
+                "unresolved; reconcile re-drives",
+                admission.admission_id,
+            )
+            return "pending_unresolved_request"
         except AdmissionsBlockedError as exc:
             await self._refuse(admission.admission_id, str(exc))
             return "refused"
@@ -962,6 +1041,11 @@ class AdmissionContext:
     github: Any
     settlement: SettlementService
     arm: ArmJobClient | None
+    # When wired (queue runner, issue #77), run_admission monitors
+    # durable cancellation and cancels the pipeline coroutine;
+    # without it, cancellation relies on the pipeline fence checks
+    # before each stage and any external execution stop.
+    fence: KillFence | None = None
     sandbox_executions: list[str] = field(default_factory=list)
 
     @property
@@ -1009,6 +1093,24 @@ def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
+def _cancelled_outcome(admission: AdmissionRecord) -> dict[str, Any]:
+    """REFUSED outcome for a pipeline cancelled by operator fence.
+
+    Cost is unknown, not the recorded subtotal: cancellation can
+    land mid-model-request, whose billing is exactly what the
+    unresolved flag is still holding (issue #82).
+    """
+    return TaskOutcome(
+        status=TaskStatus.REFUSED,
+        admission_id=admission.admission_id,
+        repo=admission.repo,
+        issue_number=admission.issue_number,
+        task_branch=f"crew/task-{admission.issue_number}",
+        cost_unknown=True,
+        stall_reason="operator cancellation; pipeline terminated by fence monitor",
+    ).model_dump(mode="json")
+
+
 async def run_admission(
     context: AdmissionContext,
     pipeline_runner: PipelineRunner,
@@ -1018,16 +1120,18 @@ async def run_admission(
     sandbox_job_name: str | None = None,
     now: Callable[[], datetime] | None = None,
     on_claim: Callable[[str], None] | None = None,
+    cancel_poll_seconds: float = _CANCELLATION_POLL_SECONDS,
 ) -> TaskRunResult:
     """Claim, run, settle, clean up. One admission, end to end.
 
     The claim is a CAS transition on the admission row: two
     executions sharing a start attempt cannot both run the pipeline
-    (and cannot both spend). A claim older than the task limit may
-    be reclaimed by a retry. ``on_claim`` fires synchronously with
-    the exact claim ID the moment the CAS lands, so the queue
-    consumer's SIGTERM path can journal a stall for this runner's
-    claim only (issue #80).
+    (and cannot both spend). A claimed RUNNING admission is never
+    taken over, however stale: expiry without an outcome is the
+    settlement sweep's operator hold, not a replay (issue #81).
+    ``on_claim`` fires synchronously with the exact claim ID the
+    moment the CAS lands, so the queue consumer's SIGTERM path can
+    journal a stall for this runner's claim only (issue #80).
     """
     clock = now or (lambda: datetime.now(UTC))
     admission = await context.journal.get_admission(context.admission_id)
@@ -1059,6 +1163,14 @@ async def run_admission(
     claimed_at = clock()
     claimed = await context.journal.transition_admission(
         admission.admission_id,
+        # Only an unclaimed admission may be claimed. RUNNING with
+        # a claim_id is a live or dead execution, never a takeover
+        # candidate: stale no-outcome RUNNING routes to the
+        # settlement dead-running hold for explicit re-admission,
+        # and a delayed queue redelivery must not replay model
+        # work or GitHub side effects (issue #81). RUNNING with
+        # claim_id None is the job-mode row the receiver marked
+        # before the task claimed itself; that claim is this one.
         lambda current: current.start_attempt == start_attempt
         and current.status
         in (
@@ -1066,11 +1178,7 @@ async def run_admission(
             AdmissionStatus.RUNNING,
             AdmissionStatus.START_FAILED,
         )
-        and (
-            current.claim_id is None
-            or current.claimed_at is None
-            or claimed_at - current.claimed_at >= CLAIM_STALE_AFTER
-        ),
+        and current.claim_id is None,
         status=AdmissionStatus.RUNNING,
         execution_id=execution_id or admission.execution_id,
         claim_id=uuid.uuid4().hex,
@@ -1097,9 +1205,59 @@ async def run_admission(
         on_claim(claimed.claim_id)
     code = 1
     disposition = "failed"
+    cancelled_by_fence = False
     try:
         try:
-            outcome = _outcome_payload(await pipeline_runner(claimed))
+            async def _run_pipeline() -> Any:
+                return await pipeline_runner(claimed)
+
+            pipeline_task: asyncio.Task[Any] = asyncio.create_task(
+                _run_pipeline()
+            )
+            monitor: asyncio.Task[None] | None = None
+            if context.fence is not None:
+                fence = context.fence
+
+                async def _watch_cancellation() -> None:
+                    nonlocal cancelled_by_fence
+                    while True:
+                        await asyncio.sleep(cancel_poll_seconds)
+                        try:
+                            requested = await fence.cancellation_requested(
+                                admission.admission_id
+                            )
+                        except Exception:
+                            # A fence read failure is not a cancel;
+                            # stage checks fail closed on their own
+                            # reads. Keep monitoring.
+                            _LOG.exception(
+                                "cancellation monitor read failed for %s",
+                                admission.admission_id,
+                            )
+                            continue
+                        if requested:
+                            cancelled_by_fence = True
+                            _LOG.warning(
+                                "operator cancellation for %s; "
+                                "cancelling pipeline coroutine",
+                                admission.admission_id,
+                            )
+                            pipeline_task.cancel()
+                            return
+
+                monitor = asyncio.create_task(_watch_cancellation())
+            try:
+                raw_outcome = await pipeline_task
+            except asyncio.CancelledError:
+                if not cancelled_by_fence:
+                    raise  # outer shutdown (SIGTERM), not operator cancel
+                outcome = _cancelled_outcome(admission)
+            else:
+                outcome = _outcome_payload(raw_outcome)
+            finally:
+                if monitor is not None:
+                    monitor.cancel()
+                    await asyncio.gather(monitor, return_exceptions=True)
             if (
                 outcome["admission_id"] != admission.admission_id
                 or outcome["repo"] != admission.repo
@@ -1118,7 +1276,10 @@ async def run_admission(
                 admission, f"{type(exc).__name__}: {exc}"
             )
         result = await context.settlement.record_and_settle(outcome)
-        disposition = "settled" if result.settled else "settlement_pending"
+        if cancelled_by_fence and result.settled:
+            disposition = "cancelled"
+        else:
+            disposition = "settled" if result.settled else "settlement_pending"
         code = 0 if result.settled else 1
     finally:
         await _cleanup(context, sandbox_job_name)

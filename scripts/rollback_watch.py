@@ -16,6 +16,16 @@ health is the smoke execution alone:
   Job does not exist yet because deploy.sh has not created it, or
   the deploy SP lacks a permission).
 
+The deploy updates every workload, so rollback restores every
+workload (issue #83): before any update, ``--capture-previous``
+records the receiver's previous revision plus each app/job's
+image and VARSITY_SANDBOX_IMAGE env; rollback reactivates the
+receiver revision, restores every other workload's image/env,
+and verifies the whole set by reading it back. A workload absent
+at capture (smoke/task-app/sandbox-app before deploy.sh creates
+them) is skipped by both deploy and rollback; a required workload
+that cannot be captured fails the capture before anything moves.
+
 Exit codes: 0 healthy (deploy stands), 1 unhealthy and rolled
 back, 2 cannot verify (no previous revision, smoke Job could not
 be started, status unreadable) — no rollback happens on 2.
@@ -48,6 +58,27 @@ DEFAULT_JOB = "ca-varsity-smoke"
 DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
 DEFAULT_POLL_SECONDS = 30
 
+# Every workload the images.yml deploy updates besides the receiver
+# revision itself: (kind, name, required). Required workloads are
+# updated unconditionally, so capture must read them or fail before
+# the deploy moves anything; optional ones are warn-skipped by the
+# deploy when absent, so capture records them absent and rollback
+# skips them.
+WORKLOADS = (
+    ("job", "ca-varsity-task", True),
+    ("job", "ca-varsity-reconcile", True),
+    ("job", "ca-varsity-sandbox", True),
+    ("job", "ca-varsity-smoke", False),
+    ("app", "ca-varsity-task-app", False),
+    ("app", "ca-varsity-sandbox-app", False),
+)
+
+_IMAGE_QUERY = "properties.template.containers[0].image"
+_SANDBOX_ENV_QUERY = (
+    "properties.template.containers[0].env"
+    "[?name=='VARSITY_SANDBOX_IMAGE'].value | [0]"
+)
+
 
 def _run(cmd: list[str]) -> str:
     """Run a command (no shell), return stdout, raise on failure."""
@@ -57,6 +88,60 @@ def _run(cmd: list[str]) -> str:
             f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
         )
     return proc.stdout
+
+
+def _show(runner, resource_group: str, kind: str, name: str, query: str) -> str:
+    cmd = ["az", "containerapp"]
+    if kind == "job":
+        cmd.append("job")
+    cmd += ["show", "-g", resource_group, "-n", name, "--query", query, "-o", "tsv"]
+    return runner(cmd).strip()
+
+
+def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dict:
+    """Pre-deploy state for every workload the deploy will move.
+
+    Receiver: newest active revision (latestReadyRevisionName is
+    null at scale-to-zero; sort active revisions by createdTime).
+    Each other workload: image + VARSITY_SANDBOX_IMAGE env.
+    """
+    previous_revision = runner(
+        ["az", "containerapp", "revision", "list",
+         "-g", resource_group, "-n", app,
+         "--query",
+         "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name",
+         "-o", "tsv"]
+    ).strip()
+    workloads = []
+    for kind, name, required in WORKLOADS:
+        try:
+            image = _show(runner, resource_group, kind, name, _IMAGE_QUERY)
+            sandbox_image = _show(
+                runner, resource_group, kind, name, _SANDBOX_ENV_QUERY
+            )
+        except RuntimeError:
+            if required:
+                raise
+            print(
+                f"warning: {name} absent at capture; rollback will skip it",
+                file=sys.stderr,
+            )
+            continue
+        if not image:
+            if required:
+                raise RuntimeError(f"capture: {name} reported no image")
+            continue
+        workloads.append(
+            {
+                "kind": kind,
+                "name": name,
+                "image": image,
+                # az tsv prints an empty line for a missing env var;
+                # the sandbox workloads carry no sandbox env.
+                "sandbox_image": sandbox_image,
+            }
+        )
+    return {"receiver_revision": previous_revision, "workloads": workloads}
 
 
 def start_smoke_job(runner, resource_group: str, job: str) -> str:
@@ -84,6 +169,47 @@ def job_execution_status(runner, resource_group: str, job: str, execution: str) 
     return out
 
 
+def _restore_workload(runner, resource_group: str, workload: dict) -> None:
+    cmd = ["az", "containerapp"]
+    if workload["kind"] == "job":
+        cmd.append("job")
+    cmd += [
+        "update", "-g", resource_group, "-n", workload["name"],
+        "--image", workload["image"],
+    ]
+    if workload.get("sandbox_image"):
+        cmd += [
+            "--set-env-vars",
+            f"VARSITY_SANDBOX_IMAGE={workload['sandbox_image']}",
+        ]
+    runner(cmd)
+
+
+def _verify_workload(runner, resource_group: str, workload: dict) -> None:
+    image = _show(
+        runner, resource_group, workload["kind"], workload["name"], _IMAGE_QUERY
+    )
+    if image != workload["image"]:
+        raise RuntimeError(
+            f"rollback verify: {workload['name']} image {image!r} "
+            f"!= previous {workload['image']!r}"
+        )
+    if workload.get("sandbox_image"):
+        sandbox_image = _show(
+            runner,
+            resource_group,
+            workload["kind"],
+            workload["name"],
+            _SANDBOX_ENV_QUERY,
+        )
+        if sandbox_image != workload["sandbox_image"]:
+            raise RuntimeError(
+                f"rollback verify: {workload['name']} "
+                f"VARSITY_SANDBOX_IMAGE {sandbox_image!r} "
+                f"!= previous {workload['sandbox_image']!r}"
+            )
+
+
 def rollback(
     runner,
     resource_group: str,
@@ -92,27 +218,69 @@ def rollback(
     new: str,
     job: str = DEFAULT_JOB,
     previous_sandbox_image: str = "",
+    previous_state: dict | None = None,
 ) -> None:
-    """Reactivate the last good revision, then deactivate the new one.
+    """Restore the whole pre-deploy set, then verify it by reading.
 
-    Also restores the smoke Job's VARSITY_SANDBOX_IMAGE to the
-    pre-deploy digest when one was captured, so a rolled-back
-    deploy does not leave smoke/canary launching the new sandbox.
+    Receiver revision reactivated, new one deactivated; every
+    captured workload's image/env restored. Every restore is
+    attempted even if one fails, and verification reads the whole
+    set back: a reported rollback must not leave the queue
+    consumer, HTTP sandbox, reconcile, or smoke on the failed
+    release (issue #83). Failures aggregate into one loud error.
+    Without captured state, the legacy smoke-env restore applies.
     """
-    runner(
+    errors: list[str] = []
+    workloads = list((previous_state or {}).get("workloads") or [])
+    for cmd in (
         ["az", "containerapp", "revision", "activate",
-         "-g", resource_group, "-n", app, "--revision", previous]
-    )
-    runner(
+         "-g", resource_group, "-n", app, "--revision", previous],
         ["az", "containerapp", "revision", "deactivate",
-         "-g", resource_group, "-n", app, "--revision", new]
-    )
-    if previous_sandbox_image:
-        runner(
-            ["az", "containerapp", "job", "update",
-             "-g", resource_group, "-n", job,
-             "--set-env-vars", f"VARSITY_SANDBOX_IMAGE={previous_sandbox_image}"]
-        )
+         "-g", resource_group, "-n", app, "--revision", new],
+    ):
+        try:
+            runner(cmd)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+    for workload in workloads:
+        try:
+            _restore_workload(runner, resource_group, workload)
+        except RuntimeError as exc:
+            errors.append(f"{workload['name']}: {exc}")
+    if previous_sandbox_image and not any(
+        workload["name"] == job for workload in workloads
+    ):
+        try:
+            runner(
+                ["az", "containerapp", "job", "update",
+                 "-g", resource_group, "-n", job,
+                 "--set-env-vars",
+                 f"VARSITY_SANDBOX_IMAGE={previous_sandbox_image}"]
+            )
+        except RuntimeError as exc:
+            errors.append(f"{job}: {exc}")
+    for workload in workloads:
+        try:
+            _verify_workload(runner, resource_group, workload)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+    if previous_state is not None:
+        try:
+            active = runner(
+                ["az", "containerapp", "revision", "list",
+                 "-g", resource_group, "-n", app,
+                 "--query", "[?properties.active==`true`].name",
+                 "-o", "tsv"]
+            ).split()
+            if previous not in active or new in active:
+                errors.append(
+                    f"rollback verify: {app} active revisions {active} "
+                    f"do not show {previous} active and {new} inactive"
+                )
+        except RuntimeError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("rollback incomplete: " + "; ".join(errors))
 
 
 def watch(
@@ -127,11 +295,14 @@ def watch(
     now=lambda: datetime.now(timezone.utc),
     job: str = DEFAULT_JOB,
     previous_sandbox_image: str = "",
+    previous_state: dict | None = None,
 ) -> int:
     """Start the smoke Job; roll back unless it succeeds.
 
     Returns an exit code: 0 healthy, 1 rolled back, 2 cannot verify.
     """
+    if not previous_revision and previous_state:
+        previous_revision = str(previous_state.get("receiver_revision") or "")
     if not previous_revision or previous_revision == new_revision:
         print(
             "cannot roll back: no usable previous revision "
@@ -172,6 +343,7 @@ def watch(
         rollback(
             runner, resource_group, app, previous_revision, new_revision,
             job=job, previous_sandbox_image=previous_sandbox_image,
+            previous_state=previous_state,
         )
     except RuntimeError as exc:
         print(f"rollback failed: {exc}", file=sys.stderr)
@@ -185,12 +357,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resource-group", default=DEFAULT_RESOURCE_GROUP)
     parser.add_argument("--app", default=DEFAULT_APP)
     parser.add_argument("--job", default=DEFAULT_JOB)
-    parser.add_argument("--new-revision", required=True)
-    parser.add_argument("--previous-revision", required=True)
+    parser.add_argument("--new-revision", default="")
+    parser.add_argument("--previous-revision", default="")
     parser.add_argument("--previous-sandbox-image", default="")
+    parser.add_argument(
+        "--capture-previous",
+        default="",
+        help="capture pre-deploy state for every workload to this JSON path",
+    )
+    parser.add_argument(
+        "--previous-state",
+        default="",
+        help="JSON captured by --capture-previous; rollback restores it all",
+    )
     parser.add_argument("--watch-seconds", type=int, default=DEFAULT_WATCH_SECONDS)
     parser.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
     args = parser.parse_args(argv)
+    if args.capture_previous:
+        state = capture_previous(_run, args.resource_group, args.app)
+        with open(args.capture_previous, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        print(
+            f"captured previous state: receiver revision "
+            f"{state['receiver_revision']!r}, "
+            f"{len(state['workloads'])} workloads"
+        )
+        return EXIT_HEALTHY
+    if not args.new_revision:
+        parser.error("--new-revision is required unless --capture-previous")
+    previous_state = None
+    if args.previous_state:
+        with open(args.previous_state, encoding="utf-8") as handle:
+            previous_state = json.load(handle)
     return watch(
         args.resource_group,
         args.app,
@@ -200,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_seconds=args.poll_seconds,
         job=args.job,
         previous_sandbox_image=args.previous_sandbox_image,
+        previous_state=previous_state,
     )
 
 

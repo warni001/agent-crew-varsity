@@ -274,6 +274,57 @@ class AzureTableUnresolvedRequestStore:
             return False
         return True
 
+    async def clear_with_audit(
+        self, request_id: str, audit: Mapping[str, Any]
+    ) -> bool:
+        """Operator clear + audit row in one Table transaction (#87).
+
+        The audit entity must live in the unresolved partition
+        (Entity Group Transactions are single-partition): create
+        audit + ETag-guarded delete of the flag commit together or
+        not at all, so a crash/Table failure can never leave the
+        flag cleared with no audit evidence. False means the flag
+        present is not ``request_id`` (or moved under us); other
+        Table failures raise -- the transaction applied both
+        writes or neither, and the operator reruns to see which.
+        """
+        from azure.data.tables import TransactionOperation
+
+        if audit.get("PartitionKey") != UNRESOLVED_PARTITION_KEY:
+            raise ValueError(
+                "audit row must be in the unresolved partition "
+                f"{UNRESOLVED_PARTITION_KEY!r} for an atomic clear"
+            )
+        read = await self._read()
+        if read is None:
+            return False
+        request, etag = read
+        if request.request_id != request_id or etag is None:
+            return False
+        try:
+            await self._client.submit_transaction(
+                [
+                    (TransactionOperation.CREATE, dict(audit)),
+                    (
+                        TransactionOperation.DELETE,
+                        {
+                            "PartitionKey": UNRESOLVED_PARTITION_KEY,
+                            "RowKey": _UNRESOLVED_ROW_KEY,
+                        },
+                        {
+                            "etag": etag,
+                            "match_condition": MatchConditions.IfNotModified,
+                        },
+                    ),
+                ]
+            )
+        except TableTransactionError as exc:
+            code = getattr(exc, "error_code", None)
+            if code in _CONFLICT_CODES or code in _EXISTS_CODES:
+                return False
+            raise
+        return True
+
 
 # Agent-crew crew/ledger.py:208 _IO, proven live: every Table call
 # bounded at 4s, SDK retries off (callers own conflict/ambiguous

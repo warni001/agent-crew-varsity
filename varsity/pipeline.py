@@ -787,6 +787,19 @@ class Pipeline:
             detail,
         )
 
+    async def _check_not_cancelled(self, state: _State) -> None:
+        """Fence check before a billable or publishing stage (#77).
+
+        Admission/arm checks alone let a cancelled queue admission
+        keep spending and publishing until ship. Every role run,
+        sandbox launch, push, PR/comment publication, and manual
+        ship re-reads durable cancellation first; the queue
+        runner's monitor is the backstop for a stage already in
+        flight. Raises AdmissionRefusedError, which run_task
+        journals as a REFUSED outcome.
+        """
+        await self.fence.check_not_cancelled(state.admission.admission_id)
+
     async def run_task(self, admission: Admission) -> TaskOutcome:
         state = _State(admission=admission)
         self._stage(state, "admission", "start")
@@ -897,6 +910,7 @@ class Pipeline:
             state.tested_tree_sha = state.tree_sha
             state.tested_fingerprint = test.tested_fingerprint
 
+            await self._check_not_cancelled(state)
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
@@ -965,6 +979,7 @@ class Pipeline:
     async def _plan(
         self, state: _State, workspace: GitWorkspace, findings: list[str]
     ) -> Plan:
+        await self._check_not_cancelled(state)
         await self.gate.check_admission()
         assert state.issue is not None
         files = await workspace.list_files()
@@ -1001,6 +1016,7 @@ class Pipeline:
     async def _build(
         self, state: _State, workspace: GitWorkspace, findings: list[str]
     ) -> None:
+        await self._check_not_cancelled(state)
         await self.gate.check_admission()
         assert state.issue is not None and state.plan is not None
         session = await self.sandbox_factory(workspace.root, state.admission)
@@ -1067,6 +1083,7 @@ class Pipeline:
         Fail loud, same as verdict: invisible plan, no build.
         """
         assert state.issue is not None
+        await self._check_not_cancelled(state)
         await self.github.create_issue_comment(
             state.admission.repo,
             state.issue.number,
@@ -1082,6 +1099,7 @@ class Pipeline:
         invisibility this closes. Findings redacted, not truncated.
         """
         assert state.pr is not None
+        await self._check_not_cancelled(state)
         findings = _bounded_redacted(
             "\n".join(f"- {finding}" for finding in verdict.findings)
             or "- none"
@@ -1106,6 +1124,7 @@ class Pipeline:
             self._verify_pr_shape(state, state.pr)
             return
         assert state.issue is not None
+        await self._check_not_cancelled(state)
         body = (
             f"Closes #{state.issue.number}\n\n"
             f"{state.build_summary}\n\n"
@@ -1171,6 +1190,7 @@ class Pipeline:
     async def _test_gate(
         self, state: _State, workspace: GitWorkspace
     ) -> SuiteResult:
+        await self._check_not_cancelled(state)
         self._check_deadline(state)
         # Candidate fingerprint from the shipped checkout itself;
         # the sandbox reports the fingerprint it materialized.
@@ -1201,6 +1221,7 @@ class Pipeline:
     async def _review(
         self, state: _State, workspace: GitWorkspace
     ) -> Verdict:
+        await self._check_not_cancelled(state)
         await self.gate.check_admission()
         assert state.issue is not None
         diff, truncated = await workspace.diff(
@@ -1367,6 +1388,7 @@ class Pipeline:
         which waited for the exact pushed head to turn green
         before arming, bounded by the delivery limits."""
         while True:
+            await self._check_not_cancelled(state)
             pr = await self._read_pr(state)
             if pr.head_sha != head:
                 raise PipelineStall(
@@ -1396,6 +1418,7 @@ class Pipeline:
         as armed, never as merged; the issue stays open and the
         fence record owns the arm for kill/reconcile."""
         while True:
+            await self._check_not_cancelled(state)
             pr = await self._read_pr(state)
             if pr.head_sha != head:
                 return await self._stall(
@@ -1483,6 +1506,7 @@ class Pipeline:
                 ]
                 return await self._outcome(state, TaskStatus.READY)
 
+        await self._check_not_cancelled(state)
         # Mark ready only now: tests passed and the reviewer
         # verdict approved this head. The old crew marked ready
         # in record_sign_off after approval; here the LLM verdict
@@ -1624,6 +1648,7 @@ class Pipeline:
                     "verified green at the reviewed head",
                 )
             self._check_deadline(state)
+            await self._check_not_cancelled(state)
             try:
                 await self.github.merge_pull_request(
                     state.admission.repo, pr.number, head_sha=head
@@ -1663,6 +1688,7 @@ class Pipeline:
         if state.issue is None:
             return None
         try:
+            await self._check_not_cancelled(state)
             await self.gate.check_admission()
             prompt = (
                 f"Issue #{state.issue.number}: {state.issue.title}\n\n"
@@ -1720,6 +1746,33 @@ class Pipeline:
                 f"cost unknown: cost report unavailable "
                 f"({type(exc).__name__}: {exc}); "
                 "total_cost_usd is not evidence of zero spend",
+            ]
+        # Recorded entries are a subtotal while this admission's
+        # unresolved-request flag stands: a later request may have
+        # billed without a ledger entry (issue #82). A flag read
+        # failure is unknown, never exact.
+        try:
+            unresolved = await self.gate.unresolved_for(
+                state.admission.admission_id
+            )
+        except Exception as exc:
+            unresolved = None
+            if not cost_unknown:
+                cost_unknown = True
+                state.findings = [
+                    *state.findings,
+                    "cost unknown: unresolved-request flag unreadable "
+                    f"({type(exc).__name__}: {exc}); recorded "
+                    "total_cost_usd is a subtotal, not an exact total",
+                ]
+        if unresolved is not None and not cost_unknown:
+            cost_unknown = True
+            state.findings = [
+                *state.findings,
+                "cost unknown: unresolved model request "
+                f"{unresolved.request_id} (role {unresolved.role}) "
+                "may have billed without a ledger entry; recorded "
+                "total_cost_usd is a subtotal, not an exact total",
             ]
         _LOG.info(
             "stage settle admission=%s status=%s pr=%s "

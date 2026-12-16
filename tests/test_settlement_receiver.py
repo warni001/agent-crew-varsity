@@ -29,6 +29,7 @@ from varsity.control import (
     EffectKind,
     EffectStatus,
     InMemoryControlStore,
+    generation_digest,
 )
 from varsity.fence import (
     FenceRecord,
@@ -38,9 +39,10 @@ from varsity.fence import (
     PullRequestState,
 )
 from varsity.gate import SpendGate
+from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
 from varsity.prices import PriceTable
-from varsity.settlement import SettlementService
+from varsity.settlement import SettlementService, render_outcome_comment
 
 REPO = "warni001/agent-crew-varsity"
 SECRET = "webhook-secret"
@@ -1122,6 +1124,240 @@ async def test_operator_cancel_stop_failure_reported_not_hidden() -> None:
 
     result = await rig.receiver.cancel_admission("adm-1")
 
-    assert result.terminal  # disarm verified even though the stop failed
+    # Disarm verified, but termination is not: terminal requires
+    # both, reported separately (issue #77).
+    assert result.fence_state == "disarmed_verified"
+    assert not result.terminal
+    assert not result.termination_verified
     assert not result.execution_stopped
     assert result.stop_error is not None and "ARM unavailable" in result.stop_error
+
+
+# -- Astra 6.3 admission fixes (#77 #78 #81 #88, #82 render) ----------
+
+
+async def test_unresolved_flag_defers_admission_not_refuses() -> None:
+    """#78: flag standing during a healthy request != terminal REFUSED."""
+    unresolved = InMemoryUnresolvedRequestStore()
+    await unresolved.mark(
+        UnresolvedRequest(
+            request_id="req-other",
+            admission_id="adm-other",
+            role="planner",
+            created_at=NOW,
+        )
+    )
+    gate = SpendGate(
+        InMemorySpendStore(), PriceTable.load_default(), unresolved=unresolved
+    )
+    rig = _rig(gate=gate)
+    body, signature, delivery = _delivery()
+    result = await rig.receiver.handle_delivery(
+        body, signature=signature, event="issues", delivery_id=delivery
+    )
+    assert result.disposition == "pending_unresolved_request"
+    assert rig.starter.starts == []
+    admission = await rig.journal.get_admission(result.admission_id or "")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.ADMITTED  # pending, not REFUSED
+    # Flag clears when the in-flight request reconciles; reconcile
+    # re-drives the same admission to a start.
+    assert await unresolved.clear("req-other")
+    assert await rig.receiver.reconcile_pending() == ["started"]
+    assert rig.starter.starts == [result.admission_id]
+
+
+async def test_deferred_pull_generation_admits_after_terminal() -> None:
+    """#88: synthetic pull dedup must not consume a deferred generation."""
+    rig = _rig()
+    await rig.journal.claim_admission(
+        AdmissionRecord(
+            admission_id="adm-old",
+            repo=REPO,
+            issue_number=7,
+            delivery_id="d-old",
+            generation="gen-old",
+            status=AdmissionStatus.RUNNING,
+        ),
+        DeliveryRecord(
+            delivery_id="d-old",
+            repo=REPO,
+            issue_number=7,
+            generation="gen-old",
+            disposition="admitted",
+            admission_id="adm-old",
+        ),
+        expected_issue=None,
+    )
+    rig.github.body = "Edited while active"
+    pulled = await rig.receiver.pull_open_issues()
+    assert [r.disposition for r in pulled] == ["deferred_active"]
+    generation = generation_digest(rig.github.title, rig.github.body)
+    # The synthetic pull delivery was not finalized.
+    assert (
+        await rig.journal.get_delivery(f"pull:{REPO}#7:{generation}") is None
+    )
+    await rig.journal.update_admission_retry(
+        "adm-old", status=AdmissionStatus.SETTLED
+    )
+    pulled = await rig.receiver.pull_open_issues()
+    assert [r.disposition for r in pulled] == ["started"]
+    admission = await rig.journal.get_admission(pulled[0].admission_id or "")
+    assert admission is not None
+    assert admission.generation == generation
+    assert rig.starter.starts == [admission.admission_id]
+
+
+async def test_stale_running_claim_never_taken_over() -> None:
+    """#81: expired RUNNING is settlement's hold, not a replay."""
+    rig = _rig()
+    await _seed_admission(rig)  # RUNNING
+    admission = await rig.journal.update_admission_retry(
+        "adm-1",
+        start_attempt="attempt-1",
+        claim_id="claim-old",
+        claimed_at=datetime.now(UTC) - timedelta(hours=2),
+        execution_id="queue:msg-1",
+    )
+    calls = 0
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _outcome()
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+        fence=rig.fence,
+    )
+    result = await run_admission(
+        context, pipeline, start_attempt="attempt-1", execution_id="queue:msg-2"
+    )
+    assert result.disposition == "duplicate_execution"
+    assert calls == 0  # no replayed model work / side effects
+    # The dead-running sweep holds it for explicit re-admission.
+    results = await rig.settlement.reconcile_all()
+    assert [entry.settled for entry in results] == [True]
+    assert "stalled" in rig.github.labels
+
+
+async def test_unclaimed_running_still_claims_job_mode() -> None:
+    """#81 guard: receiver-marked RUNNING (claim_id None) still claims."""
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", start_attempt="attempt-1", execution_id="exec-1"
+    )
+    assert admission.claim_id is None
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        return _outcome()
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    result = await run_admission(
+        context, pipeline, start_attempt="attempt-1", execution_id="exec-1"
+    )
+    assert result.disposition == "settled"
+
+
+async def test_queue_cancel_not_terminal_until_termination_verified() -> None:
+    """#77: fence-terminal alone is not cancel-terminal in queue mode."""
+    rig = _rig()
+    await _seed_admission(rig)
+    await rig.journal.update_admission_retry(
+        "adm-1", execution_id="queue:msg-1"
+    )
+    await rig.fence.admit("adm-1")
+    queue_receiver = ReceiverService(
+        rig.journal,
+        rig.fence,
+        rig.github,
+        rig.starter,
+        gate=rig.gate,
+        repo=REPO,
+        webhook_secret=SECRET,
+        stopper=None,
+        task_job_name="ca-varsity-task",
+        defer_running_to_claim=True,
+    )
+    result = await queue_receiver.cancel_admission("adm-1")
+    assert result.fence_state == "disarmed_verified"
+    assert not result.terminal
+    assert not result.termination_verified
+    assert result.stop_error is not None and "queue" in result.stop_error
+    # Runner cancelled the coroutine and journaled the outcome;
+    # a repeat cancel now verifies termination.
+    await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.SETTLED
+    )
+    result = await queue_receiver.cancel_admission("adm-1")
+    assert result.terminal
+    assert result.termination_verified
+
+
+async def test_fence_monitor_cancels_running_pipeline() -> None:
+    """#77: queue runner monitors durable cancellation, cancels coroutine."""
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+    await rig.fence.admit("adm-1")
+    cancelled = False
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return _outcome()  # pragma: no cover - cancelled first
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+        fence=rig.fence,
+    )
+    run = asyncio.create_task(
+        run_admission(
+            context,
+            pipeline,
+            start_attempt="attempt-1",
+            execution_id="queue:msg-1",
+            cancel_poll_seconds=0.01,
+        )
+    )
+    await asyncio.sleep(0.05)
+    await rig.fence.request_cancel("adm-1")
+    result = await asyncio.wait_for(run, timeout=5)
+    assert cancelled
+    assert result.disposition == "cancelled"
+    outcome = await rig.journal.get_outcome("adm-1")
+    assert outcome is not None
+    assert outcome.outcome["status"] == "refused"
+    assert outcome.outcome["cost_unknown"] is True
+    assert "stalled" in rig.github.labels
+
+
+def test_cost_unknown_comment_shows_recorded_subtotal() -> None:
+    """#82: recorded entries are a labelled subtotal, never exact."""
+    outcome = _outcome("stalled")
+    outcome["cost_unknown"] = True
+    body = render_outcome_comment(outcome, "marker")
+    assert "recorded subtotal" in body
+    assert "$0.9795" in body
+    assert "Cost: unknown" in body

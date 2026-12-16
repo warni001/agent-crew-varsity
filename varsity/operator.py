@@ -30,7 +30,10 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from varsity.store import AzureTableUnresolvedRequestStore
+from varsity.store import (
+    UNRESOLVED_PARTITION_KEY,
+    AzureTableUnresolvedRequestStore,
+)
 
 
 def _table_client(table_url: str) -> Any:
@@ -60,25 +63,38 @@ async def clear_unresolved(
             file=sys.stderr,
         )
         return 2
-    if not await store.clear(flag.request_id):
+    # Audit row in the unresolved partition, created in the same
+    # Table transaction as the ETag-guarded flag delete (issue
+    # #87): both commit or neither, so a failure between them can
+    # no longer unblock accounting with no audit evidence.
+    audit = {
+        "PartitionKey": UNRESOLVED_PARTITION_KEY,
+        "RowKey": (
+            f"clear-{datetime.now(UTC).isoformat()}-{uuid.uuid4().hex[:8]}"
+        ),
+        "request_id": flag.request_id,
+        "admission_id": flag.admission_id,
+        "role": flag.role,
+        "flag_since": flag.created_at,
+        "note": note.strip(),
+    }
+    try:
+        cleared = await store.clear_with_audit(flag.request_id, audit)
+    except Exception as exc:
+        print(
+            "varsity operator: atomic clear+audit failed "
+            f"({type(exc).__name__}: {exc}); clear and audit commit "
+            "together or not at all -- rerun to see which",
+            file=sys.stderr,
+        )
+        return 1
+    if not cleared:
         print(
             "varsity operator: clear refused -- flag changed under us; "
             "re-read and reconcile the new flag",
             file=sys.stderr,
         )
         return 1
-    # Durable audit row: who cleared what, and the reconciliation.
-    await table_client.create_entity(
-        {
-            "PartitionKey": "spend-unresolved-clear",
-            "RowKey": f"{datetime.now(UTC).isoformat()}-{uuid.uuid4().hex[:8]}",
-            "request_id": flag.request_id,
-            "admission_id": flag.admission_id,
-            "role": flag.role,
-            "flag_since": flag.created_at,
-            "note": note.strip(),
-        }
-    )
     print(f"varsity operator: cleared {flag.request_id}; note: {note.strip()}")
     return 0
 

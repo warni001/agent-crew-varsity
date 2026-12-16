@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from varsity.sandbox_http import (
@@ -14,7 +15,7 @@ from varsity.sandbox_http import (
     generate_signing_keypair,
     sign_session,
 )
-from varsity.sandbox_rpc import PingRequest, RunRequest, WriteBytesRequest
+from varsity.sandbox_rpc import PingRequest, RpcRequest, RpcResponse, RunRequest, WriteBytesRequest
 from varsity.sandbox_worker import make_checkout_archive
 
 
@@ -135,3 +136,63 @@ def test_shell_timeout_bounds_background_children(tmp_path: Path) -> None:
     resp = worker.handle(RunRequest(id="r", command="sleep 5 & echo done", shell=True, timeout=0.5))
     assert time.monotonic() - started < 3
     assert resp.error is None or resp.error.kind == "timeout"
+
+
+def test_close_waits_for_delayed_shell_handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Luna P1 reproduction: shell handler delayed until after close's
+    # termination snapshot must not write into the next session.
+    import varsity.sandbox_http as sandbox_http
+    from varsity.sandbox_worker import SandboxWorker
+
+    original = SandboxWorker.handle
+
+    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        time.sleep(0.5)
+        return original(self, request)
+
+    monkeypatch.setattr(SandboxWorker, "handle", delayed)
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    shell = client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(id="r1", command="printf late > late.txt", shell=True).model_dump_json(),
+        headers=headers,
+    )
+    assert shell.status_code == 202
+    assert client.delete("/sessions/s1", headers=headers).status_code == 200
+    monkeypatch.undo()
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    time.sleep(0.6)
+    assert not (root / "late.txt").exists()
+    assert sandbox_http.CLOSE_TIMEOUT_SECONDS > 0
+
+
+def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import varsity.sandbox_http as sandbox_http
+    from varsity.sandbox_worker import SandboxWorker
+
+    original = SandboxWorker.handle
+
+    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        time.sleep(1.0)
+        return original(self, request)
+
+    monkeypatch.setattr(SandboxWorker, "handle", delayed)
+    monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(id="r1", command="printf late > late.txt", shell=True).model_dump_json(),
+        headers=headers,
+    ).status_code == 202
+    # Thread still alive past the close bound: no release, still busy.
+    assert client.delete("/sessions/s1", headers=headers).status_code == 503
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 409
+    time.sleep(1.1)
+    monkeypatch.undo()
+    assert client.delete("/sessions/s1", headers=headers).status_code == 200
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert not (root / "late.txt").exists()

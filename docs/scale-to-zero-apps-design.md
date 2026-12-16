@@ -199,6 +199,14 @@ to `/sessions/{id}/rpc` with a per-session bearer token (§7).
 
 ### 3.3 Operator wake (for exec testing)
 
+**Implemented outcome (Dec 16, 2026): neither candidate below was
+built.** The task app's scale rules are queue-only (an unauthenticated
+HTTP wake must not hold the privileged app awake), so `POST /wake`
+does not wake it from zero — it only answers/logs on an
+already-running replica. Operator exec happens during a queue-held
+run or after a manual scale-up. The sandbox app still wakes on
+session-create HTTP ingress. The candidates below are design history.
+
 Exec needs a running replica when no run is live. Two candidate wake
 paths, ranked, first one spiked before any build:
 

@@ -43,6 +43,10 @@ class FakeGitHub:
     async def delete_branch(self, repo: str, branch: str) -> None:
         self.calls.append(f"delete:{branch}")
 
+    async def list_pull_requests_by_head(self, repo: str, head_branch: str) -> list[PullRequest]:
+        self.calls.append(f"list:{head_branch}")
+        return []
+
 
 class FakeWorkspace:
     root = Path("/tmp/canary-ws")
@@ -146,3 +150,24 @@ async def test_canary_failure_still_cleans_up() -> None:
     assert code == 1
     assert github.calls == []  # nothing pushed, nothing to close/delete
     assert workspace.calls[-1] == "close"
+
+
+async def test_canary_cleanup_reconciles_lost_create_response(monkeypatch: Any) -> None:
+    async def fake_workflow(backend: Any, cid: str, filename: str, *, discovery: bool = False) -> str:
+        return "summary"
+    monkeypatch.setattr(canary, "_builder_workflow", fake_workflow)
+    github, workspace, session = FakeGitHub(), FakeWorkspace(), FakeSession()
+    async def create(repo: str, **kw: Any) -> Any:
+        github.calls.append("create-lost")
+        raise RuntimeError("response lost sig=secret")
+    async def list_by_head(repo: str, head: str) -> list[Any]:
+        github.calls.append(f"list:{head}")
+        return [_pr(77)]
+    github.create_pull_request = create  # type: ignore[method-assign]
+    github.list_pull_requests_by_head = list_by_head  # type: ignore[assignment]
+    async def ws_factory(admission: Any) -> Any: return workspace
+    async def sb_factory(checkout: Path, admission: Any) -> Any: return session
+    code = await run_canary(repo="o/r", github=github, workspace_factory=ws_factory,
+                            sandbox_factory=sb_factory, canary_id="test123")
+    assert code == 1
+    assert "list:canary/test123" in github.calls and "close" in github.calls

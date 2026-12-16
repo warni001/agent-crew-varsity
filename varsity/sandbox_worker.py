@@ -132,6 +132,21 @@ class SandboxWorker:
     def __init__(self, root: Path, env: Mapping[str, str] | None = None) -> None:
         self._root = root.resolve()
         self._env = shell_env(os.environ if env is None else env)
+        self._active: set[subprocess.Popen[bytes]] = set()
+        self._active_lock = threading.Lock()
+
+    def terminate_active(self) -> None:
+        """Kill/reap every shell process group before session reuse."""
+        with self._active_lock:
+            procs = list(self._active)
+        for proc in procs:
+            _kill_tree(proc)
+        for proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
     # -- path mapping -------------------------------------------------
 
@@ -352,7 +367,13 @@ class SandboxWorker:
                 stderr="command not executable",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        out, err, overflow, timed_out = _collect_output(proc, request.timeout)
+        with self._active_lock:
+            self._active.add(proc)
+        try:
+            out, err, overflow, timed_out = _collect_output(proc, request.timeout)
+        finally:
+            with self._active_lock:
+                self._active.discard(proc)
         duration_ms = int((time.monotonic() - started) * 1000)
         if timed_out:
             raise _Refused(
@@ -443,10 +464,14 @@ def _collect_output(
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_tree(proc)
-        proc.wait()
+    # Shell exit does not end the command's process group: background
+    # children may hold pipes and write later. Kill group always,
+    # then bounded drain joins (timeout is a real bound).
+    _kill_tree(proc)
+    proc.wait()
+    deadline = time.monotonic() + 5
     for thread in threads:
-        thread.join()
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
     return bytes(buffers[0]), bytes(buffers[1]), overflow.is_set(), timed_out
 
 

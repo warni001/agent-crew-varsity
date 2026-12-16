@@ -50,6 +50,8 @@ class CanaryGitHub(Protocol):
 
     async def close_pull_request(self, repo: str, number: int) -> PullRequest: ...
 
+    async def list_pull_requests_by_head(self, repo: str, head_branch: str) -> list[PullRequest]: ...
+
     async def delete_branch(self, repo: str, branch: str) -> None: ...
 
 
@@ -128,7 +130,7 @@ async def run_canary(
             )
         _stage("verified", f"pr=#{pr_number} head={head[:12]}")
     except Exception as exc:
-        _LOG.error("canary FAILED: %r", exc)
+        _LOG.error("canary FAILED: %s", redact(repr(exc)))
         print(f"varsity canary: FAILED: {redact(repr(exc))}", flush=True)
         return await _cleanup(
             github, repo, branch, pr_number, pushed, workspace, verdict=1
@@ -150,6 +152,15 @@ async def _cleanup(
 ) -> int:
     """Close PR, delete branch, remove workspace; failure flips verdict."""
     ok = verdict == 0
+    if pr_number is None and pushed:
+        # Create may have landed with response lost: reconcile by head.
+        try:
+            found = await github.list_pull_requests_by_head(repo, branch)
+            if found:
+                pr_number = found[0].number
+        except Exception as exc:
+            ok = False
+            print(f"varsity canary: PR reconcile FAILED: {redact(repr(exc))}")
     if pr_number is not None:
         try:
             _stage("cleanup_pr_close", f"pr=#{pr_number}")

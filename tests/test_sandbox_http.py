@@ -95,3 +95,43 @@ async def test_http_transport_round_trip(tmp_path: Path) -> None:
     run = await transport.call(RunRequest(id="r1", command="cat b.txt", shell=True), timeout=10)
     assert run.result is not None and run.result.op == "run"
     await transport.close()
+
+
+def test_close_kills_shell_no_cross_session_contamination(tmp_path: Path) -> None:
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    shell = client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(id="r1", command="sleep 1; printf late > late.txt", shell=True).model_dump_json(),
+        headers=headers,
+    )
+    assert shell.status_code == 202
+    time.sleep(0.2)
+    assert client.delete("/sessions/s1", headers=headers).status_code == 200
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    time.sleep(1.2)
+    assert not (root / "late.txt").exists()
+
+
+def test_shell_poll_evicts_result(tmp_path: Path) -> None:
+    client, private, _ = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    client.post("/sessions/s1/shell", content=RunRequest(id="r1", command="true", shell=True).model_dump_json(), headers=headers)
+    for _ in range(50):
+        poll = client.get("/sessions/s1/shell/r1", headers=headers)
+        if poll.json()["status"] == "done":
+            break
+        time.sleep(0.05)
+    assert poll.json()["status"] == "done"
+    assert client.get("/sessions/s1/shell/r1", headers=headers).status_code == 404
+
+
+def test_shell_timeout_bounds_background_children(tmp_path: Path) -> None:
+    from varsity.sandbox_worker import SandboxWorker
+    worker = SandboxWorker(tmp_path)
+    started = time.monotonic()
+    resp = worker.handle(RunRequest(id="r", command="sleep 5 & echo done", shell=True, timeout=0.5))
+    assert time.monotonic() - started < 3
+    assert resp.error is None or resp.error.kind == "timeout"

@@ -159,15 +159,16 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         "  no-run) [ \"$1 $2\" = \"run list\" ] && exit 0; exit 1 ;;\n"
         "  publish-failed-first)\n"
         '    if [ "$1 $2" = "run list" ]; then printf "1111\\n4242\\n"; exit 0; fi\n'
-        '    case "$*" in *--json*) [ "$3" = 1111 ] && echo "failure,success" || echo "success,success";;\n'
+        '    case "$*" in *headSha*) echo abc123;; *--json*) [ "$3" = 1111 ] && echo "failure,success" || echo "success,success";;\n'
         f"      *) echo 'built {runtime} and {sandbox} done';; esac; exit 0 ;;\n"
         "  no-digests)\n"
         '    if [ "$1 $2" = "run list" ]; then echo 4242;'
+        '    elif [ "$5" = "headSha" ]; then echo abc123;'
         '    elif [ "$4" = "--json" ]; then echo "success,success";'
         " else echo 'no images here'; fi; exit 0 ;;\n"
         "esac\n"
         'if [ "$1 $2" = "run list" ]; then echo 4242; exit 0; fi\n'
-        'case "$*" in *--json*) echo "success,success";;\n'
+        'case "$*" in *headSha*) echo abc123;; *--json*) echo "success,success";;\n'
         f"  *) echo 'built {runtime} and {sandbox} done';; esac\n"
     )
     gh.chmod(0o755)
@@ -425,3 +426,104 @@ def test_pull_checkout_reexecs_once_when_head_moves(tmp_path: Path) -> None:
     assert marker.read_text().splitlines() == ["run", "run"]
     assert "re-execing pulled deploy.sh" in result.stderr
     assert "done guard=1" in result.stdout
+
+def test_image_digests_pick_head_sha_refs_not_stale_log_refs(
+    tmp_path: Path,
+) -> None:
+    # Dec 15: run log held previous sandbox ref (rollback capture)
+    # sorting before the new one; first-match deployed stale image.
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    head = "b" * 40
+    stale = "a" * 40
+    digest = "c" * 64
+    gh = stub_bin / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in\n'
+        '  *"run list"*) echo 123 ;;\n'
+        '  *"--json jobs"*) echo "success,success" ;;\n'
+        f'  *"--json headSha"*) echo {head} ;;\n'
+        '  *"--log"*) cat "$GH_LOG_FIXTURE" ;;\n'
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    fixture = tmp_path / "run.log"
+    fixture.write_text(
+        f"ghcr.io/warni001/agent-crew-varsity-sandbox:{stale}@sha256:{digest}\n"
+        f"ghcr.io/warni001/agent-crew-varsity-sandbox:{head}@sha256:{digest}\n"
+        f"ghcr.io/warni001/agent-crew-varsity:{head}@sha256:{digest}\n"
+    )
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -eu\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "GITHUB_REPO=warni001/agent-crew-varsity\n"
+        + _extract_function(source, "ensure_image_digests")
+        + "ensure_image_digests\n"
+        + 'echo "RUNTIME=$VARSITY_IMAGE"\n'
+        + 'echo "SANDBOX=$VARSITY_SANDBOX_IMAGE"\n'
+    )
+    env = dict(os.environ)
+    env.update(STUB_BIN=str(stub_bin), GH_LOG_FIXTURE=str(fixture))
+    env.pop("VARSITY_IMAGE", None)
+    env.pop("VARSITY_SANDBOX_IMAGE", None)
+    result = subprocess.run(
+        ["bash", str(harness)], env=env, capture_output=True, text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"agent-crew-varsity-sandbox:{head}@" in result.stdout
+    assert stale not in result.stdout
+
+
+def test_ensure_session_signing_generates_and_never_prints_private(
+    tmp_path: Path,
+) -> None:
+    # Dec 15: openssl genpkey ED25519 died silently pre-bicep.
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    az = stub_bin / "az"
+    az.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$AZ_LOG\"\n"
+        'if [ "$1 $2 $3" = "keyvault secret show" ]; then\n'
+        "  echo SecretNotFound >&2; exit 1\n"
+        "fi\n"
+        'if [ "$1 $2 $3" = "keyvault secret set" ]; then\n'
+        '  while [ $# -gt 0 ]; do\n'
+        '    if [ "$1" = "--file" ]; then cat "$2" >> "$AZ_FILE_LOG"; fi\n'
+        "    shift\n"
+        "  done\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    az.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -eu\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "SESSION_SIGNING_SECRET_NAME=session-signing-key\n"
+        "ensure_deployer_vault_access() { :; }\n"
+        + _extract_function(source, "vault_secret_exists")
+        + _extract_function(source, "ensure_session_signing")
+        + "ensure_session_signing test-vault\n"
+        + 'printf "PUBLIC=%s\\n" "$VARSITY_SESSION_PUBLIC_KEY"\n'
+    )
+    env = dict(os.environ)
+    env.update(
+        STUB_BIN=str(stub_bin),
+        AZ_LOG=str(tmp_path / "az.log"),
+        AZ_FILE_LOG=str(tmp_path / "az-file.log"),
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], env=env, capture_output=True, text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PUBLIC KEY" in result.stdout
+    assert "PRIVATE KEY" not in result.stdout + result.stderr
+    assert "PRIVATE KEY" in (tmp_path / "az-file.log").read_text()
+    assert "--file" in (tmp_path / "az.log").read_text()

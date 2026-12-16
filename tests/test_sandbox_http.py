@@ -49,6 +49,9 @@ def _create(private: str, session: str = "s1", token: str = "tok") -> dict[str, 
 def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
     client, private, root = _setup(tmp_path)
     assert client.get("/healthz").json()["status"] == "ok"
+    tools = client.get("/tools").json()
+    assert "run" in tools["rpc_ops"] and "export_tree" in tools["rpc_ops"]
+    assert "python3" in tools["shell_binaries"] or "python" in tools["shell_binaries"]
     assert client.post("/sessions", json=_create(private)).status_code == 201
     assert not (root / "stale.txt").exists()
     assert (root / "a.txt").read_text() == "hi"

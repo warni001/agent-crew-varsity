@@ -94,7 +94,7 @@ class FakeSession:
 
 
 async def test_canary_proves_and_cleans_up(monkeypatch: Any) -> None:
-    async def fake_workflow(backend: Any, cid: str, filename: str) -> str:
+    async def fake_workflow(backend: Any, cid: str, filename: str, *, discovery: bool = False) -> str:
         await backend.write_bytes(f"/workspace/{filename}", b"varsity canary test123 v2\n")
         return "summary"
 

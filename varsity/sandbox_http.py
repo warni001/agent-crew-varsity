@@ -168,6 +168,29 @@ def create_sandbox_app(
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "busy": str(state["session"] is not None).lower()}
 
+    @app.get("/tools")
+    async def tools() -> dict[str, Any]:
+        # Discovery for the builder (shell curl localhost:8080/tools):
+        # RPC ops + shell binaries actually present on PATH. No
+        # secrets, no session needed; inventory from the live image,
+        # never a taught list that rots.
+        binaries: set[str] = set()
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            directory = Path(entry)
+            if directory.is_dir():
+                binaries.update(
+                    child.name for child in directory.iterdir()
+                    if child.is_file() and os.access(child, os.X_OK)
+                )
+        return {
+            "rpc_ops": [
+                "ping", "read_bytes", "write_bytes", "stat", "list_dir",
+                "make_dir", "remove", "exists", "realpath", "run",
+                "export_tree",
+            ],
+            "shell_binaries": sorted(binaries),
+        }
+
     @app.post("/wake")
     async def wake() -> dict[str, str]:
         _LOG.info("wake: operator")

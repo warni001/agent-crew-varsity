@@ -666,7 +666,7 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     planner_instructions = cast(str, agents.planner._instructions[0].instruction)  # noqa: SLF001
     auditor_instructions = cast(str, agents.auditor._instructions[0].instruction)  # noqa: SLF001
     assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
-    assert "Enumerate shell tools (command -v <name>" in builder_instructions
+    assert "curl -s localhost:8080/tools" in builder_instructions
     # Verbatim in every role, not substance, not a reference.
     assert text in builder_instructions
     assert text in reviewer_instructions

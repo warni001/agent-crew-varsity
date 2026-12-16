@@ -104,3 +104,142 @@ def test_no_previous_revision_is_unverifiable() -> None:
     calls: list[list[str]] = []
     assert _watch("Succeeded", calls, previous="") == rollback_watch.EXIT_CANNOT_VERIFY
     assert calls == []
+
+
+def _workload_runner(
+    state: dict[str, tuple[str, str]],
+    calls: list[list[str]],
+    *,
+    absent: set[str] | None = None,
+    stuck: set[str] | None = None,
+) -> Callable[[list[str]], str]:
+    """Fake az over a mutable workload state: name -> (image, sandbox env)."""
+
+    def run(cmd: list[str]) -> str:
+        calls.append(cmd)
+        if cmd[2] == "revision" and cmd[3] == "list":
+            return "rev-old"
+        if cmd[2] == "revision":
+            return ""
+        name = cmd[cmd.index("-n") + 1]
+        if absent and name in absent:
+            raise RuntimeError(f"{name} not found")
+        if "start" in cmd:
+            return json.dumps({"name": "ca-varsity-smoke-abc"})
+        if "execution" in cmd:
+            return "Failed"
+        if "show" in cmd:
+            image, sandbox = state[name]
+            return sandbox if "VARSITY_SANDBOX_IMAGE" in cmd[-3] else image
+        if "update" in cmd:
+            if stuck and name in stuck:
+                return ""  # update accepted, state never moves
+            image = cmd[cmd.index("--image") + 1] if "--image" in cmd else state[name][0]
+            sandbox = state[name][1]
+            for part in cmd:
+                if part.startswith("VARSITY_SANDBOX_IMAGE="):
+                    sandbox = part.split("=", 1)[1]
+            state[name] = (image, sandbox)
+            return ""
+        return ""
+
+    return run
+
+
+_OLD_STATE = {
+    "ca-varsity-task": ("runtime:old", "sandbox@sha256:old"),
+    "ca-varsity-reconcile": ("runtime:old", "sandbox@sha256:old"),
+    "ca-varsity-sandbox": ("sandbox:old", ""),
+    "ca-varsity-smoke": ("runtime:old", "sandbox@sha256:old"),
+    "ca-varsity-task-app": ("runtime:old", "sandbox@sha256:old"),
+    "ca-varsity-sandbox-app": ("sandbox:old", ""),
+}
+
+
+def test_capture_and_rollback_restore_every_workload() -> None:
+    """#83: rollback restores + verifies the whole deployed set."""
+    state = dict(_OLD_STATE)
+    calls: list[list[str]] = []
+    runner = _workload_runner(state, calls)
+    previous = rollback_watch.capture_previous(runner, "rg-agent-crew-varsity")
+    assert previous["receiver_revision"] == "rev-old"
+    assert {w["name"] for w in previous["workloads"]} == set(_OLD_STATE)
+
+    # Deploy moves everything to the failed release.
+    for name in state:
+        image, sandbox = state[name]
+        state[name] = (
+            image.replace("old", "new"),
+            sandbox.replace("old", "new"),
+        )
+    code = rollback_watch.watch(
+        "rg-agent-crew-varsity",
+        "ca-varsity-receiver",
+        "rev-new",
+        "",
+        watch_seconds=0,
+        poll_seconds=0,
+        runner=runner,
+        sleep=lambda _: None,
+        previous_state=previous,
+    )
+    assert code == rollback_watch.EXIT_ROLLED_BACK
+    assert state == _OLD_STATE  # nothing left on the failed release
+    updates = [cmd for cmd in calls if "update" in cmd]
+    assert {cmd[cmd.index("-n") + 1] for cmd in updates} == set(_OLD_STATE)
+
+
+def test_rollback_verify_mismatch_is_loud() -> None:
+    state = {name: (image.replace("old", "new"), sandbox.replace("old", "new"))
+             for name, (image, sandbox) in _OLD_STATE.items()}
+    calls: list[list[str]] = []
+    runner = _workload_runner(state, calls, stuck={"ca-varsity-task-app"})
+    previous = {
+        "receiver_revision": "rev-old",
+        "workloads": [
+            {"kind": kind, "name": name, "image": image, "sandbox_image": sandbox}
+            for (kind, name, _required), (image, sandbox) in zip(
+                rollback_watch.WORKLOADS, _OLD_STATE.values(), strict=True
+            )
+        ],
+    }
+    try:
+        rollback_watch.rollback(
+            runner, "rg-agent-crew-varsity", "ca-varsity-receiver",
+            "rev-old", "rev-new", previous_state=previous,
+        )
+    except RuntimeError as exc:
+        assert "ca-varsity-task-app" in str(exc)
+        assert "verify" in str(exc)
+    else:
+        raise AssertionError("unverified rollback must fail loud")
+    # Every other workload was still restored despite the stuck one.
+    assert state["ca-varsity-task"] == _OLD_STATE["ca-varsity-task"]
+
+
+def test_capture_absent_optional_skipped_required_fails() -> None:
+    state = dict(_OLD_STATE)
+    calls: list[list[str]] = []
+    runner = _workload_runner(
+        state, calls, absent={"ca-varsity-smoke", "ca-varsity-sandbox-app"}
+    )
+    previous = rollback_watch.capture_previous(runner, "rg-agent-crew-varsity")
+    names = {w["name"] for w in previous["workloads"]}
+    assert "ca-varsity-smoke" not in names
+    assert "ca-varsity-task" in names
+
+    runner = _workload_runner(state, calls, absent={"ca-varsity-task"})
+    try:
+        rollback_watch.capture_previous(runner, "rg-agent-crew-varsity")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("required workload capture failure must fail loud")
+
+
+def test_images_workflow_captures_and_restores_all() -> None:
+    workflow = (
+        Path(__file__).parents[1] / ".github" / "workflows" / "images.yml"
+    ).read_text()
+    assert "--capture-previous previous-state.json" in workflow
+    assert "--previous-state previous-state.json" in workflow

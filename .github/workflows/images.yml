@@ -305,18 +305,17 @@ jobs:
       - name: Record the last good revision
         id: last-good
         run: |
-          # latestReadyRevisionName is null at scale-to-zero, so
-          # read the newest active revision from the revision list
-          # (oldest-first; sort by createdTime, take the last).
-          PREVIOUS=$(az containerapp revision list -g "$RG" -n ca-varsity-receiver --query 'sort_by([?properties.active==`true`], &properties.createdTime)[-1].name' -o tsv)
+          # Capture the whole pre-deploy set before anything moves
+          # (issue #83): receiver revision plus every app/job image
+          # and VARSITY_SANDBOX_IMAGE env the updates below touch.
+          # Rollback restores and verifies all of it, not just the
+          # receiver. A required workload that cannot be captured
+          # fails here, before any update.
+          python3 scripts/rollback_watch.py --capture-previous previous-state.json
+          PREVIOUS=$(jq -r .receiver_revision previous-state.json)
           echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
           echo "Last good revision: $PREVIOUS"
-          # Rollback restores the smoke Job's sandbox digest too:
-          # capture it before the update moves it (empty if the
-          # smoke Job does not exist yet).
-          PREVIOUS_SANDBOX=$(az containerapp job show -g "$RG" -n ca-varsity-smoke --query "properties.template.containers[0].env[?name=='VARSITY_SANDBOX_IMAGE'].value | [0]" -o tsv 2>/dev/null || true)
-          echo "smoke-sandbox-image=$PREVIOUS_SANDBOX" >> "$GITHUB_OUTPUT"
-          echo "Previous smoke sandbox image: $PREVIOUS_SANDBOX"
+          cat previous-state.json
 
       - name: Update the receiver
         env:
@@ -408,4 +407,4 @@ jobs:
           python3 scripts/rollback_watch.py \
             --new-revision "ca-varsity-receiver--$SUFFIX" \
             --previous-revision "${{ steps.last-good.outputs.revision }}" \
-            --previous-sandbox-image "${{ steps.last-good.outputs.smoke-sandbox-image }}"
+            --previous-state previous-state.json

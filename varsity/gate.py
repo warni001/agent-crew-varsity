@@ -153,6 +153,17 @@ class AdmissionsBlockedError(Exception):
     """Admissions are blocked: deadline, stop line, or accounting failure."""
 
 
+class AdmissionsTemporarilyBlockedError(AdmissionsBlockedError):
+    """Accounting is temporarily unresolved; retry, do not refuse.
+
+    The unresolved-request flag stands during every healthy model
+    request, so an admission arriving then is not refused work --
+    it is work that must wait for the flag to clear (issue #78).
+    Deadline and total-stop blocks stay plain
+    AdmissionsBlockedError: those are terminal for the admission.
+    """
+
+
 class _BlockingStore:
     """Wraps a store; an ultimately-failed write blocks admissions.
 
@@ -398,7 +409,9 @@ class SpendGate:
                 if current is not None
                 else "unresolved model request already in flight"
             )
-            raise AdmissionsBlockedError(f"admissions blocked: {detail}")
+            raise AdmissionsTemporarilyBlockedError(
+                f"admissions blocked: {detail}"
+            )
         return request.request_id
 
     async def _finish_request(self, request_id: str) -> None:
@@ -472,6 +485,22 @@ class SpendGate:
         """Queryable totals: overall, or one admission's rollup."""
         return await self.ledger.report(admission_id)
 
+    async def unresolved_for(
+        self, admission_id: str
+    ) -> UnresolvedRequest | None:
+        """The standing unresolved flag iff it belongs to this admission.
+
+        A flag for another admission says nothing about this one's
+        recorded cost; a flag for this one means a request may have
+        billed without a ledger entry, so recorded totals are a
+        subtotal, never exact (issue #82). A read failure
+        propagates: unknown, never read as clear.
+        """
+        current = await self._unresolved.current()
+        if current is not None and current.admission_id == admission_id:
+            return current
+        return None
+
     def check_deadline(self, *, now: datetime | None = None) -> None:
         """Refuse past the configured cutoff, if one is configured.
 
@@ -499,7 +528,7 @@ class SpendGate:
         self.check_deadline(now=now)
         unresolved = await self._unresolved.current()
         if unresolved is not None:
-            raise AdmissionsBlockedError(
+            raise AdmissionsTemporarilyBlockedError(
                 f"admissions blocked: {self._unresolved_detail(unresolved)}"
             )
         if self._total_stop is not None:

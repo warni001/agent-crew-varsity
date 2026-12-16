@@ -63,6 +63,7 @@ _DELETE_DISPOSITIONS = frozenset(
         "unknown_admission",
         "generation_mismatch",
         "refused",
+        "cancelled",
     }
 )
 

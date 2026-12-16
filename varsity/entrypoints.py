@@ -306,9 +306,11 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         # Operator kill path stops task executions through the same
         # ARM client that starts them (receiver holds the narrow
         # job-operator custom role on the task job, issue #12). In
-        # queue mode there is no execution to stop: the fence still
-        # blocks the arm, and the stop attempt reports unconfigured
-        # loud instead of ARM-stopping a queue message id.
+        # queue mode there is no execution to stop: the fence
+        # blocks the arm and the queue runner monitors it and
+        # cancels the pipeline coroutine (issue #77); the cancel
+        # result reports termination unverified (202) instead of
+        # ARM-stopping a queue message id or claiming terminal.
         stopper=None if queue_mode else arm,
         task_job_name=env["VARSITY_TASK_JOB_NAME"],
         defer_running_to_claim=queue_mode,
@@ -408,6 +410,7 @@ def _operator_dispatch(
             "fence_state": result.fence_state,
             "terminal": result.terminal,
             "execution_stopped": result.execution_stopped,
+            "termination_verified": result.termination_verified,
             "stop_error": result.stop_error,
         }
     if path == "/global-stop":
@@ -748,6 +751,7 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             github=services.github,
             settlement=services.settlement,
             arm=services.arm,
+            fence=services.fence,
             sandbox_executions=sandbox_executions,
         )
         result = await run_admission(
@@ -853,6 +857,7 @@ async def _run_queued_admission(
             github=services.github,
             settlement=services.settlement,
             arm=services.arm,
+            fence=services.fence,
             sandbox_executions=sandbox_executions,
         )
         result = await run_admission(

@@ -20,8 +20,15 @@ from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
 from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
-from varsity.fence import InMemoryFenceStore, KillFence, PullRequestState
+from varsity.fence import (
+    AdmissionRefusedError,
+    InMemoryFenceStore,
+    KillFence,
+    PullRequestState,
+)
 from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.ledger import InMemorySpendLedger, SpendEvent
+from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
 from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
 from varsity.pipeline import (
@@ -1127,3 +1134,90 @@ async def test_pipeline_stage_and_model_log_lines(
         "cost_usd=",
     ):
         assert needle in caplog.text, needle
+
+
+async def test_cancelled_admission_refuses_billable_stages(tmp_path: Path) -> None:
+    """#77: fence checked before role runs / builder, not only arm."""
+    pipeline, events, calls, workspace = make_pipeline(tmp_path)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    await pipeline.fence.request_cancel(ADMISSION.admission_id)
+    state = _State(admission=ADMISSION)
+    state.issue = await pipeline.github.get_issue(ADMISSION.repo, 1)
+    state.plan = Plan.model_validate(PLAN)
+    with pytest.raises(AdmissionRefusedError, match="cancelled"):
+        await pipeline._plan(state, workspace, [])
+    with pytest.raises(AdmissionRefusedError, match="cancelled"):
+        await pipeline._build(state, workspace, [])
+    with pytest.raises(AdmissionRefusedError, match="cancelled"):
+        await pipeline._review(state, workspace)
+    with pytest.raises(AdmissionRefusedError, match="cancelled"):
+        await pipeline._test_gate(state, workspace)
+    assert calls == []  # no role spent
+    assert "sandbox" not in events  # no sandbox launched
+
+
+async def test_outcome_cost_unknown_while_own_request_unresolved(
+    tmp_path: Path,
+) -> None:
+    """#82: recorded spend + own unresolved flag = subtotal, unknown."""
+    unresolved = InMemoryUnresolvedRequestStore()
+    ledger = InMemorySpendLedger()
+    await ledger.append(
+        SpendEvent(
+            admission_id="adm-1",
+            role=Role.PLANNER,
+            model="gpt-6-2-sol",
+            input_tokens=1000,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=100,
+            usd=Decimal("0.4226"),
+        )
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        ledger=ledger,
+        unresolved=unresolved,
+    )
+    pipeline, _, _, _ = make_pipeline(tmp_path, gate=gate)
+    state = _State(admission=ADMISSION)
+
+    # No flag: recorded total is exact.
+    outcome = await pipeline._outcome(
+        state, TaskStatus.STALLED, stall_reason="x"
+    )
+    assert outcome.cost_unknown is False
+    assert outcome.total_cost_usd == Decimal("0.4226")
+
+    # Another admission's flag says nothing about this cost.
+    await unresolved.mark(
+        UnresolvedRequest(
+            request_id="req-other",
+            admission_id="adm-other",
+            role="builder",
+            created_at=datetime.now(UTC),
+        )
+    )
+    outcome = await pipeline._outcome(
+        state, TaskStatus.STALLED, stall_reason="x"
+    )
+    assert outcome.cost_unknown is False
+    assert await unresolved.clear("req-other")
+
+    # Own unresolved request: subtotal, cost_unknown.
+    await unresolved.mark(
+        UnresolvedRequest(
+            request_id="req-own",
+            admission_id="adm-1",
+            role="builder",
+            created_at=datetime.now(UTC),
+        )
+    )
+    outcome = await pipeline._outcome(
+        state, TaskStatus.STALLED, stall_reason="x"
+    )
+    assert outcome.cost_unknown is True
+    assert outcome.total_cost_usd == Decimal("0.4226")  # recorded subtotal
+    assert outcome.cost_by_role == {"planner": Decimal("0.4226")}
+    assert any("subtotal" in finding for finding in outcome.findings)

@@ -69,10 +69,13 @@ async def test_operator_clear_with_yes_and_note_writes_audit() -> None:
     )
     assert code == 0
     assert await AzureTableUnresolvedRequestStore(table).current() is None
+    # Audit row lives in the unresolved partition (same-partition
+    # transaction with the flag delete, issue #87).
     audits = [
         props
         for props, _etag in table.entities.values()
-        if props.get("PartitionKey") == "spend-unresolved-clear"
+        if props.get("PartitionKey") == "spend-unresolved"
+        and str(props.get("RowKey", "")).startswith("clear-")
     ]
     assert len(audits) == 1
     assert audits[0]["note"] == "404, no usage billed"
@@ -94,3 +97,32 @@ def test_bicep_smoke_job_shape() -> None:
     assert "taskIdentity.id" in block
     assert "webhook" not in block.lower()
     assert "output smokeJobName string = smokeJob.name" in bicep
+
+
+async def test_operator_clear_audit_atomic_on_table_failure() -> None:
+    """#87: clear+audit commit together or not at all; rerun repairs."""
+    table = await _flagged_table()
+    table.fail_next.append((False, RuntimeError("table unavailable")))
+    code = await clear_unresolved(
+        table, note="404, no usage billed", confirmed=True
+    )
+    assert code == 1
+    # Neither half applied: flag still standing, no audit row.
+    assert await AzureTableUnresolvedRequestStore(table).current() is not None
+    assert not any(
+        str(props.get("RowKey", "")).startswith("clear-")
+        for props, _etag in table.entities.values()
+    )
+    # Rerun succeeds atomically.
+    code = await clear_unresolved(
+        table, note="404, no usage billed", confirmed=True
+    )
+    assert code == 0
+    assert await AzureTableUnresolvedRequestStore(table).current() is None
+    audits = [
+        props
+        for props, _etag in table.entities.values()
+        if str(props.get("RowKey", "")).startswith("clear-")
+    ]
+    assert len(audits) == 1
+    assert audits[0]["PartitionKey"] == "spend-unresolved"

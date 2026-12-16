@@ -315,6 +315,7 @@ def test_operator_dispatch_cancel_and_global_stop_status() -> None:
             fence_state="cancel_requested",
             terminal=False,
             execution_stopped=True,
+            termination_verified=False,
         )
 
     async def global_stop() -> OperatorGlobalStopResult:
@@ -340,6 +341,7 @@ def test_operator_dispatch_cancel_and_global_stop_status() -> None:
     assert payload["fence_state"] == "cancel_requested"
     assert payload["terminal"] is False
     assert payload["execution_stopped"] is True
+    assert payload["termination_verified"] is False
 
     body = b"{}"
     status, payload = _operator_dispatch(

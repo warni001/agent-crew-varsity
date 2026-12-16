@@ -365,6 +365,31 @@ class KillFence:
             # Lost a create race; the winner's row decides.
             return await self.admit(admission_id)
 
+    async def cancellation_requested(self, admission_id: str) -> bool:
+        """Durable kill intent for this admission, or a global stop.
+
+        ARMING/ARMED are the admission's own ship progress, not
+        cancellation; a missing record is not cancellation either
+        (``admit`` has not run yet, and it refuses a cancel record
+        or global stop itself). CANCEL_REQUESTED and every terminal
+        state mean an operator cancelled: DISARMED_VERIFIED with no
+        PR is where a cancel of a running, unshipped admission
+        lands, and the pipeline must still stop spending.
+        """
+        if await self._globally_stopped():
+            return True
+        record = await self._store.get(admission_id)
+        return record is not None and (
+            record.state is FenceState.CANCEL_REQUESTED or record.state.terminal
+        )
+
+    async def check_not_cancelled(self, admission_id: str) -> None:
+        """Refuse a billable/publishing stage after operator cancel."""
+        if await self.cancellation_requested(admission_id):
+            raise AdmissionRefusedError(
+                f"admission {admission_id} cancelled by operator"
+            )
+
     async def arm_auto_merge(
         self, admission_id: str, *, repo: str, pr_number: int, head_sha: str
     ) -> FenceRecord:

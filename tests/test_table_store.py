@@ -180,7 +180,15 @@ class FakeTable:
                         raise _txn_error(
                             index, TableErrorCode.UPDATE_CONDITION_NOT_SATISFIED
                         )
-            else:  # pragma: no cover - store only sends CREATE/UPDATE
+            elif op[0].name == "DELETE":
+                if row_key not in self.entities:
+                    raise _txn_error(index, TableErrorCode.ENTITY_NOT_FOUND)
+                if kwargs.get("match_condition") == MatchConditions.IfNotModified:
+                    if kwargs.get("etag") != self.entities[row_key][1]:
+                        raise _txn_error(
+                            index, TableErrorCode.UPDATE_CONDITION_NOT_SATISFIED
+                        )
+            else:  # pragma: no cover - store only sends CREATE/UPDATE/DELETE
                 raise AssertionError(f"unexpected operation {op[0]}")
             # SDK serialization: plain int is Edm.Int32.
             for value in entity.values():
@@ -189,6 +197,9 @@ class FakeTable:
                 if isinstance(value, int) and abs(value) >= 2**31:
                     raise TypeError("int too large for Edm.Int32; use Int64")
         for op in operations:
+            if op[0].name == "DELETE":
+                self.entities.pop(op[1]["RowKey"], None)
+                continue
             props = {k: v for k, v in op[1].items() if k != "etag"}
             kwargs = op[2] if len(op) > 2 else {}
             if op[0].name == "UPDATE" and kwargs.get("mode") is not UpdateMode.REPLACE:

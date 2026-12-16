@@ -146,7 +146,18 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
     cost_by_role = outcome.get("cost_by_role") or {}
     total = Decimal(str(outcome.get("total_cost_usd") or 0))
     lines.append("")
-    if outcome.get("cost_unknown"):
+    if outcome.get("cost_unknown") and (cost_by_role or total):
+        # Recorded entries are a subtotal (issue #82): show them,
+        # labelled, never as the exact total.
+        if cost_by_role:
+            lines.append("Cost by role (recorded subtotal):")
+            for role in sorted(cost_by_role):
+                lines.append(f"- {role}: ${_money(cost_by_role[role])}")
+        lines.append(
+            f"Cost: unknown; recorded subtotal ${_money(total)} "
+            "excludes any unresolved request that may have billed."
+        )
+    elif outcome.get("cost_unknown"):
         lines.append("Cost: unknown (no cost report for this admission).")
     elif cost_by_role:
         lines.append("Cost by role:")

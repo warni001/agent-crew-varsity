@@ -19,6 +19,7 @@ dependencies = [
     { name = "azure-data-tables" },
     { name = "azure-identity" },
     { name = "azure-storage-blob" },
+    { name = "azure-storage-queue" },
     { name = "cryptography" },
     { name = "json-repair" },
     { name = "pydantic-ai" },
@@ -38,6 +39,7 @@ requires-dist = [
     { name = "azure-data-tables", specifier = "==12.7.0" },
     { name = "azure-identity", specifier = "==1.27.1" },
     { name = "azure-storage-blob", specifier = "==12.31.1" },
+    { name = "azure-storage-queue", specifier = "==12.18.2" },
     { name = "cryptography", specifier = "==51.0.1" },
     { name = "json-repair", specifier = "==0.64.10" },
     { name = "pydantic-ai", specifier = "==2.81.0" },
@@ -420,6 +422,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/6f/18/eb2ade6eede419d33493016ec3243ca9860f67d0bc71aa0461cda2cad0c4/azure_storage_blob-12.31.1.tar.gz", hash = "sha256:0d6e5b860a1357efc602db04cfa7c9950ac86126edcf7db89320cde281555fe5", size = 672417, upload-time = "2026-10-29T23:34:05.69Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1a/93/b9f0dc477827887aef64012946bdba65e9aad67084ad38044661a72fe47d/azure_storage_blob-12.31.1-py3-none-any.whl", hash = "sha256:9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0", size = 455904, upload-time = "2026-10-29T23:34:07.459Z" },
+]
+
+[[package]]
+name = "azure-storage-queue"
+version = "12.18.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "cryptography" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/38/be/5689c08f141b455e2ad9f390ca40021fb5a2cbfb0b2401765212dc5b82bb/azure_storage_queue-12.18.2.tar.gz", hash = "sha256:54449b5b3c20007dee6cb729f0623faa25c4674ff51f147f042656071bc71686", size = 237807, upload-time = "2026-12-03T00:17:19.113Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6c/99/b156f1d2a89258cd17423b909a8df22f60ad7d109f897495238eb1974128/azure_storage_queue-12.18.2-py3-none-any.whl", hash = "sha256:e130402e3535aff32ccca13ee8a73c4b735c642107c19c9da7c85aeac5a92fb5", size = 207357, upload-time = "2026-12-03T00:17:20.733Z" },
 ]
 
 [[package]]

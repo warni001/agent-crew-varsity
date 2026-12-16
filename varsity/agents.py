@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai_harness.coder import Coder
@@ -222,13 +223,25 @@ def build_builder_agent(
 
 
 def build_role_agents(
-    gate: SpendGate,
+    gate: SpendGate | None,
     config: AgentConfig,
     *,
     models: Mapping[Role, Model] | None = None,
 ) -> RoleAgents:
-    """Build all role agents; ``models`` is the fake-model test seam."""
+    """Build all role agents; ``models`` is the fake-model test seam.
+
+    ``gate=None`` is the scripted queue-canary wiring and nothing
+    else: it requires an explicit FunctionModel for every role --
+    local, deterministic, no provider call exists to spend on --
+    and refuses anything else, so dropping the spend gate can
+    never silently pair with a billable model. Scripted agents get
+    no spend capability and no provider model settings.
+    """
     ponytail = load_ponytail_text()
+    if gate is None and models is None:
+        raise ValueError(
+            "gate=None requires explicit FunctionModels for every role"
+        )
     resolved = dict(models) if models is not None else _azure_models(config)
     missing = [
         role.value
@@ -237,13 +250,27 @@ def build_role_agents(
     ]
     if missing:
         raise ValueError(f"missing model for role(s): {', '.join(missing)}")
+    if gate is None:
+        billable = [
+            role.value
+            for role, model in resolved.items()
+            if not isinstance(model, FunctionModel)
+        ]
+        if billable:
+            raise ValueError(
+                "gate=None requires FunctionModels only; "
+                f"non-function model for role(s): {', '.join(sorted(billable))}"
+            )
 
-    def settings(role: Role) -> OpenAIResponsesModelSettings:
+    def settings(role: Role) -> OpenAIResponsesModelSettings | None:
+        if gate is None:
+            return None
         return OpenAIResponsesModelSettings(
             openai_reasoning_effort=config.for_role(role).reasoning_effort,
             max_retries=0,
         )
 
+    capabilities: list[Any] = [gate.capability()] if gate is not None else []
     return RoleAgents(
         planner=Agent(
             resolved[Role.PLANNER],
@@ -251,7 +278,7 @@ def build_role_agents(
             output_type=Plan,
             instructions=_PLANNER.format(ponytail=ponytail),
             model_settings=settings(Role.PLANNER),
-            capabilities=[gate.capability()],
+            capabilities=list(capabilities),
         ),
         builder=build_builder_agent(
             resolved[Role.BUILDER], gate=gate, settings=settings(Role.BUILDER)
@@ -262,7 +289,7 @@ def build_role_agents(
             output_type=Verdict,
             instructions=_REVIEWER.format(ponytail=ponytail),
             model_settings=settings(Role.REVIEWER),
-            capabilities=[gate.capability()],
+            capabilities=list(capabilities),
         ),
         auditor=Agent(
             resolved[Role.AUDITOR],
@@ -270,6 +297,6 @@ def build_role_agents(
             output_type=[Prescription, type(None)],
             instructions=_AUDITOR.format(ponytail=ponytail),
             model_settings=settings(Role.AUDITOR),
-            capabilities=[gate.capability()],
+            capabilities=list(capabilities),
         ),
     )

@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol
 
+from varsity.canary_issue import format_marker
 from varsity.control import AdmissionRecord
 
 __all__ = [
@@ -355,6 +356,12 @@ class TaskQueueConsumer:
             await self._delete_quietly(message)
             return
         admission_id, generation = parsed
+        _LOG.info(
+            "%s",
+            format_marker(
+                "dequeue", admission=admission_id, message=message.message_id
+            ),
+        )
         if not await asyncio.to_thread(wipe_and_verify, self._wipe_roots):
             # Refuse on doubt: leave the message; redelivery after
             # the visibility timeout (or reconcile) retries on a
@@ -364,6 +371,7 @@ class TaskQueueConsumer:
                 admission_id,
             )
             return
+        _LOG.info("%s", format_marker("pre_wipe", admission=admission_id))
         renewal = asyncio.create_task(self._renew_forever(message))
         claim: list[str] = []
 
@@ -457,7 +465,7 @@ class TaskQueueConsumer:
                 # in _renew_forever, never cancelled mid-update.
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
-                await self._delete_quietly(message)
+                await self._delete_quietly(message, admission_id=admission_id)
             else:
                 _LOG.warning(
                     "admission %s disposition %s; message left",
@@ -483,6 +491,10 @@ class TaskQueueConsumer:
                 # Wipe again after work ends (design 6); failure is
                 # loud and the next admission's pre-wipe refuses.
                 _LOG.error("post-run wipe-verify failed for %s", admission_id)
+            else:
+                _LOG.info(
+                    "%s", format_marker("post_wipe", admission=admission_id)
+                )
 
     async def _renew_forever(self, message: QueueMessage) -> None:
         while True:
@@ -509,7 +521,9 @@ class TaskQueueConsumer:
                     message.message_id,
                 )
 
-    async def _delete_quietly(self, message: QueueMessage) -> None:
+    async def _delete_quietly(
+        self, message: QueueMessage, *, admission_id: str | None = None
+    ) -> None:
         try:
             await self._queue.delete(message)
         except Exception:
@@ -517,6 +531,15 @@ class TaskQueueConsumer:
             # by whoever dequeues it next; never fatal here.
             _LOG.exception(
                 "queue delete failed for message %s", message.message_id
+            )
+        else:
+            _LOG.info(
+                "%s",
+                format_marker(
+                    "message_deleted",
+                    admission=admission_id,
+                    message=message.message_id,
+                ),
             )
 
 

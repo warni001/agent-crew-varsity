@@ -22,10 +22,12 @@ from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from varsity.agents import build_builder_agent
-
+from varsity.canary_issue import QUEUE_CANARY_CONTENT, QUEUE_CANARY_PATH
 from varsity.failures import redact
 from varsity.github import PullRequest
 from varsity.models import Admission, AdmissionDeps, Role
@@ -184,56 +186,138 @@ async def _cleanup(
     print(f"varsity canary: {'healthy (ok)' if ok else 'FAILED'}", flush=True)
     return 0 if ok else 1
 
-async def _builder_workflow(backend: Any, cid: str, filename: str, *, discovery: bool = False) -> str:
-    """Drive the real builder agent (Coder tools) with a scripted model.
 
-    Every builder tool through the deployed sandbox, in builder order:
-    orient (list/read AGENTS+ponytail), grep, write, edit, read back,
-    shell rg/git/pytest/mypy. Each tool return is checked before the
-    next step is issued; a failure raises with the step named. No
-    model spend: FunctionModel is local and deterministic.
+def _scripted_model(
+    respond: Any, *, model_name: str
+) -> FunctionModel:
+    """FunctionModel with the streaming shape the Coder builder uses."""
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        response = await respond(messages, info)
+        part = response.parts[0]
+        assert isinstance(part, ToolCallPart)
+        yield {
+            0: DeltaToolCall(
+                name=part.tool_name,
+                json_args=json.dumps(part.args),
+            )
+        }
+
+    return FunctionModel(respond, stream_function=stream, model_name=model_name)
+
+
+def _output_model(args: dict[str, Any] | None, *, model_name: str) -> FunctionModel:
+    """One fixed structured output; ``None`` selects the None output tool."""
+
+    async def respond(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        tool = info.output_tools[-1] if args is None else info.output_tools[0]
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool.name, {"response": None} if args is None else args
+                )
+            ],
+            usage=RequestUsage(input_tokens=0, output_tokens=0),
+            model_name=model_name,
+        )
+
+    return _scripted_model(respond, model_name=model_name)
+
+
+def _builder_model(
+    cid: str,
+    filename: str,
+    *,
+    full: bool,
+    discovery: bool = False,
+) -> tuple[FunctionModel, list[int]]:
+    """Scripted builder: full tool workflow, or the queue-canary minimum.
+
+    ``full=True`` is the live canary's every-tool proof (orient,
+    grep, write/edit/read, shell rg/git/pytest/mypy). ``full=False``
+    is the queue canary's builder: write the canonical file and
+    read it back through the sandbox -- the pipeline's own test
+    gate then runs the suite in a second sandbox session, so
+    nesting pytest/mypy inside the builder would only double it.
+    Each tool return is checked before the next step is issued; a
+    failure raises with the step named. No model spend either way.
     """
-    steps: list[tuple[str, dict[str, Any], str]] = [
-        *(
-            [("shell", {"command": "curl -sf localhost:8080/tools"}, "rpc_ops")]
-            if discovery
-            else []
-        ),
-        ("list_files", {"path": "."}, "AGENTS.md"),
-        ("read_file", {"path": "AGENTS.md"}, "ponytail"),
-        ("read_file", {"path": "ponytail.md"}, "Ponytail"),
-        ("grep", {"pattern": "Ponytail", "path": "ponytail.md"}, "ponytail.md"),
-        (
-            "write_file",
-            {"path": filename, "content": f"varsity canary {cid} v1\n"},
-            filename,
-        ),
-        (
-            "edit_file",
-            {"path": filename, "old_text": "v1", "new_text": "v2"},
-            filename,
-        ),
-        ("read_file", {"path": filename}, f"varsity canary {cid} v2"),
-        ("shell", {"command": f"rg -n 'canary {cid} v2' {filename}"}, "v2"),
-        ("shell", {"command": "git status --short"}, filename),
-        (
-            "shell",
-            {"command": f"git diff --no-index /dev/null {filename} || true"},
-            "v2",
-        ),
-        (
-            "shell",
-            {"command": "uv sync --frozen && .venv/bin/pytest -q", "timeout": 270},
-            "passed",
-        ),
-        ("shell", {"command": ".venv/bin/mypy --strict --cache-dir=/app/.mypy_cache varsity", "timeout": 270}, "Success"),
-    ]
-    index = 0
+    if full:
+        steps: list[tuple[str, dict[str, Any], str]] = [
+            *(
+                [("shell", {"command": "curl -sf localhost:8080/tools"}, "rpc_ops")]
+                if discovery
+                else []
+            ),
+            ("list_files", {"path": "."}, "AGENTS.md"),
+            ("read_file", {"path": "AGENTS.md"}, "ponytail"),
+            ("read_file", {"path": "ponytail.md"}, "Ponytail"),
+            ("grep", {"pattern": "Ponytail", "path": "ponytail.md"}, "ponytail.md"),
+            (
+                "write_file",
+                {"path": filename, "content": f"varsity canary {cid} v1\n"},
+                filename,
+            ),
+            (
+                "edit_file",
+                {"path": filename, "old_text": "v1", "new_text": "v2"},
+                filename,
+            ),
+            ("read_file", {"path": filename}, f"varsity canary {cid} v2"),
+            ("shell", {"command": f"rg -n 'canary {cid} v2' {filename}"}, "v2"),
+            ("shell", {"command": "git status --short"}, filename),
+            (
+                "shell",
+                {"command": f"git diff --no-index /dev/null {filename} || true"},
+                "v2",
+            ),
+            (
+                "shell",
+                {"command": "uv sync --frozen && .venv/bin/pytest -q", "timeout": 270},
+                "passed",
+            ),
+            (
+                "shell",
+                {
+                    "command": ".venv/bin/mypy --strict --cache-dir=/app/.mypy_cache varsity",
+                    "timeout": 270,
+                },
+                "Success",
+            ),
+        ]
+        summary = (
+            f"Canary builder workflow {cid}: orient, grep, "
+            "write/edit/read, shell rg/git/pytest/mypy all "
+            "through deployed sandbox tools.\n\n"
+            "Not checked: live model judgement. "
+            "Risk: scripted steps only."
+        )
+    else:
+        steps = [
+            (
+                "write_file",
+                {"path": filename, "content": QUEUE_CANARY_CONTENT},
+                filename,
+            ),
+            ("read_file", {"path": filename}, QUEUE_CANARY_CONTENT.strip()),
+        ]
+        summary = (
+            f"Queue canary builder: wrote {filename} through the "
+            "sandbox and read it back.\n\n"
+            "Skipped: live model judgement (scripted by design). "
+            "Risk: proves wiring, not judgement."
+        )
+    state = [0, len(steps)]  # steps issued/total; caller verifies
+    model_name = "canary-scripted" if full else "queue-canary-scripted"
 
     async def scripted(
         messages: list[ModelMessage], info: AgentInfo
     ) -> ModelResponse:
-        nonlocal index
+        index = state[0]
         if index > 0:
             name, _args, expect = steps[index - 1]
             returns = [
@@ -252,55 +336,76 @@ async def _builder_workflow(backend: Any, cid: str, filename: str, *, discovery:
         if index >= len(steps):
             tool = info.output_tools[0]
             return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool.name,
-                        {
-                            "summary": (
-                                f"Canary builder workflow {cid}: orient, grep, "
-                                "write/edit/read, shell rg/git/pytest/mypy all "
-                                "through deployed sandbox tools.\n\n"
-                                "Not checked: live model judgement. "
-                                "Risk: scripted steps only."
-                            )
-                        },
-                    )
-                ],
-                model_name="canary-scripted",
+                parts=[ToolCallPart(tool.name, {"summary": summary})],
+                usage=RequestUsage(input_tokens=0, output_tokens=0),
+                model_name=model_name,
             )
         name, args, _expect = steps[index]
-        index += 1
+        state[0] = index + 1
         available = {tool.name for tool in info.function_tools}
         if name not in available:
             raise RuntimeError(f"builder tool {name} not registered: {sorted(available)}")
         return ModelResponse(
-            parts=[ToolCallPart(name, args)], model_name="canary-scripted"
+            parts=[ToolCallPart(name, args)],
+            usage=RequestUsage(input_tokens=0, output_tokens=0),
+            model_name=model_name,
         )
 
-    async def scripted_stream(
-        messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
-        response = await scripted(messages, info)
-        part = response.parts[0]
-        assert isinstance(part, ToolCallPart)
-        yield {
-            0: DeltaToolCall(
-                name=part.tool_name,
-                json_args=json.dumps(part.args),
-            )
-        }
+    return _scripted_model(scripted, model_name=model_name), state
 
-    agent = build_builder_agent(
-        FunctionModel(
-            scripted, stream_function=scripted_stream, model_name="canary-scripted"
-        )
-    )
+
+def scripted_role_models(*, full: bool = False) -> dict[Role, Model]:
+    """Every role scripted for the canonical queue-canary issue.
+
+    Planner plans exactly the canonical file, builder writes it
+    (``full=False`` minimum; ``full=True`` is the live canary's
+    every-tool workflow), reviewer approves, auditor prescribes
+    nothing. All FunctionModels: ``build_role_agents(gate=None)``
+    accepts these and only these, so the canary cannot spend.
+    """
+    builder, _state = _builder_model("queue", QUEUE_CANARY_PATH, full=full)
+    return {
+        Role.PLANNER: _output_model(
+            {
+                "files_touched": [
+                    {"path": QUEUE_CANARY_PATH, "change_kind": "create"}
+                ],
+                "acceptance_criteria": [
+                    f"{QUEUE_CANARY_PATH} exists with the canonical content",
+                    "PR is left draft; arming never happens",
+                ],
+                "scenarios": [
+                    {
+                        "given": "the canonical queue-canary issue",
+                        "when": "the crew-task label admits it",
+                        "then": "a draft PR carries only the canary file",
+                    }
+                ],
+                "approach": "Scripted queue canary: write the canonical file only.",
+            },
+            model_name="queue-canary-scripted",
+        ),
+        Role.BUILDER: builder,
+        Role.REVIEWER: _output_model(
+            {"approved": True, "findings": [], "fault_target": "none"},
+            model_name="queue-canary-scripted",
+        ),
+        Role.AUDITOR: _output_model(None, model_name="queue-canary-scripted"),
+    }
+
+
+async def _builder_workflow(backend: Any, cid: str, filename: str, *, discovery: bool = False) -> str:
+    """Drive the real builder agent (Coder tools) with the full script."""
+    model, state = _builder_model(cid, filename, full=True, discovery=discovery)
+    agent = build_builder_agent(model)
     result = await agent.run(
         f"Canary builder workflow {cid}: implement only {filename}.",
         deps=AdmissionDeps(admission_id=f"canary-{cid}", role=Role.BUILDER),
         workspace=backend,
         timeout=900,
     )
-    if index != len(steps):
-        raise RuntimeError(f"builder workflow stopped at step {index}/{len(steps)}")
+    if state[0] != state[1]:
+        raise RuntimeError(
+            f"builder workflow stopped at step {state[0]}/{state[1]}"
+        )
     return result.output.summary

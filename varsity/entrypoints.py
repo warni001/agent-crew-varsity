@@ -670,31 +670,64 @@ def _build_pipeline_runner(
     Imports are function-level so the sandbox shell never loads
     pipeline/agent code before its secret-env check.
     """
+    from dataclasses import replace
+
     from varsity.agents import AgentConfig, build_role_agents
+    from varsity.canary import scripted_role_models
+    from varsity.canary_issue import is_canonical_generation
     from varsity.models import Admission
     from varsity.pipeline import Pipeline, PipelineConfig, run_task
 
     # Same gate instance services built (durable unresolved flag,
     # ledger, stop/cutoff): admission cost subtotals read the
-    # ledger the pipeline writes (issue #94).
+    # ledger the pipeline writes (issue #94). The pipeline keeps
+    # this gate for admission/deadline checks even on the scripted
+    # canary; only the role agents drop it (gate=None there
+    # requires FunctionModels, so no provider call can spend).
     gate = services.gate
-    agents = build_role_agents(gate, AgentConfig.from_env(env))
-    config = PipelineConfig.from_env(env)
-
+    base_config = PipelineConfig.from_env(env)
     workspace_factory, sandbox_factory = _factories(
-        env, services, sandbox_executions, config
-    )
-    pipeline = Pipeline(
-        github=services.github,
-        gate=gate,
-        fence=services.fence,
-        agents=agents,
-        workspace_factory=workspace_factory,
-        sandbox_factory=sandbox_factory,
-        config=config,
+        env, services, sandbox_executions, base_config
     )
 
     async def runner(record: AdmissionRecord) -> Any:
+        # Selection is per admission, from the journaled
+        # generation alone: exact canonical title+body digest ->
+        # scripted queue canary; anything else -> real models.
+        # Shared by the queue consumer and the job path, so the
+        # canary proves whichever transport admitted it -- but
+        # only over the http sandbox transport it exists to
+        # prove. Canonical on mailbox raises loud (journaled as
+        # a stall by run_admission) instead of quietly running
+        # the rollback path or, worse, real models.
+        if is_canonical_generation(record.generation):
+            if env.get("VARSITY_TRANSPORT") != "http":
+                raise ConfigurationError(
+                    "queue canary requires VARSITY_TRANSPORT=http, "
+                    f"got {env.get('VARSITY_TRANSPORT') or 'mailbox'!r}; "
+                    "refusing to run the canonical issue on the "
+                    "mailbox transport"
+                )
+            agents = build_role_agents(
+                None,
+                AgentConfig.from_env(env),
+                models=scripted_role_models(full=False),
+            )
+            config = replace(
+                base_config, auto_merge_arming=False, queue_canary=True
+            )
+        else:
+            agents = build_role_agents(gate, AgentConfig.from_env(env))
+            config = base_config
+        pipeline = Pipeline(
+            github=services.github,
+            gate=gate,
+            fence=services.fence,
+            agents=agents,
+            workspace_factory=workspace_factory,
+            sandbox_factory=sandbox_factory,
+            config=config,
+        )
         admission = Admission(
             admission_id=record.admission_id,
             repo=record.repo,

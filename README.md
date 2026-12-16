@@ -110,4 +110,6 @@ python -m varsity.operator clear-unresolved \
   --yes
 ```
 
+Queue canary: `scripts/queue-canary.sh` proves receiver → queue → task app → HTTP sandbox → draft PR end to end at $0 model cost. It creates the exact canonical issue (`varsity/canary_issue.py`), labels it `crew-task`, polls Log Analytics for the marker sequence (`enqueued`, `dequeue`, `pre_wipe`, `claimed`, `sandbox_session_closed` ×2, `pr_draft`, `message_deleted`, `post_wipe`), verifies the draft PR and $0 settlement, then closes the PR/issue and deletes the branch, verifying cleanup. Failure is reported by stage; cleanup runs on failure too. Scripted roles are selected only by the exact canonical generation over the HTTP transport, with arming forced off.
+
 More detail: [docs/architecture.md](docs/architecture.md), [docs/settlement-receiver.md](docs/settlement-receiver.md), [docs/kill-fence.md](docs/kill-fence.md), [docs/sandbox-backend.md](docs/sandbox-backend.md), [docs/github-app-setup.md](docs/github-app-setup.md).

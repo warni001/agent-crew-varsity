@@ -65,6 +65,7 @@ async def run_canary(
     workspace_factory: WorkspaceFactory,
     sandbox_factory: SandboxFactory,
     canary_id: str | None = None,
+    discovery: bool = False,
 ) -> int:
     """Canary verdict as exit code: 0 proven+cleaned, 1 loud failure."""
     cid = canary_id or uuid.uuid4().hex[:12]
@@ -89,7 +90,7 @@ async def run_canary(
         try:
             backend = session.backend
             _stage("builder_workflow", f"file={filename}")
-            summary = await _builder_workflow(backend, cid, filename)
+            summary = await _builder_workflow(backend, cid, filename, discovery=discovery)
             _stage("builder_summary", redact(summary[:500]))
             _stage("sandbox_export")
             archive = await session.export_tree()
@@ -172,7 +173,7 @@ async def _cleanup(
     print(f"varsity canary: {'healthy (ok)' if ok else 'FAILED'}", flush=True)
     return 0 if ok else 1
 
-async def _builder_workflow(backend: Any, cid: str, filename: str) -> str:
+async def _builder_workflow(backend: Any, cid: str, filename: str, *, discovery: bool = False) -> str:
     """Drive the real builder agent (Coder tools) with a scripted model.
 
     Every builder tool through the deployed sandbox, in builder order:
@@ -182,6 +183,11 @@ async def _builder_workflow(backend: Any, cid: str, filename: str) -> str:
     model spend: FunctionModel is local and deterministic.
     """
     steps: list[tuple[str, dict[str, Any], str]] = [
+        *(
+            [("shell", {"command": "curl -sf localhost:8080/tools"}, "rpc_ops")]
+            if discovery
+            else []
+        ),
         ("list_files", {"path": "."}, "AGENTS.md"),
         ("read_file", {"path": "AGENTS.md"}, "ponytail"),
         ("read_file", {"path": "ponytail.md"}, "Ponytail"),

@@ -212,10 +212,17 @@ ensure_image_digests() {
     echo "error: no images.yml run on main with both publish jobs successful found via gh; cannot auto-populate image digests. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned, or fix gh auth." >&2
     return 1
   fi
+  # Only refs tagged with the run's head SHA: the deploy job log
+  # also echoes the previous images (rollback capture), and a
+  # sorted first-match picks the stale sandbox ref (Dec 15:
+  # 782f98c sandbox beside b5bf496 runtime).
+  local _head_sha
+  _head_sha="$(gh run view "$_run_id" --repo "$GITHUB_REPO" \
+    --json headSha --jq .headSha 2>/dev/null || true)"
   local _refs
   _refs="$(gh run view "$_run_id" --repo "$GITHUB_REPO" --log 2>/dev/null \
     | grep -Eo 'ghcr\.io/warni001/agent-crew-varsity(-sandbox)?:[^[:space:]]+@sha256:[0-9a-f]{64}' \
-    | sort -u || true)"
+    | grep -F ":$_head_sha@" | sort -u || true)"
   local _ref
   while IFS= read -r _ref; do
     case "$_ref" in
@@ -444,23 +451,54 @@ ensure_github_app_pem() {
 
 # Ed25519 session-signing keypair: private in Key Vault (task only),
 # public exported for bicep sandbox config. Private never printed/argv.
+# Keygen/derive via python3+cryptography (project dep, same library
+# varsity/sandbox_http.py verifies with): macOS LibreSSL openssl
+# genpkey ED25519 failed silently under set -e with stderr
+# suppressed, exiting before bicep with no message (Dec 15).
+# Nothing here suppresses stderr; every failure names itself.
 ensure_session_signing() {
   local vault_name="$1" status=0 _key_file
+  echo "Ensuring $SESSION_SIGNING_SECRET_NAME in Key Vault $vault_name ..."
   ensure_deployer_vault_access "$vault_name"
   vault_secret_exists "$vault_name" "$SESSION_SIGNING_SECRET_NAME" || status=$?
   _key_file="$(mktemp)"; chmod 600 "$_key_file"
   if [ "$status" -eq 0 ]; then
-    az keyvault secret show --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --query value -o tsv > "$_key_file"
+    az keyvault secret show --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --query value -o tsv > "$_key_file" \
+      || { rm -f "$_key_file"; echo "error: reading $SESSION_SIGNING_SECRET_NAME from $vault_name failed." >&2; exit 1; }
+    echo "$SESSION_SIGNING_SECRET_NAME already in Key Vault $vault_name; reusing it."
   elif [ "$status" -eq 2 ]; then
     rm -f "$_key_file"; echo "error: cannot read $SESSION_SIGNING_SECRET_NAME; refusing overwrite." >&2; exit 1
   else
-    openssl genpkey -algorithm ED25519 -out "$_key_file" 2>/dev/null
-    az keyvault secret set --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --file "$_key_file" --encoding utf-8 -o none
+    python3 - "$_key_file" <<'PYEOF' || { rm -f "$_key_file"; echo "error: Ed25519 keygen failed; run deploy.sh from the project venv (cryptography is a project dep)." >&2; exit 1; }
+import sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, NoEncryption, PrivateFormat,
+)
+pem = Ed25519PrivateKey.generate().private_bytes(
+    Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+with open(sys.argv[1], "wb") as fh:
+    fh.write(pem)
+PYEOF
+    az keyvault secret set --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --file "$_key_file" --encoding utf-8 -o none \
+      || { rm -f "$_key_file"; echo "error: storing $SESSION_SIGNING_SECRET_NAME in $vault_name failed." >&2; exit 1; }
     echo "Stored $SESSION_SIGNING_SECRET_NAME in Key Vault $vault_name."
   fi
-  VARSITY_SESSION_PUBLIC_KEY="$(openssl pkey -in "$_key_file" -pubout 2>/dev/null)"
-  export VARSITY_SESSION_PUBLIC_KEY
+  VARSITY_SESSION_PUBLIC_KEY="$(python3 - "$_key_file" <<'PYEOF'
+import sys
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat, load_pem_private_key,
+)
+with open(sys.argv[1], "rb") as fh:
+    key = load_pem_private_key(fh.read(), password=None)
+sys.stdout.write(key.public_key().public_bytes(
+    Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode())
+PYEOF
+)" || { rm -f "$_key_file"; echo "error: deriving session public key failed; run deploy.sh from the project venv." >&2; exit 1; }
   rm -f "$_key_file"
+  [ -n "$VARSITY_SESSION_PUBLIC_KEY" ] \
+    || { echo "error: derived session public key is empty." >&2; exit 1; }
+  export VARSITY_SESSION_PUBLIC_KEY
 }
 
 # upsert_webhook <hook-id-or-empty> <url>: register/update the repo

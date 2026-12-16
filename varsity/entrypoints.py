@@ -727,6 +727,7 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
                 github=services.github,
                 workspace_factory=workspace_factory,
                 sandbox_factory=sandbox_factory,
+                discovery=env.get("VARSITY_TRANSPORT") == "http",
             )
         if env.get("VARSITY_TASK_MODE") == "reconcile":
             summary = await services.reconciler.reconcile_once()

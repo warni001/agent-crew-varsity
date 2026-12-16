@@ -59,7 +59,7 @@ Stay inside files_touched; if the plan is wrong, say so in the summary
 instead of silently expanding scope. Run relevant checks, but the
 pipeline reruns the suite itself: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
-Enumerate shell tools (command -v <name>, ls on PATH dirs) before assuming one is absent.
+Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
 {ponytail}"""
 
 _REVIEWER = """You are the reviewer. Judge the diff against the issue,

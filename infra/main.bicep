@@ -151,7 +151,7 @@ var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Va
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
 var queueSenderRoleId = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' // Storage Queue Data Message Sender
 var queueProcessorRoleId = '8a0f0c08-91a1-4084-bc3d-661d67233fed' // Storage Queue Data Message Processor
-var queueReaderRoleId = '19e7f393-937e-4f78-808e-94535e297925' // Storage Queue Data Reader (KEDA scaler)
+var queueReaderRoleId = '19e7f393-937e-4f77-808e-94535e297925' // Storage Queue Data Reader (KEDA scaler)
 
 // --- Observability -------------------------------------------------
 

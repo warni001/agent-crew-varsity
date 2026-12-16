@@ -88,7 +88,8 @@
 #      ensured secret. Best-effort: without gh or an FQDN it
 #      prints the manual steps instead of failing the deploy.
 #
-# Configuration is environment-only; the script sources no .env:
+# Configuration: .env (allowlisted non-secrets, parsed) < shell env;
+# defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
 #   VARSITY_ASTRA_CAPACITY, VARSITY_DAILY_CAP_GB,
@@ -133,6 +134,29 @@ pull_checkout() {
 }
 pull_checkout "$@"
 
+# Load properly populated .env (repo root) if present: allowlisted
+# non-secret keys only, parsed not sourced (no code execution),
+# shell env wins, bicepparam defaults are the fallback. Secrets
+# live in Key Vault only -- a secret-looking key in .env fails loud.
+load_dotenv() {
+  local _file="$REPO_ROOT/.env" _line _key _value
+  [ -f "$_file" ] || return 0
+  echo "Loading deploy values from .env (non-secrets; shell env wins)."
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in ''|'#'*) continue;; esac
+    _key="${_line%%=*}"; _value="${_line#*=}"
+    case "$_key" in
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT) ;;
+      *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
+    esac
+    _value="${_value%\"}"; _value="${_value#\"}"
+    if [ -z "$(printenv "$_key" 2>/dev/null)" ] && [ -n "$_value" ]; then
+      export "$_key=$_value"
+    fi
+  done < "$_file"
+}
+load_dotenv
+
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew-varsity}"
 LOCATION="${LOCATION:-westus3}"
 BASE_NAME="${BASE_NAME:-varsity}"
@@ -147,7 +171,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT; do
+for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -159,13 +183,19 @@ done
 for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
   _value="$(printenv "$_var" 2>/dev/null || true)"
   case "$_value" in
-    '') echo "warning: $_var not set; export it after creating/installing the GitHub App (docs/github-app-setup.md)." >&2 ;;
+    '') echo "note: $_var not set; bicepparam default (this repo App) applies." >&2 ;;
     *[!0-9]*) echo "error: $_var must be a positive numeric GitHub ID." >&2; exit 1 ;;
     *[!0]*) ;; # digits with a nonzero digit: positive
     *) echo "error: $_var must be a positive numeric GitHub ID." >&2; exit 1 ;;
   esac
 done
 unset _var _value
+export VARSITY_TASK_TRANSPORT="${VARSITY_TASK_TRANSPORT:-queue}"
+export VARSITY_TRANSPORT="${VARSITY_TRANSPORT:-http}"
+export BASE_NAME
+case "$VARSITY_TASK_TRANSPORT" in job|queue) ;; *) echo "error: VARSITY_TASK_TRANSPORT must be job or queue." >&2; exit 1;; esac
+case "$VARSITY_TRANSPORT" in mailbox|http) ;; *) echo "error: VARSITY_TRANSPORT must be mailbox or http." >&2; exit 1;; esac
+case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_AUTO_MERGE_ARMING must be on or off." >&2; exit 1;; esac
 
 # Both images are digest pins (<image>@sha256:<64 hex>); the
 # sandbox contract is enforced again by
@@ -655,10 +685,9 @@ echo "     only to pin a specific build. Never deploy :latest:"
 echo "     an unchanged string mints no new revision."
 echo "     The GHCR packages must be public — no registry"
 echo "     credentials are wired, by design."
-echo "  4. GitHub identity is the App, not a static token: keep"
-echo "     VARSITY_GITHUB_APP_ID / VARSITY_GITHUB_INSTALLATION_ID"
-echo "     exported on every run (docs/github-app-setup.md); the"
-echo "     PEM lives in Key Vault as $GITHUB_APP_PEM_SECRET_NAME."
+echo "  4. Deploy values: .env (see .env.example) or shell env;"
+echo "     defaults fallback. Secrets Key Vault only; PEM as"
+echo "     $GITHUB_APP_PEM_SECRET_NAME."
 echo "  5. Teardown is manual and enumerated, on the owner's word"
 echo "     only — this script never deletes anything."
 

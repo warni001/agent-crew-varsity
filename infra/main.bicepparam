@@ -5,7 +5,7 @@
 
 using './main.bicep'
 
-param baseName = 'varsity'
+param baseName = readEnvironmentVariable('BASE_NAME', 'varsity')
 
 // OWNER NUMBER: region. Default westus3 mirrors agent-crew, where
 // the model catalog was verified. deploy.sh exports
@@ -70,6 +70,6 @@ param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'of
 param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '2026-12-26T20:08:36Z')
 
-param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'job')
-param sandboxTransport = readEnvironmentVariable('VARSITY_TRANSPORT', 'mailbox')
+param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
+param sandboxTransport = readEnvironmentVariable('VARSITY_TRANSPORT', 'http')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')

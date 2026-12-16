@@ -62,9 +62,12 @@ from varsity.sandbox_worker import (
     MailboxServer,
     main as sandbox_worker_main,
     SandboxWorker,
+    export_tree_archive,
     extract_tree_archive,
     git_config_has_credentials,
+    is_archive_excluded_path,
     make_checkout_archive,
+    remove_stray_env_files,
     shell_env,
     tree_fingerprint,
 )
@@ -262,6 +265,55 @@ def test_tree_fingerprint_measures_materialized_tree(
     clean = tmp_path / "clean"
     extract_tree_archive(make_checkout_archive(checkout), clean)
     assert tree_fingerprint(checkout) == tree_fingerprint(clean)
+
+
+def test_env_example_travels_but_other_env_files_do_not(
+    checkout: Path, tmp_path: Path
+) -> None:
+    # Issue #75: this repo tracks a non-secret .env.example. It
+    # must travel checkout -> sandbox -> export and be included
+    # in the fingerprint on both sides, or the tested-tree gate
+    # can never pass. Every other .env* name stays excluded.
+    for path in [".env.example", "src/.env.example"]:
+        assert not is_archive_excluded_path(path), path
+    for path in [
+        ".env",
+        ".env.local",
+        "src/.env.production",
+        "secrets/.env.example",
+        ".env.example/secret.txt",
+        ".env.local/.env.example",
+    ]:
+        assert is_archive_excluded_path(path), path
+    (checkout / ".env.example").write_text("KEY=placeholder\n")
+    (checkout / "src" / ".env.example").write_text("OTHER=placeholder\n")
+    (checkout / ".env.local").write_text("SECRET=<redacted>\n")
+    (checkout / ".env").unlink()
+    dest = tmp_path / "delivered"
+    extract_tree_archive(make_checkout_archive(checkout), dest)
+    assert (dest / ".env.example").read_text() == "KEY=placeholder\n"
+    assert (dest / "src" / ".env.example").read_text() == "OTHER=placeholder\n"
+    assert not (dest / ".env.local").exists()
+    # The gate comparison itself: with no secret file in the
+    # candidate, candidate == materialized despite .env.example.
+    (checkout / ".env.local").unlink()
+    assert tree_fingerprint(checkout) == tree_fingerprint(dest)
+    # Stray cleanup keeps the template, removes planted secrets,
+    # and leaves the fingerprint where the gate measured it.
+    (dest / ".env").write_text("SECRET=<redacted>\n")
+    (dest / ".env.local").write_text("SECRET=<redacted>\n")
+    remove_stray_env_files(dest)
+    assert (dest / ".env.example").exists()
+    assert not (dest / ".env").exists()
+    assert not (dest / ".env.local").exists()
+    assert tree_fingerprint(checkout) == tree_fingerprint(dest)
+    # Export carries it back (importer rejects changes/deletion);
+    # a builder-planted .env still never travels back.
+    (dest / ".env").write_text("SECRET=<redacted>\n")
+    exported = tmp_path / "exported"
+    extract_tree_archive(export_tree_archive(dest), exported)
+    assert (exported / ".env.example").read_text() == "KEY=placeholder\n"
+    assert not (exported / ".env").exists()
 
 
 def test_extract_refuses_escaping_member(tmp_path: Path) -> None:

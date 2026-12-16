@@ -63,6 +63,7 @@ from varsity.sandbox_worker import (
     extract_tree_archive,
     git_config_has_credentials,
     is_archive_excluded_path,
+    remove_stray_env_files,
     _is_secret_filename,
 )
 
@@ -221,8 +222,7 @@ def create_sandbox_app(
                 for config in workspace.glob(".git/**/config"):
                     if config.is_file() and git_config_has_credentials(config.read_text()):
                         raise ValueError("checkout git config carries credentials")
-                for stray in workspace.glob(".env*"):
-                    stray.unlink()
+                remove_stray_env_files(workspace)
                 for path in workspace.rglob("*"):
                     if path.is_file() and _is_secret_filename(path.relative_to(workspace).parts):
                         path.unlink()

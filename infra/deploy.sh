@@ -139,6 +139,7 @@ BASE_NAME="${BASE_NAME:-varsity}"
 GITHUB_REPO="warni001/agent-crew-varsity"
 WEBHOOK_SECRET_NAME="github-webhook-secret"
 GITHUB_APP_PEM_SECRET_NAME="github-app-private-key"
+SESSION_SIGNING_SECRET_NAME="session-signing-key"
 export VARSITY_LOCATION="$LOCATION"
 
 cd "$(dirname "$0")"
@@ -440,6 +441,28 @@ ensure_github_app_pem() {
   fi
 }
 
+
+# Ed25519 session-signing keypair: private in Key Vault (task only),
+# public exported for bicep sandbox config. Private never printed/argv.
+ensure_session_signing() {
+  local vault_name="$1" status=0 _key_file
+  ensure_deployer_vault_access "$vault_name"
+  vault_secret_exists "$vault_name" "$SESSION_SIGNING_SECRET_NAME" || status=$?
+  _key_file="$(mktemp)"; chmod 600 "$_key_file"
+  if [ "$status" -eq 0 ]; then
+    az keyvault secret show --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --query value -o tsv > "$_key_file"
+  elif [ "$status" -eq 2 ]; then
+    rm -f "$_key_file"; echo "error: cannot read $SESSION_SIGNING_SECRET_NAME; refusing overwrite." >&2; exit 1
+  else
+    openssl genpkey -algorithm ED25519 -out "$_key_file" 2>/dev/null
+    az keyvault secret set --vault-name "$vault_name" --name "$SESSION_SIGNING_SECRET_NAME" --file "$_key_file" --encoding utf-8 -o none
+    echo "Stored $SESSION_SIGNING_SECRET_NAME in Key Vault $vault_name."
+  fi
+  VARSITY_SESSION_PUBLIC_KEY="$(openssl pkey -in "$_key_file" -pubout 2>/dev/null)"
+  export VARSITY_SESSION_PUBLIC_KEY
+  rm -f "$_key_file"
+}
+
 # upsert_webhook <hook-id-or-empty> <url>: register/update the repo
 # webhook with the secret in the JSON body on stdin (gh api --input -,
 # per `gh api --help`), never in argv. python3 builds the JSON from
@@ -477,6 +500,7 @@ PRE_DEPLOY_VAULT="$(az keyvault list --resource-group "$RESOURCE_GROUP" --query 
 if [ -n "$PRE_DEPLOY_VAULT" ]; then
   ensure_webhook_secret "$PRE_DEPLOY_VAULT"
   ensure_github_app_pem "$PRE_DEPLOY_VAULT"
+  ensure_session_signing "$PRE_DEPLOY_VAULT"
 else
   echo "warning: no Key Vault in $RESOURCE_GROUP yet — first bootstrap. The deployment below creates the vault but will fail on the missing secret references; this script then ensures the secrets, and a re-run of deploy.sh lands clean." >&2
 fi
@@ -533,6 +557,7 @@ fi
 # re-run after first bootstrap).
 ensure_webhook_secret "$KEY_VAULT_NAME"
 ensure_github_app_pem "$KEY_VAULT_NAME"
+ensure_session_signing "$KEY_VAULT_NAME"
 
 # Register/update the webhook (issues events only) against the
 # receiver FQDN. Best-effort: warn + manual steps, never fail

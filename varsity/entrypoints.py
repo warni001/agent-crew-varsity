@@ -578,6 +578,9 @@ def _factories(
             status_checker=lambda execution_id: services.arm.execution_status(
                 env["VARSITY_SANDBOX_JOB_NAME"], execution_id
             ),
+            transport=env.get("VARSITY_TRANSPORT") or "mailbox",
+            sandbox_app_url=env.get("VARSITY_SANDBOX_APP_URL") or "",
+            session_signing_key=env.get("VARSITY_SESSION_SIGNING_KEY") or "",
         ),
     )
 
@@ -766,6 +769,13 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if env.get("VARSITY_SANDBOX_MODE") == "app":
+        if not env.get("VARSITY_SESSION_PUBLIC_KEY", "").strip():
+            print("varsity sandbox: missing VARSITY_SESSION_PUBLIC_KEY", file=sys.stderr)
+            return 2
+        from varsity.sandbox_http import main as http_main
+        http_main(env)
+        return 0
     missing = [
         name
         for name in (

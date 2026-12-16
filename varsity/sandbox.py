@@ -702,7 +702,7 @@ class SandboxLaunchError(WorkspaceUnavailableError):
 @dataclass(frozen=True, kw_only=True)
 class SandboxLaunch:
     backend: RemoteSandboxBackend
-    spec: SandboxSpec
+    spec: SandboxSpec | None
     execution_id: str
 
 

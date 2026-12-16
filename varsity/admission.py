@@ -1119,6 +1119,7 @@ async def run_admission(
     execution_id: str | None,
     sandbox_job_name: str | None = None,
     now: Callable[[], datetime] | None = None,
+    on_claim: Callable[[str], None] | None = None,
     cancel_poll_seconds: float = _CANCELLATION_POLL_SECONDS,
 ) -> TaskRunResult:
     """Claim, run, settle, clean up. One admission, end to end.
@@ -1128,6 +1129,9 @@ async def run_admission(
     (and cannot both spend). A claimed RUNNING admission is never
     taken over, however stale: expiry without an outcome is the
     settlement sweep's operator hold, not a replay (issue #81).
+    ``on_claim`` fires synchronously with the exact claim ID the
+    moment the CAS lands, so the queue consumer's SIGTERM path can
+    journal a stall for this runner's claim only (issue #80).
     """
     clock = now or (lambda: datetime.now(UTC))
     admission = await context.journal.get_admission(context.admission_id)
@@ -1197,6 +1201,8 @@ async def run_admission(
             admission_id=admission.admission_id,
         )
     context.admission = claimed
+    if on_claim is not None and claimed.claim_id is not None:
+        on_claim(claimed.claim_id)
     code = 1
     disposition = "failed"
     cancelled_by_fence = False
@@ -1305,20 +1311,38 @@ async def _cleanup(
             _LOG.exception("could not revoke installation token; expiry is the bound")
 
 
-async def journal_stall(context: AdmissionContext, reason: str) -> bool:
-    """Best-effort stall outcome for an in-flight admission.
+async def journal_stall(
+    context: AdmissionContext, reason: str, *, claim_id: str
+) -> bool:
+    """Best-effort stall outcome for this runner's exact claim.
 
-    SIGTERM path of the scale-to-zero task app (design section 4):
-    journal the stall and settle if no outcome exists yet, so the
-    hold tag lands instead of the admission dangling RUNNING until
-    claim staleness. Returns False when an outcome already exists
-    (the pipeline beat the signal); a racing different outcome
-    raises from record_outcome and the caller logs it -- best
-    effort means never masking the shutdown.
+    SIGTERM path of the scale-to-zero task app (design section 4),
+    called only after the runner is cancelled and awaited (issue
+    #80): journal the stall and settle if no outcome exists yet,
+    so the hold tag lands instead of the admission dangling
+    RUNNING until claim staleness. The outcome write is
+    conditional on the fresh row still being RUNNING under exactly
+    ``claim_id`` -- a duplicate delivery or rollover runner's
+    admission is never settled by this path. Returns False when
+    an outcome already exists (the pipeline beat the signal) or
+    the claim check fails; never raises for either.
     """
     if await context.journal.get_outcome(context.admission_id) is not None:
         return False
-    await context.settlement.record_and_settle(
-        _stalled_outcome(context.admission, reason)
-    )
+    try:
+        await context.settlement.record_and_settle(
+            _stalled_outcome(context.admission, reason),
+            admission_condition=lambda current: (
+                current.status is AdmissionStatus.RUNNING
+                and current.claim_id == claim_id
+            ),
+        )
+    except JournalConflictError:
+        # Claim moved, status moved, or a racing different outcome
+        # landed first: not ours to settle.
+        _LOG.warning(
+            "stall journal skipped for %s: claim/status no longer ours",
+            context.admission_id,
+        )
+        return False
     return True

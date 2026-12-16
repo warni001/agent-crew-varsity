@@ -187,9 +187,14 @@ class SettlementService:
         self._now = now or (lambda: datetime.now(UTC))
 
     async def record_and_settle(
-        self, outcome: Mapping[str, Any]
+        self,
+        outcome: Mapping[str, Any],
+        *,
+        admission_condition: Callable[[AdmissionRecord], bool] | None = None,
     ) -> SettlementResult:
-        record = await self._journal.record_outcome(outcome)
+        record = await self._journal.record_outcome(
+            outcome, admission_condition=admission_condition
+        )
         return await self.settle(record)
 
     async def settle(self, record: SettlementRecord) -> SettlementResult:

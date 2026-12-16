@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -105,9 +106,11 @@ class AzureAdmissionQueue:
     ``queue_url`` is the full queue URL
     (``https://<account>.queue.core.windows.net/varsity-admissions``),
     wired by infra as ``VARSITY_ADMISSION_QUEUE_URL``. Scaler and
-    data-plane RBAC are the infra slice; this client only needs
-    Storage Queue Data Message Processor (task) / Message Sender
-    (receiver) on that queue.
+    data-plane RBAC are the infra slice; the task identity needs
+    Storage Queue Data Contributor on that queue (its messages/write
+    dataAction is what ``update_message`` visibility renewal
+    requires, issue #76) plus Message Sender, and the receiver
+    needs Message Sender.
     """
 
     def __init__(self, queue_url: str, *, client: Any | None = None) -> None:
@@ -267,10 +270,23 @@ def wipe_and_verify(roots: Sequence[Path]) -> bool:
     return True
 
 
-# (admission_id, generation, message_id) -> run_admission disposition
-RunOne = Callable[[str, str, str], Awaitable[str]]
-# Best-effort stall journal for the in-flight admission on SIGTERM.
-JournalStall = Callable[[str], Awaitable[None]]
+# (admission_id, generation, message_id, on_claim) -> disposition.
+# on_claim is called synchronously with the exact claim ID the
+# moment run_admission's CAS claim lands (issue #80), so the
+# SIGTERM path can journal a stall for this runner's claim only --
+# never another runner's admission on duplicate delivery/rollover.
+RunOne = Callable[[str, str, str, Callable[[str], None]], Awaitable[str]]
+# Best-effort stall journal for the in-flight admission on SIGTERM,
+# conditional on the exact claim ID + RUNNING (issue #80).
+JournalStall = Callable[[str, str], Awaitable[None]]
+
+# SIGTERM budget for cancel + stall journal (issue #80).
+# shortcut: the platform terminationGracePeriodSeconds default/max
+# are unverified (docs/scale-to-zero-apps-design.md section 13), so
+# this is an internal best-effort bound, not a platform number;
+# upgrade to a value derived from the verified grace once the
+# spike in section 13 lands.
+STOP_GRACE_SECONDS = 20.0
 
 
 class TaskQueueConsumer:
@@ -292,6 +308,7 @@ class TaskQueueConsumer:
         journal_stall: JournalStall | None = None,
         poll_interval: float = POLL_INTERVAL_SECONDS,
         renewal_interval: float = RENEWAL_INTERVAL_SECONDS,
+        stop_grace_seconds: float = STOP_GRACE_SECONDS,
     ) -> None:
         self._queue = queue
         self._run_one = run_one
@@ -299,11 +316,13 @@ class TaskQueueConsumer:
         self._journal_stall = journal_stall
         self._poll_interval = poll_interval
         self._renewal_interval = renewal_interval
+        self._stop_grace_seconds = stop_grace_seconds
         self._stopping = asyncio.Event()
 
     def request_stop(self) -> None:
-        """SIGTERM: stop dequeuing; in-flight handling journals a
-        stall best-effort and exits (design sections 4, 9)."""
+        """SIGTERM: stop dequeuing; in-flight handling cancels the
+        runner, journals a claim-conditional stall best-effort
+        within the stop grace, and exits (design sections 4, 9)."""
         self._stopping.set()
 
     async def run_forever(self) -> None:
@@ -346,10 +365,11 @@ class TaskQueueConsumer:
             )
             return
         renewal = asyncio.create_task(self._renew_forever(message))
+        claim: list[str] = []
 
         async def run_coro() -> str:
             return await self._run_one(
-                admission_id, generation, message.message_id
+                admission_id, generation, message.message_id, claim.append
             )
 
         run: asyncio.Task[str] = asyncio.create_task(run_coro())
@@ -359,23 +379,59 @@ class TaskQueueConsumer:
                 {run, stop_wait}, return_when=asyncio.FIRST_COMPLETED
             )
             if run not in done:
-                # SIGTERM mid-run: journal a stall if we can, then
-                # cancel. The message is NOT deleted -- if the
-                # stall journal failed, redelivery + claim staleness
+                # SIGTERM mid-run (issue #80): cancel and await the
+                # runner FIRST -- journaling a stall while the
+                # pipeline still works settles an admission that may
+                # yet spend or arm -- then journal conditional on
+                # this runner's exact claim. The whole sequence is
+                # bounded to the stop grace; past it the platform
+                # kill is imminent and redelivery + claim staleness
                 # is the recovery grammar, same as a hard job death.
+                # The message is NOT deleted.
                 _LOG.warning(
-                    "stop requested during admission %s; journaling stall",
+                    "stop requested during admission %s; cancelling runner",
                     admission_id,
                 )
-                if self._journal_stall is not None:
+                deadline = time.monotonic() + self._stop_grace_seconds
+                run.cancel()
+                # Half the grace for cancellation, half reserved
+                # for the journal: a cancellation-ignoring runner
+                # must not starve the stall record.
+                done, _ = await asyncio.wait(
+                    {run}, timeout=self._stop_grace_seconds / 2
+                )
+                if run not in done:
+                    _LOG.error(
+                        "admission %s runner ignored cancellation past "
+                        "the stop grace; journaling best-effort",
+                        admission_id,
+                    )
+                else:
+                    # Retrieve cancellation/exception; the stall
+                    # journal below is the record, not the raise.
+                    await asyncio.gather(run, return_exceptions=True)
+                if self._journal_stall is not None and claim:
                     try:
-                        await self._journal_stall(admission_id)
+                        await asyncio.wait_for(
+                            self._journal_stall(admission_id, claim[-1]),
+                            timeout=max(0.0, deadline - time.monotonic()),
+                        )
                     except Exception:
                         _LOG.exception(
                             "stall journal failed for %s", admission_id
                         )
-                run.cancel()
-                await asyncio.gather(run, return_exceptions=True)
+                elif self._journal_stall is not None:
+                    # No claim landed (pre-claim stop, or the claim
+                    # CAS committed as cancellation landed): there
+                    # is no claim of ours to settle, and journaling
+                    # by admission ID alone could settle another
+                    # runner's admission. Leave it to redelivery +
+                    # claim staleness.
+                    _LOG.warning(
+                        "admission %s stopped before claim; "
+                        "no stall journaled",
+                        admission_id,
+                    )
                 return
             try:
                 disposition = run.result()
@@ -392,6 +448,15 @@ class TaskQueueConsumer:
                 return
             _LOG.info("admission %s: %s", admission_id, disposition)
             if disposition in _DELETE_DISPOSITIONS:
+                # Stop and await renewal BEFORE deleting (issue
+                # #86): a concurrent update_message rotates the pop
+                # receipt, and deleting with the stale receipt
+                # leaves a settled message to redeliver. Awaiting
+                # the renewal task retains the latest receipt --
+                # an in-flight renewal is shielded to completion
+                # in _renew_forever, never cancelled mid-update.
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
                 await self._delete_quietly(message)
             else:
                 _LOG.warning(
@@ -403,16 +468,37 @@ class TaskQueueConsumer:
             stop_wait.cancel()
             renewal.cancel()
             await asyncio.gather(stop_wait, renewal, return_exceptions=True)
-            # Wipe again after work ends (design 6); failure is loud
-            # and the next admission's pre-wipe refuses on residue.
-            if not await asyncio.to_thread(wipe_and_verify, self._wipe_roots):
+            if not run.done():
+                # Runner outlived the stop grace: wiping under a
+                # live pipeline corrupts its checkout. The process
+                # is exiting; the next admission's pre-wipe on a
+                # fresh replica refuses on residue.
+                _LOG.error(
+                    "post-run wipe skipped for %s: runner still live",
+                    admission_id,
+                )
+            elif not await asyncio.to_thread(
+                wipe_and_verify, self._wipe_roots
+            ):
+                # Wipe again after work ends (design 6); failure is
+                # loud and the next admission's pre-wipe refuses.
                 _LOG.error("post-run wipe-verify failed for %s", admission_id)
 
     async def _renew_forever(self, message: QueueMessage) -> None:
         while True:
             await asyncio.sleep(self._renewal_interval)
+            renewing: asyncio.Task[None] = asyncio.ensure_future(
+                self._queue.renew(message)
+            )
             try:
-                await self._queue.renew(message)
+                await asyncio.shield(renewing)
+            except asyncio.CancelledError:
+                # Stop requested mid-renewal (issue #86): let the
+                # in-flight update_message finish so the rotated
+                # pop receipt lands on ``message`` before anyone
+                # deletes with it, then honour the cancellation.
+                await asyncio.gather(renewing, return_exceptions=True)
+                raise
             except Exception:
                 # Logged loud, loop continues: if renewal is truly
                 # dead the message reappears, a second runner may

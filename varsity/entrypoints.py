@@ -827,6 +827,7 @@ async def _run_queued_admission(
     admission_id: str,
     generation: str,
     message_id: str,
+    on_claim: Callable[[str], None],
 ) -> str:
     """Run one dequeued admission through the existing seam.
 
@@ -866,6 +867,7 @@ async def _run_queued_admission(
             start_attempt=admission.start_attempt,
             execution_id=f"queue:{message_id}",
             sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
+            on_claim=on_claim,
         )
         return result.disposition
     finally:
@@ -873,9 +875,14 @@ async def _run_queued_admission(
 
 
 async def _journal_stall_from_env(
-    env: Mapping[str, str], admission_id: str
+    env: Mapping[str, str], admission_id: str, claim_id: str
 ) -> None:
-    """SIGTERM best effort: stall-journal the in-flight admission."""
+    """SIGTERM best effort: stall-journal this runner's exact claim.
+
+    Called by the consumer only after the runner is cancelled and
+    awaited; ``journal_stall`` re-checks RUNNING + exact claim ID
+    atomically with the outcome write (issue #80).
+    """
     services = _build_services(env)
     try:
         admission = await services.journal.get_admission(admission_id)
@@ -889,7 +896,9 @@ async def _journal_stall_from_env(
             arm=None,
         )
         await journal_stall(
-            context, "task app SIGTERM (scale-in/rollover) mid-run"
+            context,
+            "task app SIGTERM (scale-in/rollover) mid-run",
+            claim_id=claim_id,
         )
     finally:
         await services.close()
@@ -899,8 +908,10 @@ async def _task_app_from_env(env: Mapping[str, str]) -> int:
     queue = AzureAdmissionQueue(env["VARSITY_ADMISSION_QUEUE_URL"])
     consumer = TaskQueueConsumer(
         queue,
-        lambda admission_id, generation, message_id: _run_queued_admission(
-            env, admission_id, generation, message_id
+        lambda admission_id, generation, message_id, on_claim: (
+            _run_queued_admission(
+                env, admission_id, generation, message_id, on_claim
+            )
         ),
         # Design section 6 wipe roots: the workspace area and $HOME.
         # The pipeline clones under VARSITY_WORKSPACE_PARENT, which
@@ -910,8 +921,8 @@ async def _task_app_from_env(env: Mapping[str, str]) -> int:
             Path("/workspace"),
             Path(env.get("HOME") or "/home/varsity"),
         ],
-        journal_stall=lambda admission_id: _journal_stall_from_env(
-            env, admission_id
+        journal_stall=lambda admission_id, claim_id: (
+            _journal_stall_from_env(env, admission_id, claim_id)
         ),
     )
     port = int(env.get("VARSITY_TASK_APP_PORT") or "8080")

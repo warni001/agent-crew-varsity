@@ -39,3 +39,10 @@ async def test_async_azure_clients_construct(
         "https://dummy.blob.core.windows.net", DefaultAzureCredential()
     )
     await blob_client.close()
+
+    from varsity.task_queue import AzureAdmissionQueue
+
+    queue = AzureAdmissionQueue(
+        "https://dummy.queue.core.windows.net/varsity-admissions"
+    )
+    await queue.close()

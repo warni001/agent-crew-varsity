@@ -687,10 +687,8 @@ def test_protected_paths_at_any_depth() -> None:
         ".env",
         "sub/.env",
         "sub/.env.local",
-        # .env.example travels (issue #75) but stays protected:
-        # plan/commit/import may never change it.
-        ".env.example",
-        "sub/.env.example",
+        ".env.example/.env",
+        "secrets/.env.example",
         ".git/config",
         "sub/.git/config",
         "a/secrets/key.txt",
@@ -705,7 +703,15 @@ def test_protected_paths_at_any_depth() -> None:
         "sub/.secrets/token",
     ]:
         assert is_protected_path(path), path
-    for path in ["varsity/pipeline.py", "docs/env.md", "src/environment.py"]:
+    for path in [
+        "varsity/pipeline.py",
+        "docs/env.md",
+        "src/environment.py",
+        # .env.example is config, not secret (issue #75, owner
+        # directive Dec 16): plan/commit/import may change it.
+        ".env.example",
+        "sub/.env.example",
+    ]:
         assert not is_protected_path(path), path
 
 
@@ -790,38 +796,35 @@ async def test_apply_export_rejects_deleted_workflow(tmp_path: Path) -> None:
     assert (workspace.root / ".github" / "workflows" / "ci.yml").exists()
 
 
-async def test_apply_export_rejects_changed_env_example(
+async def test_apply_export_accepts_changed_env_example(
     tmp_path: Path,
 ) -> None:
-    # Issue #75: .env.example travels, so a builder change is
-    # visible to the importer and refused before any mutation.
+    # .env.example is config, not secret: a builder change imports
+    # like any config file.
     workspace, builder = _git_checkout(tmp_path)
-    (builder / ".env.example").write_text("KEY=pwned\n")
+    (builder / ".env.example").write_text("KEY=changed\n")
     (builder / "src" / "app.py").write_text("print('changed')\n")
-    with pytest.raises(PipelineStall, match="protected"):
-        await workspace.apply_export(export_tree_archive(builder))
-    assert (workspace.root / "src" / "app.py").read_text() == "print('hi')\n"
-    assert (workspace.root / ".env.example").read_text() == "KEY=placeholder\n"
+    await workspace.apply_export(export_tree_archive(builder))
+    assert (workspace.root / "src" / "app.py").read_text() == "print('changed')\n"
+    assert (workspace.root / ".env.example").read_text() == "KEY=changed\n"
 
 
-async def test_apply_export_rejects_deleted_env_example(
+async def test_apply_export_accepts_deleted_env_example(
     tmp_path: Path,
 ) -> None:
     workspace, builder = _git_checkout(tmp_path)
     (builder / ".env.example").unlink()
-    with pytest.raises(PipelineStall, match="protected"):
-        await workspace.apply_export(export_tree_archive(builder))
-    assert (workspace.root / ".env.example").exists()
+    await workspace.apply_export(export_tree_archive(builder))
+    assert not (workspace.root / ".env.example").exists()
 
 
-async def test_apply_export_rejects_created_env_example(
+async def test_apply_export_accepts_created_env_example(
     tmp_path: Path,
 ) -> None:
     workspace, builder = _git_checkout(tmp_path)
-    (builder / "src" / ".env.example").write_text("KEY=planted\n")
-    with pytest.raises(PipelineStall, match="protected"):
-        await workspace.apply_export(export_tree_archive(builder))
-    assert not (workspace.root / "src" / ".env.example").exists()
+    (builder / "src" / ".env.example").write_text("KEY=new\n")
+    await workspace.apply_export(export_tree_archive(builder))
+    assert (workspace.root / "src" / ".env.example").read_text() == "KEY=new\n"
 
 
 def test_admission_refuses_base_or_protected_task_branch() -> None:

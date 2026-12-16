@@ -637,7 +637,16 @@ class RemoteSandboxSession:
             except Exception as exc:
                 log_failure("sandbox_stop", exc)
         if self._transport_close is not None:
-            await self._transport_close()
+            try:
+                await self._transport_close()
+            except Exception as exc:
+                # Transport close now raises on a failed session
+                # DELETE (issue #85); log it loud like a stopper
+                # failure, but never mask the caller's outcome or
+                # skip mailbox deletion. The unreleased sandbox
+                # session expires and is cleaned up on next create
+                # (issue #79).
+                log_failure("sandbox_transport_close", exc)
         if self._mailbox is not None:
             await self._mailbox.delete()
 

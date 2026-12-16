@@ -155,6 +155,16 @@ var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cogn
 var queueSenderRoleId = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' // Storage Queue Data Message Sender
 var queueProcessorRoleId = '8a0f0c08-91a1-4084-bc3d-661d67233fed' // Storage Queue Data Message Processor
 var queueReaderRoleId = '19e7f393-937e-4f77-808e-94535e297925' // Storage Queue Data Reader (KEDA scaler)
+// Storage Queue Data Contributor: messages read/write/delete/process.
+// The write dataAction is what update_message (visibility renewal)
+// requires (issue #76); Processor+Reader lacked it, so renewal died
+// at the first 600s visibility expiry. Contributor supersets both
+// Processor (read/process) and Reader (read, KEDA scaler); Sender
+// (messages/add) is not in Contributor and stays. GUID verified
+// live from `az role definition list` and script-copied, never typed.
+// shortcut: Processor/Reader assignments kept until Contributor is
+// proven live on a deploy; remove the redundant pair after that.
+var queueContributorRoleId = '974c5e8b-45b9-4653-ba55-5f855dd0fb88' // Storage Queue Data Contributor
 
 // --- Observability -------------------------------------------------
 
@@ -1263,11 +1273,11 @@ resource receiverQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022
     principalType: 'ServicePrincipal'
   }
 }
-resource taskQueueProcessorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(admissionQueue.id, taskIdentity.id, queueProcessorRoleId)
+resource taskQueueContributorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueContributorRoleId)
   scope: admissionQueue
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueProcessorRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueContributorRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -1277,6 +1287,15 @@ resource taskQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022-04-
   scope: admissionQueue
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueSenderRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskQueueProcessorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueProcessorRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueProcessorRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }

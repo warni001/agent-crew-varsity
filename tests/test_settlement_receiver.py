@@ -18,6 +18,7 @@ from varsity.admission import (
     ArmJobClient,
     ReceiverService,
     Reconciler,
+    journal_stall,
     run_admission,
 )
 from varsity.control import (
@@ -461,6 +462,71 @@ async def test_run_admission_settles_and_cleans_up() -> None:
     assert settled is not None
     assert settled.status is AdmissionStatus.SETTLED
     assert settled.claim_id is not None
+
+
+async def test_journal_stall_requires_exact_claim_and_running() -> None:
+    # Issue #80: the SIGTERM stall journal settles only this
+    # runner's exact claim while RUNNING -- a wrong claim (another
+    # runner on duplicate delivery/rollover) or a moved status
+    # journals nothing.
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1",
+        status=AdmissionStatus.RUNNING,
+        start_attempt="attempt-1",
+        claim_id="claim-ours",
+    )
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    assert not await journal_stall(context, "SIGTERM", claim_id="claim-theirs")
+    assert await rig.journal.get_outcome("adm-1") is None
+    assert "stalled" not in rig.github.labels
+
+    assert await journal_stall(context, "SIGTERM", claim_id="claim-ours")
+    outcome = await rig.journal.get_outcome("adm-1")
+    assert outcome is not None
+    assert outcome.outcome["status"] == "stalled"
+    assert "stalled" in rig.github.labels
+    # Outcome already journaled: a repeat is a no-op, not an error.
+    assert not await journal_stall(context, "SIGTERM", claim_id="claim-ours")
+
+
+async def test_run_admission_reports_claim_via_on_claim() -> None:
+    # Issue #80 minimal admission API: on_claim fires with the
+    # exact CAS claim ID before the pipeline runs.
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+    claims: list[str] = []
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        assert claims == [record.claim_id]
+        return _outcome()
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    result = await run_admission(
+        context,
+        pipeline,
+        start_attempt="attempt-1",
+        execution_id="exec-1",
+        on_claim=claims.append,
+    )
+    assert result.disposition == "settled"
+    assert len(claims) == 1 and claims[0]
 
 
 async def test_every_pipeline_status_settles_by_its_own_effects() -> None:

@@ -144,7 +144,7 @@ async def test_consumer_wipes_runs_and_deletes_after_settle(
     queue = FakeQueue(messages=[_message()])
     seen: list[tuple[str, str, str]] = []
 
-    async def run_one(admission_id: str, generation: str, message_id: str) -> str:
+    async def run_one(admission_id: str, generation: str, message_id: str, on_claim: object) -> str:
         seen.append((admission_id, generation, message_id))
         assert list(root.iterdir()) == []  # pre-wipe verified
         (root / "checkout").mkdir()
@@ -178,7 +178,7 @@ async def test_consumer_delete_dispositions(
 ) -> None:
     queue = FakeQueue(messages=[_message()])
 
-    async def run_one(*_: str) -> str:
+    async def run_one(*_: object) -> str:
         return disposition
 
     consumer = _consumer(queue, run_one, tmp_path)
@@ -208,7 +208,7 @@ async def test_malformed_message_deleted_never_run(
     )
     runs = 0
 
-    async def run_one(*_: str) -> str:
+    async def run_one(*_: object) -> str:
         nonlocal runs
         runs += 1
         return "settled"
@@ -228,7 +228,7 @@ async def test_wipe_failure_refuses_and_leaves_message(tmp_path: Path) -> None:
     queue = FakeQueue(messages=[_message()])
     runs = 0
 
-    async def run_one(*_: str) -> str:
+    async def run_one(*_: object) -> str:
         nonlocal runs
         runs += 1
         return "settled"
@@ -252,7 +252,7 @@ async def test_renewal_rotates_receipt_and_one_at_a_time(
     max_active = 0
     order: list[str] = []
 
-    async def run_one(admission_id: str, *_: str) -> str:
+    async def run_one(admission_id: str, *_: object) -> str:
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -273,28 +273,158 @@ async def test_renewal_rotates_receipt_and_one_at_a_time(
     assert all(receipt != "receipt-0" for _, receipt in queue.deleted)
 
 
-async def test_stop_mid_run_journals_stall_and_leaves_message(
+async def test_stop_mid_run_cancels_before_claim_journal(
     tmp_path: Path,
 ) -> None:
+    # Issue #80: cancel+await the runner first, then journal
+    # conditional on this runner's exact claim -- never journal a
+    # stall while the pipeline still works.
     queue = FakeQueue(messages=[_message()])
-    stalls: list[str] = []
+    order: list[str] = []
     started = asyncio.Event()
 
-    async def run_one(*_: str) -> str:
+    async def run_one(
+        admission_id: str,
+        generation: str,
+        message_id: str,
+        on_claim: object,
+    ) -> str:
+        assert callable(on_claim)
+        on_claim("claim-1")
         started.set()
-        await asyncio.sleep(60)
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            order.append("cancelled")
+            raise
         return "settled"
 
-    async def journal_stall(admission_id: str) -> None:
-        stalls.append(admission_id)
+    async def journal_stall(admission_id: str, claim_id: str) -> None:
+        order.append(f"journal:{admission_id}:{claim_id}")
 
     consumer = _consumer(queue, run_one, tmp_path, journal_stall=journal_stall)
     task = asyncio.create_task(consumer.run_forever())
     await asyncio.wait_for(started.wait(), 1)
     consumer.request_stop()
     await asyncio.wait_for(task, 1)
-    assert stalls == ["adm-1"]
+    assert order == ["cancelled", "journal:adm-1:claim-1"]
     assert queue.deleted == []
+
+
+async def test_stop_before_claim_journals_nothing(tmp_path: Path) -> None:
+    # Issue #80: no claim of ours landed, so there is nothing this
+    # runner may settle; journaling by admission ID alone could
+    # settle another runner's admission.
+    queue = FakeQueue(messages=[_message()])
+    stalls: list[tuple[str, str]] = []
+    started = asyncio.Event()
+
+    async def run_one(*_: object) -> str:
+        started.set()
+        await asyncio.sleep(60)
+        return "settled"
+
+    async def journal_stall(admission_id: str, claim_id: str) -> None:
+        stalls.append((admission_id, claim_id))
+
+    consumer = _consumer(queue, run_one, tmp_path, journal_stall=journal_stall)
+    task = asyncio.create_task(consumer.run_forever())
+    await asyncio.wait_for(started.wait(), 1)
+    consumer.request_stop()
+    await asyncio.wait_for(task, 1)
+    assert stalls == []
+    assert queue.deleted == []
+
+
+async def test_stop_grace_bounds_cancellation_ignoring_runner(
+    tmp_path: Path,
+) -> None:
+    # Issue #80: a runner that ignores cancellation cannot hold
+    # shutdown past the stop grace; the claim journal still runs.
+    queue = FakeQueue(messages=[_message()])
+    stalls: list[tuple[str, str]] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run_one(
+        admission_id: str,
+        generation: str,
+        message_id: str,
+        on_claim: object,
+    ) -> str:
+        assert callable(on_claim)
+        on_claim("claim-1")
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+        return "settled"
+
+    async def journal_stall(admission_id: str, claim_id: str) -> None:
+        stalls.append((admission_id, claim_id))
+
+    consumer = _consumer(
+        queue,
+        run_one,
+        tmp_path,
+        journal_stall=journal_stall,
+        stop_grace_seconds=0.05,
+    )
+    task = asyncio.create_task(consumer.run_forever())
+    await asyncio.wait_for(started.wait(), 1)
+    consumer.request_stop()
+    await asyncio.wait_for(task, 2)
+    assert stalls == [("adm-1", "claim-1")]
+    assert queue.deleted == []
+    release.set()
+    await asyncio.sleep(0.05)
+
+
+async def test_delete_waits_for_inflight_renewal(tmp_path: Path) -> None:
+    # Issue #86: delete must stop+await renewal first and use the
+    # latest (rotated) pop receipt, never race update_message.
+    renew_started = asyncio.Event()
+    renew_release = asyncio.Event()
+
+    @dataclass
+    class BlockingQueue(FakeQueue):
+        async def renew(self, message: QueueMessage) -> None:
+            renew_started.set()
+            await renew_release.wait()
+            self.renewals += 1
+            message.pop_receipt = "receipt-rotated"
+
+    queue = BlockingQueue(messages=[_message()])
+
+    async def run_one(*_: object) -> str:
+        await asyncio.wait_for(renew_started.wait(), 1)
+        return "settled"
+
+    consumer = _consumer(queue, run_one, tmp_path)
+    task = asyncio.create_task(consumer.run_forever())
+    await asyncio.sleep(0.1)
+    # Renewal is in flight: the settled message is not yet deleted.
+    assert queue.deleted == []
+    renew_release.set()
+    await asyncio.sleep(0.1)
+    consumer.request_stop()
+    await asyncio.wait_for(task, 1)
+    assert queue.deleted == [("msg-adm-1", "receipt-rotated")]
+
+
+def test_bicep_grants_queue_message_write() -> None:
+    # Issue #76: update_message (visibility renewal) needs the
+    # messages/write dataAction; Storage Queue Data Contributor is
+    # the built-in role carrying it, scoped to the admission queue
+    # for the task identity. Processor/Reader lacked write.
+    bicep = (
+        Path(__file__).parent.parent / "infra" / "main.bicep"
+    ).read_text()
+    assert "queueContributorRoleId" in bicep
+    assert "Storage Queue Data Contributor" in bicep
+    assert "taskQueueContributorAccess" in bicep
 
 
 class _FakeGitHub:

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from varsity.sandbox_http import (
+    HttpSandboxTransport,
     SessionCreate,
     create_http_session,
     create_sandbox_app,
@@ -196,3 +197,159 @@ def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypa
     assert client.delete("/sessions/s1", headers=headers).status_code == 200
     assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
     assert not (root / "late.txt").exists()
+
+
+def test_expired_session_released_on_next_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #79: an abandoned session past TTL must not 409
+    # forever; the next create terminates/wipes/releases it.
+    import varsity.sandbox_http as sandbox_http
+
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    (root / "residue.txt").write_text("abandoned")
+    monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
+    # RPC/keepalive refuse the expired session...
+    assert client.post("/sessions/s1/keepalive", headers=headers).status_code == 410
+    # ...but create cleans it up and succeeds on a fresh workspace.
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert not (root / "residue.txt").exists()
+    assert (root / "a.txt").read_text() == "hi"
+
+
+def test_expired_session_delete_close_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #79: DELETE on an expired session is cleanup, not RPC.
+    import varsity.sandbox_http as sandbox_http
+
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
+    assert client.delete("/sessions/s1", headers=headers).status_code == 200
+    assert list(root.iterdir()) == []
+    monkeypatch.undo()
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+
+
+def test_expired_cleanup_failure_refuses_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #79: if the expired session's shell will not die,
+    # cleanup fails closed (503, still busy), then a later create
+    # retries the release once the thread is done.
+    import varsity.sandbox_http as sandbox_http
+    from varsity.sandbox_worker import SandboxWorker
+
+    original = SandboxWorker.handle
+
+    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        time.sleep(1.0)
+        return original(self, request)
+
+    client, private, root = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private)).status_code == 201
+    monkeypatch.setattr(SandboxWorker, "handle", delayed)
+    monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
+    assert client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(id="r1", command="printf late > late.txt", shell=True).model_dump_json(),
+        headers=headers,
+    ).status_code == 202
+    monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 503
+    time.sleep(1.1)
+    monkeypatch.undo()
+    monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
+    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert not (root / "late.txt").exists()
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"{self.status_code}",
+                request=httpx.Request("POST", "http://sandbox/x"),
+                response=httpx.Response(self.status_code),
+            )
+
+    def json(self) -> dict[str, object]:
+        return {}
+
+
+class _FakeHttpClient:
+    def __init__(self, *, keepalive_status: int = 200, delete_status: int = 200) -> None:
+        self.keepalive_status = keepalive_status
+        self.delete_status = delete_status
+        self.posts: list[str] = []
+        self.closed = False
+
+    async def post(self, url: str, **kwargs: object) -> _FakeResponse:
+        self.posts.append(url)
+        if url.endswith("/keepalive"):
+            return _FakeResponse(self.keepalive_status)
+        return _FakeResponse(200)
+
+    async def delete(self, url: str, **kwargs: object) -> _FakeResponse:
+        return _FakeResponse(self.delete_status)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_keepalive_exhaustion_latches_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #85: 3 failed keepalives latch; later calls raise
+    # instead of paying for model work against a lost sandbox.
+    import asyncio
+
+    import varsity.sandbox_http as sandbox_http
+    from pydantic_ai.workspaces import WorkspaceUnavailableError
+
+    monkeypatch.setattr(sandbox_http, "KEEPALIVE_INTERVAL_SECONDS", 0.01)
+    fake = _FakeHttpClient(keepalive_status=503)
+    transport = HttpSandboxTransport(
+        base_url="http://sandbox", session_id="s1", token="tok", client=fake
+    )
+    await transport.start_keepalive()
+    for _ in range(100):
+        if transport._keepalive_task is not None and transport._keepalive_task.done():
+            break
+        await asyncio.sleep(0.01)
+    assert transport._keepalive_task is not None
+    assert transport._keepalive_task.done()
+    with pytest.raises(WorkspaceUnavailableError, match="keepalive lost"):
+        await transport.call(PingRequest(id="p1"), timeout=5)
+    # No RPC was attempted after the latch.
+    assert all(url.endswith("/keepalive") for url in fake.posts)
+
+
+async def test_close_raises_on_delete_failure_and_closes_owned_client() -> None:
+    # Issue #85: a 503 DELETE raises (never looks successful) and
+    # the owned client is closed in finally either way.
+    fake = _FakeHttpClient(delete_status=503)
+    transport = HttpSandboxTransport(
+        base_url="http://sandbox", session_id="s1", token="tok",
+        client=fake, owns_client=True,
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await transport.close()
+    assert fake.closed
+
+
+async def test_close_success_leaves_caller_client_open() -> None:
+    fake = _FakeHttpClient(delete_status=200)
+    transport = HttpSandboxTransport(
+        base_url="http://sandbox", session_id="s1", token="tok", client=fake
+    )
+    await transport.close()
+    assert not fake.closed

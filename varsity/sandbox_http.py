@@ -129,6 +129,7 @@ class _Session:
     created: float = field(default_factory=time.monotonic)
     shells: dict[str, _ShellJob] = field(default_factory=dict)
     closing: bool = False
+    releasing: bool = False
 
 
 def _wipe(root: Path) -> None:
@@ -155,17 +156,65 @@ def create_sandbox_app(
     lock = threading.Lock()
     app = FastAPI(title="varsity-sandbox", docs_url=None, redoc_url=None, openapi_url=None)
 
-    def current(session_id: str, authorization: str | None) -> _Session:
+    def expired(session: _Session) -> bool:
+        return time.monotonic() - session.created > SESSION_TTL_SECONDS
+
+    def current(
+        session_id: str,
+        authorization: str | None,
+        *,
+        allow_expired: bool = False,
+    ) -> _Session:
         session = state["session"]
         if session is None or session.session_id != session_id:
             raise HTTPException(404, "no such session")
-        if time.monotonic() - session.created > SESSION_TTL_SECONDS:
+        if expired(session) and not allow_expired:
             raise HTTPException(410, "session expired")
         token = (authorization or "").removeprefix("Bearer ").strip()
         digest = hashlib.sha256(token.encode()).hexdigest()
         if not token or not hmac.compare_digest(digest, session.token_hash):
             raise HTTPException(401, "bad session token")
         return session
+
+    async def release(session: _Session) -> bool:
+        """Terminate, join, wipe, and clear ``session``; False refuses reuse.
+
+        Shared by DELETE close and expired-session cleanup (issue
+        #79): expiry must free the workspace independent of RPC,
+        and a shell thread that will not die keeps the sandbox
+        busy rather than handing a live workspace to the next
+        admission. Caller claims the release under ``lock``
+        (closing + releasing) so concurrent creates/closes cannot
+        double-release; on failure ``releasing`` clears so cleanup
+        may be retried, but ``closing`` stays set.
+        """
+        def stop() -> bool:
+            stopped = session.worker.terminate_active(timeout=CLOSE_TIMEOUT_SECONDS)
+            deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
+            for job in list(session.shells.values()):
+                if job.thread is not None:
+                    job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            return stopped and all(
+                job.thread is None or not job.thread.is_alive()
+                for job in session.shells.values()
+            )
+
+        if not await asyncio.to_thread(stop):
+            with lock:
+                session.releasing = False
+            return False
+        with lock:
+            try:
+                _wipe(workspace)
+            except OSError:
+                session.releasing = False
+                _LOG.exception("workspace wipe failed releasing session")
+                return False
+            if state["session"] is session:
+                state["session"] = None
+            session.shells.clear()
+            session.releasing = False
+        return True
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -209,6 +258,29 @@ def create_sandbox_app(
             public.verify(base64.b64decode(body.signature_b64, validate=True), body.signed_bytes())
         except (InvalidSignature, ValueError):
             raise HTTPException(401, "bad session-create signature") from None
+        # Expired-session cleanup (issue #79), independent of RPC:
+        # an abandoned session past its TTL is terminated, joined,
+        # wiped, and released here instead of 409ing forever. If
+        # cleanup fails the workspace is NOT reused (503, still
+        # busy) and a later create retries the release.
+        with lock:
+            stale = state["session"]
+            if stale is not None and expired(stale) and not stale.releasing:
+                stale.closing = True
+                stale.releasing = True
+            else:
+                stale = None
+        if stale is not None:
+            _LOG.warning(
+                "releasing expired sandbox session admission=%s",
+                stale.admission_id,
+            )
+            if not await release(stale):
+                raise HTTPException(
+                    503,
+                    "expired session cleanup incomplete: "
+                    "workspace not released",
+                )
         with lock:
             if state["session"] is not None:
                 raise HTTPException(409, f"busy admission={state['session'].admission_id}")
@@ -245,31 +317,21 @@ def create_sandbox_app(
 
     @app.delete("/sessions/{session_id}")
     async def close_session(session_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
-        session = current(session_id, authorization)
+        # DELETE accepts an expired session (issue #79): expiry
+        # refuses RPC, never cleanup. Auth still required.
+        session = current(session_id, authorization, allow_expired=True)
         with lock:
+            if session.releasing:
+                raise HTTPException(409, "session release in progress")
             session.closing = True
-        def stop() -> bool:
-            stopped = session.worker.terminate_active(timeout=CLOSE_TIMEOUT_SECONDS)
-            deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
-            for job in list(session.shells.values()):
-                if job.thread is not None:
-                    job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            return stopped and all(
-                job.thread is None or not job.thread.is_alive()
-                for job in session.shells.values()
-            )
-        if not await asyncio.to_thread(stop):
+            session.releasing = True
+        if not await release(session):
             # Fail closed: a live shell thread may still write, so the
             # session stays busy and the workspace is not wiped or
             # handed to the next admission. Close may be retried.
             raise HTTPException(
                 503, "session close incomplete: shell still running, workspace not released"
             )
-        with lock:
-            _wipe(workspace)
-            if state["session"] is session:
-                state["session"] = None
-            session.shells.clear()
         return {"status": "closed"}
 
     @app.post("/sessions/{session_id}/rpc")
@@ -340,21 +402,40 @@ def create_sandbox_app(
 
 
 class HttpSandboxTransport:
-    """SandboxTransport over HTTP RPC + async shell + keepalive."""
+    """SandboxTransport over HTTP RPC + async shell + keepalive.
 
-    def __init__(self, *, base_url: str, session_id: str, token: str, client: Any = None) -> None:
+    Keepalive exhaustion latches a transport failure (issue #85):
+    after 3 consecutive failures the sandbox is presumed lost
+    (scaled in / session gone), and every later call raises
+    WorkspaceUnavailableError instead of letting the pipeline pay
+    for model work against a dead sandbox. close() raises on a
+    failed DELETE and always closes an owned client.
+    """
+
+    def __init__(self, *, base_url: str, session_id: str, token: str, client: Any = None,
+                 owns_client: bool | None = None) -> None:
         self._base = base_url.rstrip("/")
         self._session_id = session_id
         self._token = token
         self._client = client
+        # A lazily created client is ours; a supplied one is the
+        # caller's unless create_http_session minted it for us.
+        self._owns_client = client is None if owns_client is None else owns_client
         self._keepalive_task: asyncio.Task[None] | None = None
+        self._keepalive_error: str | None = None
         self._lock = asyncio.Lock()
 
     async def _http(self) -> Any:
         if self._client is None:
             import httpx
             self._client = httpx.AsyncClient(timeout=RPC_TIMEOUT_SECONDS)
+            self._owns_client = True
         return self._client
+
+    def _check_keepalive(self) -> None:
+        if self._keepalive_error is not None:
+            raise WorkspaceUnavailableError(
+                f"sandbox keepalive lost: {self._keepalive_error}")
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
@@ -375,21 +456,45 @@ class HttpSandboxTransport:
                     failures += 1
                     _LOG.warning("sandbox keepalive failed %d/3: %s", failures, redact(str(exc)))
                     if failures >= 3:
+                        # Latch, never return silently (issue #85):
+                        # call() checks this before every RPC and
+                        # during shell polling.
+                        self._keepalive_error = (
+                            f"{type(exc).__name__}: {redact(str(exc))}")
+                        _LOG.error(
+                            "sandbox keepalive exhausted; transport "
+                            "latched unavailable")
                         return
         self._keepalive_task = asyncio.create_task(loop())
 
     async def close(self) -> None:
+        """DELETE the session; raise on failure, close owned client.
+
+        A failed close (e.g. 503 shell still running) must not
+        look successful (issue #85) -- the next session would 409
+        against a workspace nobody released. The owned HTTP client
+        is closed in finally either way; a caller-supplied client
+        is left to its owner.
+        """
         if self._keepalive_task:
             self._keepalive_task.cancel()
+            await asyncio.gather(self._keepalive_task, return_exceptions=True)
+            self._keepalive_task = None
         try:
             client = await self._http()
-            await client.delete(f"{self._base}/sessions/{self._session_id}",
-                                headers=self._headers(), timeout=30)
-        except Exception as exc:
-            _LOG.warning("sandbox session close failed: %s", redact(str(exc)))
+            resp = await client.delete(
+                f"{self._base}/sessions/{self._session_id}",
+                headers=self._headers(), timeout=30)
+            resp.raise_for_status()
+        finally:
+            if self._owns_client and self._client is not None:
+                await self._client.aclose()
+                self._client = None
 
     async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+        self._check_keepalive()
         async with self._lock:
+            self._check_keepalive()
             client = await self._http()
             data = encode_request(request)
             try:
@@ -401,6 +506,7 @@ class HttpSandboxTransport:
                     resp.raise_for_status()
                     deadline = time.monotonic() + timeout
                     while True:
+                        self._check_keepalive()
                         poll = await client.get(
                             f"{self._base}/sessions/{self._session_id}/shell/{request.id}",
                             headers=self._headers(), timeout=RPC_TIMEOUT_SECONDS)
@@ -436,11 +542,21 @@ async def create_http_session(
         token_hash=hashlib.sha256(token.encode()).hexdigest(),
         expires_at=time.time() + SIGNATURE_EXPIRY_SECONDS, signature_b64=""))
     http = client or httpx.AsyncClient(timeout=180)
-    resp = await http.post(f"{base_url.rstrip('/')}/sessions",
-                           json=json.loads(create.model_dump_json()), timeout=180)
+    try:
+        resp = await http.post(f"{base_url.rstrip('/')}/sessions",
+                               json=json.loads(create.model_dump_json()), timeout=180)
+    except Exception:
+        if client is None:
+            await http.aclose()
+        raise
     if resp.status_code != 201:
+        if client is None:
+            await http.aclose()
         raise WorkspaceUnavailableError(f"sandbox session-create failed {resp.status_code}: {redact(resp.text[:500])}")
-    transport = HttpSandboxTransport(base_url=base_url, session_id=session_id, token=token, client=http)
+    # A client minted here is owned by the transport and closed by
+    # transport.close(); a caller-supplied client stays the caller's.
+    transport = HttpSandboxTransport(base_url=base_url, session_id=session_id, token=token,
+                                     client=http, owns_client=client is None)
     await transport.start_keepalive()
     return transport
 

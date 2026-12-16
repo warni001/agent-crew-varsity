@@ -552,3 +552,18 @@ def test_github_app_id_defaults_not_wiped_by_unexported_env() -> None:
     )
     deploy = (_DEPLOY_SH.parent / "deploy.sh").read_text()
     assert "GitHub App IDs not both positive" in deploy
+
+
+def test_dotenv_example_and_loader_audit() -> None:
+    root = _DEPLOY_SH.parent.parent
+    example = (root / ".env.example").read_text()
+    for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
+                "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190"):
+        assert key in example
+    assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
+    assert ".env\n" in (root / ".gitignore").read_text()
+    deploy = _DEPLOY_SH.read_text()
+    assert "load_dotenv" in deploy and "not allowlisted" in deploy
+    param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "'VARSITY_TASK_TRANSPORT', 'queue'" in param
+    assert "'VARSITY_TRANSPORT', 'http'" in param

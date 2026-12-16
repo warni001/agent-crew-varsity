@@ -96,13 +96,21 @@ jobs:
       - name: Runtime image role smoke (inside)
         if: matrix.target == 'runtime'
         run: |
-          docker run --rm varsity-runtime:ci python - <<'PY'
+          # -i is load-bearing (issue #84): without it stdin is not
+          # attached, python reads EOF, exits 0, and every assert
+          # below silently never runs.
+          docker run --rm -i varsity-runtime:ci python - <<'PY'
           import importlib, os, pkgutil, subprocess, sys, time
           import urllib.error, urllib.request
           import varsity
           for m in pkgutil.iter_modules(varsity.__path__):
               importlib.import_module(f"varsity.{m.name}")
           assert open("/app/ponytail.md").read().startswith("# Ponytail")
+          # Issue #74: task app wipes /workspace as varsity before
+          # claiming; it must exist and be writable in this image.
+          with open("/workspace/.smoke-write", "w") as f:
+              f.write("x")
+          os.unlink("/workspace/.smoke-write")
           for argv, env in [
               (["-m", "varsity.receiver"], {}),
               (["-m", "varsity.task"], {}),

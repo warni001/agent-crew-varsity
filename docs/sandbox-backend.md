@@ -51,7 +51,8 @@ authority is brokered, ever. The worker strips them from shell env.
 
 1. `make_checkout_archive(pipeline_checkout)` -> bytes
    (credential-free: `.git/config` sanitized, `.env*`/`secrets`
-   never ship).
+   never ship -- except the tracked non-secret `.env.example`,
+   which travels protected so import rejects changes, issue #75).
 2. `BlobMailbox.create(blob_service_client, container, archive)`
    as the task identity.
 3. `launch_sandbox(image=<digest-pinned>, admission_id,

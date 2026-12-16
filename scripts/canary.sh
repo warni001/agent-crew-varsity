@@ -31,6 +31,10 @@ text, n = re.subn(
     r"(VARSITY_TASK_MODE\s*\n\s*value:\s*)(?:smoke|canary)\b", r"\1canary", text
 )
 assert n == 1, f"VARSITY_TASK_MODE entries flipped: {n}"
+import os
+if os.environ.get("CANARY_TRANSPORT"):
+    text, n = re.subn(r"(VARSITY_TRANSPORT\s*\n\s*value:\s*)\w+", r"\g<1>" + os.environ["CANARY_TRANSPORT"], text)
+    assert n == 1, f"VARSITY_TRANSPORT entries flipped: {n}"
 open(sys.argv[2], "w").write(text)
 PY
 }

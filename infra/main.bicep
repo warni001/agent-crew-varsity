@@ -640,6 +640,11 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -683,6 +688,14 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               // execution; same value as the sandbox job template.
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -736,6 +749,11 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -771,6 +789,14 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -822,6 +848,11 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -857,6 +888,14 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -971,6 +1010,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
+            { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }
           ])
         }
       ]
@@ -1216,6 +1256,15 @@ resource taskQueueProcessorAccess 'Microsoft.Authorization/roleAssignments@2022-
   scope: admissionQueue
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueProcessorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueSenderRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueSenderRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }

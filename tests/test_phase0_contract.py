@@ -171,12 +171,12 @@ def test_astra_long_context_tier() -> None:
     short = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(input_tokens=100_000, output_tokens=0),
-        model_name="gpt-6-2-astra",
+        model_name="gpt-6-3-astra",
     )
     long = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(input_tokens=300_000, output_tokens=0),
-        model_name="gpt-6-2-astra",
+        model_name="gpt-6-3-astra",
     )
     assert table.price_response(short) == Decimal("0.8")   # 100k @ $8/M
     assert table.price_response(long) == Decimal("4.8")    # 300k @ $16/M

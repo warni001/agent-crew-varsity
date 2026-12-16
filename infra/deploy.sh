@@ -48,7 +48,7 @@
 #      merge (smoke Job + rollback watch included); this script
 #      is for infra/bicep/secrets and first bootstrap, not
 #      image rollouts.
-#   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.2-astra.
+#   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.3-astra.
 #      Zero quota fails the model deployments, not the rest;
 #      re-run with DEPLOY_MODELS=false to land infra first.
 #   3. Ensures the webhook secret (github-webhook-secret) and,
@@ -383,12 +383,12 @@ fi
 # render as None), so the query pulls name.value out explicitly.
 echo "Quota pre-check (warn-only)..."
 OUT="$(az cognitiveservices usage list --location "$LOCATION" \
-  --query "[?contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6.2-astra')].{model:name.value, used:currentValue, limit:limit}" \
+  --query "[?contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6.3-astra')].{model:name.value, used:currentValue, limit:limit}" \
   -o table 2>/dev/null || true)"
 if [ -n "$OUT" ]; then
   echo "$OUT"
 else
-  echo "  (no quota listed for gpt-6.2-sol / gpt-6.2-astra in $LOCATION — check the portal; DEPLOY_MODELS=false lands infra without models)"
+  echo "  (no quota listed for gpt-6.2-sol / gpt-6.3-astra in $LOCATION — check the portal; DEPLOY_MODELS=false lands infra without models)"
 fi
 
 # vault_secret_exists <vault> <secret>: 0 exists, 1 definitively

@@ -25,17 +25,17 @@ def item(meter: str, price: str, unit: str = "1M") -> CatalogItem:
 
 def astra_items() -> list[CatalogItem]:
     rows = [
-        ("6.2-astra ShortCo Inp Std Gl 1M Tokens", "8"),
-        ("6.2-astra ShortCo Ch Inp Std Gl 1M Tokens", "0.4"),
-        ("6.2-astra ShortCo Cd Wr Std Gl 1M Tokens", "10"),
-        ("6.2-astra ShortCo Outp Std Gl 1M Tokens", "40"),
-        ("6.2-astra LongCo Inp Std Gl 1M Tokens", "16"),
-        ("6.2-astra LongCo Ch Inp Std Gl 1M Tokens", "0.8"),
-        ("6.2-astra LongCo Cd Wr Std Gl 1M Tokens", "20"),
-        ("6.2-astra LongCo Outp Std Gl 1M Tokens", "60"),
+        ("6.3-astra ShortCo Inp Std Gl 1M Tokens", "8"),
+        ("6.3-astra ShortCo Ch Inp Std Gl 1M Tokens", "0.4"),
+        ("6.3-astra ShortCo Cd Wr Std Gl 1M Tokens", "10"),
+        ("6.3-astra ShortCo Outp Std Gl 1M Tokens", "40"),
+        ("6.3-astra LongCo Inp Std Gl 1M Tokens", "16"),
+        ("6.3-astra LongCo Ch Inp Std Gl 1M Tokens", "0.8"),
+        ("6.3-astra LongCo Cd Wr Std Gl 1M Tokens", "20"),
+        ("6.3-astra LongCo Outp Std Gl 1M Tokens", "60"),
         # Flex tier and training meters must not leak into the row.
-        ("6.2-astra ShortCo Inp Flex Gl 1M Tokens", "4"),
-        ("6.2-astra ShortCo Inp Training Std Gl 1M Tokens", "1"),
+        ("6.3-astra ShortCo Inp Flex Gl 1M Tokens", "4"),
+        ("6.3-astra ShortCo Inp Training Std Gl 1M Tokens", "1"),
     ]
     return [item(meter, price) for meter, price in rows]
 
@@ -58,7 +58,7 @@ def test_refresh_updates_rates_including_cached() -> None:
     assert sol.input_per_million == Decimal("2")
     assert sol.cached_input_per_million == Decimal("0.1")
     assert sol.cache_write_per_million == Decimal("2.5")
-    astra = refreshed.deployments["gpt-6-2-astra"].tiers
+    astra = refreshed.deployments["gpt-6-3-astra"].tiers
     assert [t.min_input_tokens for t in astra] == [0, 272_001]
     assert astra[0].cached_input_per_million == Decimal("0.4")
     assert astra[1].input_per_million == Decimal("16")
@@ -66,8 +66,8 @@ def test_refresh_updates_rates_including_cached() -> None:
     assert astra[1].cache_write_per_million == Decimal("20")
     # Input table untouched; aliases/catalog names preserved.
     assert stale.deployments["gpt-6-2-sol"].tiers[0].input_per_million == Decimal("99")
-    assert refreshed.catalog_names["gpt-6-2-astra"] == "6.2-astra"
-    assert refreshed.aliases["gpt-6.2-astra"] == "gpt-6-2-astra"
+    assert refreshed.catalog_names["gpt-6-3-astra"] == "6.3-astra"
+    assert refreshed.aliases["gpt-6.3-astra"] == "gpt-6-3-astra"
 
 
 def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:

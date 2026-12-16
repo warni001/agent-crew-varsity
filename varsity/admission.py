@@ -64,6 +64,7 @@ __all__ = [
     "TaskRunResult",
     "TaskStarter",
     "WebhookResult",
+    "journal_stall",
     "run_admission",
     "verify_signature",
 ]
@@ -207,6 +208,7 @@ class ReceiverService:
         webhook_secret: str,
         stopper: ExecutionStopper | None = None,
         task_job_name: str = "",
+        defer_running_to_claim: bool = False,
         id_factory: Callable[[], str] | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -219,6 +221,7 @@ class ReceiverService:
         self._secret = webhook_secret
         self._stopper = stopper
         self._task_job_name = task_job_name
+        self._defer_running_to_claim = defer_running_to_claim
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -637,6 +640,15 @@ class ReceiverService:
                 status=AdmissionStatus.START_FAILED,
             )
             return "start_failed"
+        if self._defer_running_to_claim:
+            # Queue start (scale-to-zero task app): enqueue is not a
+            # claim. The admission stays STARTING until the consumer
+            # CAS-claims it in run_admission; marking RUNNING here
+            # would strand an unclaimed admission where reconcile
+            # never re-drives it. A stale STARTING row is re-driven
+            # (re-enqueued) by reconcile, and duplicate messages
+            # lose the claim and are deleted.
+            return "enqueued"
         # The task may already have claimed itself running; only fill
         # the execution name if this attempt still owns the row.
         await self._journal.transition_admission(
@@ -1130,3 +1142,22 @@ async def _cleanup(
             await revoke()
         except Exception:
             _LOG.exception("could not revoke installation token; expiry is the bound")
+
+
+async def journal_stall(context: AdmissionContext, reason: str) -> bool:
+    """Best-effort stall outcome for an in-flight admission.
+
+    SIGTERM path of the scale-to-zero task app (design section 4):
+    journal the stall and settle if no outcome exists yet, so the
+    hold tag lands instead of the admission dangling RUNNING until
+    claim staleness. Returns False when an outcome already exists
+    (the pipeline beat the signal); a racing different outcome
+    raises from record_outcome and the caller logs it -- best
+    effort means never masking the shutdown.
+    """
+    if await context.journal.get_outcome(context.admission_id) is not None:
+        return False
+    await context.settlement.record_and_settle(
+        _stalled_outcome(context.admission, reason)
+    )
+    return True

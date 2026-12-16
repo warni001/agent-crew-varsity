@@ -1,0 +1,400 @@
+"""Sandbox FastAPI server + HTTP RPC transport (scale-to-zero app).
+
+Replaces blob mailbox for tool RPC: task POSTs signed session-create
+(Ed25519, private key task-only, public key sandbox config), then
+bearer-authenticated RPC. Shell run is start/poll so commands outlive
+240s ingress cap. Checkout archive still scoped SAS blob URL.
+Sandbox holds no identity/secrets; public key is not a secret.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import shutil
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+    load_pem_private_key,
+    load_pem_public_key,
+)
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
+from pydantic_ai.workspaces import WorkspaceUnavailableError
+
+from varsity.failures import redact
+from varsity.isolation import builder_env
+from varsity.logsetup import configure_logging
+from varsity.sandbox_rpc import (
+    MAX_MESSAGE_BYTES,
+    VIRTUAL_ROOT,
+    RpcRequest,
+    RpcResponse,
+    RunRequest,
+    decode_request,
+    encode_request,
+)
+from varsity.sandbox_worker import (
+    SandboxWorker,
+    UrllibMailboxHttp,
+    _fetch_checkout,
+    extract_tree_archive,
+    git_config_has_credentials,
+    is_archive_excluded_path,
+    _is_secret_filename,
+)
+
+_LOG = logging.getLogger("varsity.sandbox_http")
+SESSION_TTL_SECONDS = 3600
+SIGNATURE_EXPIRY_SECONDS = 300
+KEEPALIVE_INTERVAL_SECONDS = 60
+RPC_TIMEOUT_SECONDS = 120
+SHELL_POLL_INTERVAL_SECONDS = 2.0
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SessionCreate(_Model):
+    admission_id: str
+    session_id: str
+    checkout_url: str
+    token_hash: str
+    expires_at: float
+    signature_b64: str
+
+    def signed_bytes(self) -> bytes:
+        payload = {
+            "admission_id": self.admission_id,
+            "session_id": self.session_id,
+            "checkout_url": self.checkout_url,
+            "token_hash": self.token_hash,
+            "expires_at": self.expires_at,
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+def generate_signing_keypair() -> tuple[str, str]:
+    key = Ed25519PrivateKey.generate()
+    private = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+    public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+    return private, public
+
+
+def sign_session(private_pem: str, create: SessionCreate) -> SessionCreate:
+    key = load_pem_private_key(private_pem.encode(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("session signing key must be Ed25519")
+    sig = key.sign(create.signed_bytes())
+    return create.model_copy(update={"signature_b64": base64.b64encode(sig).decode()})
+
+
+@dataclass
+class _ShellJob:
+    response: RpcResponse | None = None
+    thread: threading.Thread | None = None
+
+
+@dataclass
+class _Session:
+    session_id: str
+    admission_id: str
+    token_hash: str
+    worker: SandboxWorker
+    created: float = field(default_factory=time.monotonic)
+    shells: dict[str, _ShellJob] = field(default_factory=dict)
+
+
+def _wipe(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for child in list(root.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    if any(root.iterdir()):
+        raise OSError("workspace wipe verification failed: not empty")
+
+
+def create_sandbox_app(
+    *, public_key_pem: str, root: Path | None = None, checkout_http: Any = None
+) -> FastAPI:
+    public = load_pem_public_key(public_key_pem.encode())
+    if not isinstance(public, Ed25519PublicKey):
+        raise ValueError("session public key must be Ed25519")
+    workspace = root or Path(VIRTUAL_ROOT)
+    http = checkout_http or UrllibMailboxHttp()
+    state: dict[str, _Session | None] = {"session": None}
+    consumed: set[str] = set()
+    lock = threading.Lock()
+    app = FastAPI(title="varsity-sandbox", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def current(session_id: str, authorization: str | None) -> _Session:
+        session = state["session"]
+        if session is None or session.session_id != session_id:
+            raise HTTPException(404, "no such session")
+        if time.monotonic() - session.created > SESSION_TTL_SECONDS:
+            raise HTTPException(410, "session expired")
+        token = (authorization or "").removeprefix("Bearer ").strip()
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if not token or not hmac.compare_digest(digest, session.token_hash):
+            raise HTTPException(401, "bad session token")
+        return session
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok", "busy": str(state["session"] is not None).lower()}
+
+    @app.post("/wake")
+    async def wake() -> dict[str, str]:
+        _LOG.info("wake: operator")
+        return {"status": "awake"}
+
+    @app.post("/sessions", status_code=201)
+    async def create_session(body: SessionCreate) -> dict[str, str]:
+        if body.expires_at < time.time():
+            raise HTTPException(401, "session-create signature expired")
+        if body.expires_at > time.time() + SIGNATURE_EXPIRY_SECONDS + 60:
+            raise HTTPException(401, "session-create expiry too far")
+        try:
+            public.verify(base64.b64decode(body.signature_b64, validate=True), body.signed_bytes())
+        except (InvalidSignature, ValueError):
+            raise HTTPException(401, "bad session-create signature") from None
+        with lock:
+            if state["session"] is not None:
+                raise HTTPException(409, f"busy admission={state['session'].admission_id}")
+            if body.session_id in consumed:
+                raise HTTPException(409, "session id already consumed")
+            consumed.add(body.session_id)
+            try:
+                _wipe(workspace)
+                extract_tree_archive(_fetch_checkout(http, body.checkout_url), workspace)
+                for config in workspace.glob(".git/**/config"):
+                    if config.is_file() and git_config_has_credentials(config.read_text()):
+                        raise ValueError("checkout git config carries credentials")
+                for stray in workspace.glob(".env*"):
+                    stray.unlink()
+                for path in workspace.rglob("*"):
+                    if path.is_file() and _is_secret_filename(path.relative_to(workspace).parts):
+                        path.unlink()
+            except Exception as exc:
+                _wipe(workspace)
+                raise HTTPException(503, f"session setup failed: {redact(str(exc))}") from None
+            state["session"] = _Session(
+                session_id=body.session_id,
+                admission_id=body.admission_id,
+                token_hash=body.token_hash,
+                worker=SandboxWorker(workspace),
+            )
+        _LOG.info("sandbox session created admission=%s", body.admission_id)
+        return {"session_id": body.session_id}
+
+    @app.post("/sessions/{session_id}/keepalive")
+    async def keepalive(session_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
+        current(session_id, authorization)
+        return {"status": "alive"}
+
+    @app.delete("/sessions/{session_id}")
+    async def close_session(session_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
+        current(session_id, authorization)
+        with lock:
+            state["session"] = None
+            _wipe(workspace)
+        return {"status": "closed"}
+
+    @app.post("/sessions/{session_id}/rpc")
+    async def rpc(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        session = current(session_id, authorization)
+        data = await request.body()
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise HTTPException(413, "rpc message too large")
+        try:
+            rpc_request: RpcRequest = decode_request(data)
+        except ValueError:
+            raise HTTPException(400, "invalid rpc request") from None
+        if rpc_request.op == "run":
+            raise HTTPException(400, "run uses async shell endpoints")
+        started = time.monotonic()
+        response = await asyncio.to_thread(session.worker.handle, rpc_request)
+        _LOG.info("sandbox op=%s duration_ms=%d error=%s", rpc_request.op,
+                  int((time.monotonic() - started) * 1000),
+                  response.error.kind if response.error else "-")
+        return JSONResponse(content=json.loads(response.model_dump_json()))
+
+    @app.post("/sessions/{session_id}/shell", status_code=202)
+    async def shell_start(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> dict[str, str]:
+        session = current(session_id, authorization)
+        data = await request.body()
+        try:
+            rpc_request = decode_request(data)
+        except ValueError:
+            raise HTTPException(400, "invalid shell request") from None
+        if not isinstance(rpc_request, RunRequest):
+            raise HTTPException(400, "shell endpoint takes run requests")
+        if rpc_request.timeout is not None and rpc_request.timeout > 1800:
+            raise HTTPException(400, "shell timeout exceeds 1800s cap")
+        job = _ShellJob()
+        def run() -> None:
+            job.response = session.worker.handle(rpc_request)
+        job.thread = threading.Thread(target=run, daemon=True)
+        session.shells[rpc_request.id] = job
+        job.thread.start()
+        return {"shell_id": rpc_request.id}
+
+    @app.get("/sessions/{session_id}/shell/{shell_id}")
+    async def shell_poll(session_id: str, shell_id: str, authorization: str | None = Header(default=None)) -> JSONResponse:
+        session = current(session_id, authorization)
+        job = session.shells.get(shell_id)
+        if job is None:
+            raise HTTPException(404, "no such shell")
+        if job.response is None:
+            return JSONResponse(content={"status": "running"})
+        return JSONResponse(content={"status": "done", "response": json.loads(job.response.model_dump_json())})
+
+    return app
+
+
+class HttpSandboxTransport:
+    """SandboxTransport over HTTP RPC + async shell + keepalive."""
+
+    def __init__(self, *, base_url: str, session_id: str, token: str, client: Any = None) -> None:
+        self._base = base_url.rstrip("/")
+        self._session_id = session_id
+        self._token = token
+        self._client = client
+        self._keepalive_task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+
+    async def _http(self) -> Any:
+        if self._client is None:
+            import httpx
+            self._client = httpx.AsyncClient(timeout=RPC_TIMEOUT_SECONDS)
+        return self._client
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+    async def start_keepalive(self) -> None:
+        async def loop() -> None:
+            failures = 0
+            while True:
+                await asyncio.sleep(KEEPALIVE_INTERVAL_SECONDS)
+                try:
+                    client = await self._http()
+                    resp = await client.post(
+                        f"{self._base}/sessions/{self._session_id}/keepalive",
+                        headers=self._headers(), timeout=30)
+                    resp.raise_for_status()
+                    failures = 0
+                except Exception as exc:
+                    failures += 1
+                    _LOG.warning("sandbox keepalive failed %d/3: %s", failures, redact(str(exc)))
+                    if failures >= 3:
+                        return
+        self._keepalive_task = asyncio.create_task(loop())
+
+    async def close(self) -> None:
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
+        try:
+            client = await self._http()
+            await client.delete(f"{self._base}/sessions/{self._session_id}",
+                                headers=self._headers(), timeout=30)
+        except Exception as exc:
+            _LOG.warning("sandbox session close failed: %s", redact(str(exc)))
+
+    async def call(self, request: RpcRequest, *, timeout: float) -> RpcResponse:
+        async with self._lock:
+            client = await self._http()
+            data = encode_request(request)
+            try:
+                if request.op == "run":
+                    resp = await client.post(
+                        f"{self._base}/sessions/{self._session_id}/shell",
+                        content=data, headers=self._headers(),
+                        timeout=min(RPC_TIMEOUT_SECONDS, timeout))
+                    resp.raise_for_status()
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        poll = await client.get(
+                            f"{self._base}/sessions/{self._session_id}/shell/{request.id}",
+                            headers=self._headers(), timeout=RPC_TIMEOUT_SECONDS)
+                        poll.raise_for_status()
+                        payload = poll.json()
+                        if payload.get("status") == "done":
+                            return RpcResponse.model_validate(payload["response"])
+                        if time.monotonic() >= deadline:
+                            raise WorkspaceUnavailableError("sandbox shell did not finish before timeout")
+                        await asyncio.sleep(SHELL_POLL_INTERVAL_SECONDS)
+                resp = await client.post(
+                    f"{self._base}/sessions/{self._session_id}/rpc",
+                    content=data, headers=self._headers(),
+                    timeout=min(RPC_TIMEOUT_SECONDS, timeout))
+                resp.raise_for_status()
+                return RpcResponse.model_validate(resp.json())
+            except WorkspaceUnavailableError:
+                raise
+            except Exception as exc:
+                raise WorkspaceUnavailableError(
+                    f"sandbox HTTP RPC failed: {type(exc).__name__}: {redact(str(exc))}") from exc
+
+
+async def create_http_session(
+    *, base_url: str, admission_id: str, checkout_url: str, private_key_pem: str,
+    client: Any = None,
+) -> HttpSandboxTransport:
+    import httpx
+    session_id = uuid4().hex
+    token = secrets.token_urlsafe(32)
+    create = sign_session(private_key_pem, SessionCreate(
+        admission_id=admission_id, session_id=session_id, checkout_url=checkout_url,
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        expires_at=time.time() + SIGNATURE_EXPIRY_SECONDS, signature_b64=""))
+    http = client or httpx.AsyncClient(timeout=180)
+    resp = await http.post(f"{base_url.rstrip('/')}/sessions",
+                           json=json.loads(create.model_dump_json()), timeout=180)
+    if resp.status_code != 201:
+        raise WorkspaceUnavailableError(f"sandbox session-create failed {resp.status_code}: {redact(resp.text[:500])}")
+    transport = HttpSandboxTransport(base_url=base_url, session_id=session_id, token=token, client=http)
+    await transport.start_keepalive()
+    return transport
+
+
+def main(environ: Mapping[str, str] | None = None) -> None:
+    configure_logging()
+    env = os.environ if environ is None else environ
+    builder_env(env)  # refuse secret-looking env, as mailbox worker
+    public = env.get("VARSITY_SESSION_PUBLIC_KEY", "")
+    if not public.strip():
+        raise SystemExit("missing VARSITY_SESSION_PUBLIC_KEY")
+    import uvicorn
+    port = int(env.get("PORT") or env.get("VARSITY_SANDBOX_PORT") or "8080")
+    _LOG.info("sandbox FastAPI listening port=%d", port)
+    uvicorn.run(create_sandbox_app(public_key_pem=public), host="0.0.0.0", port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

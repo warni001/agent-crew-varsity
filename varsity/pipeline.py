@@ -585,12 +585,14 @@ class RemoteSandboxSession:
     def __init__(
         self,
         launch: SandboxLaunch,
-        mailbox: BlobMailbox,
+        mailbox: BlobMailbox | None,
         stopper: Callable[[str], Awaitable[None]] | None = None,
+        transport_close: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._launch = launch
         self._mailbox = mailbox
         self._stopper = stopper
+        self._transport_close = transport_close
         self._closed = False
 
     @property
@@ -634,7 +636,10 @@ class RemoteSandboxSession:
                 await self._stopper(self._launch.execution_id)
             except Exception as exc:
                 log_failure("sandbox_stop", exc)
-        await self._mailbox.delete()
+        if self._transport_close is not None:
+            await self._transport_close()
+        if self._mailbox is not None:
+            await self._mailbox.delete()
 
 
 WorkspaceFactory = Callable[[Admission], Awaitable[GitWorkspace]]
@@ -668,12 +673,33 @@ def make_remote_sandbox_factory(
     starter: Callable[..., Awaitable[str]],
     stopper: Callable[[str], Awaitable[None]] | None = None,
     status_checker: Callable[[str], Awaitable[str]] | None = None,
+    transport: str = "mailbox",
+    sandbox_app_url: str = "",
+    session_signing_key: str = "",
 ) -> SandboxFactory:
-    """Production sandbox sessions; ARM starter is entrypoint-owned."""
+    """Production sandbox sessions; ARM starter is entrypoint-owned.
+
+    transport=http: FastAPI sandbox app, signed session, HTTP RPC;
+    mailbox only carries checkout archive SAS. Default mailbox
+    (job) is reversible rollback.
+    """
 
     async def factory(checkout: Path, admission: Admission) -> SandboxSession:
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
         mailbox = await BlobMailbox.create(blob_service, container, archive)
+        if transport == "http":
+            from varsity.sandbox_http import create_http_session
+            try:
+                http_transport = await create_http_session(
+                    base_url=sandbox_app_url, admission_id=admission.admission_id,
+                    checkout_url=mailbox.urls.checkout,
+                    private_key_pem=session_signing_key)
+            except Exception:
+                await mailbox.delete()
+                raise
+            backend = RemoteSandboxBackend(http_transport, execution_id=admission.admission_id)
+            launch = SandboxLaunch(backend=backend, spec=None, execution_id=admission.admission_id)
+            return RemoteSandboxSession(launch, mailbox, None, http_transport.close)
         try:
             launch = await launch_sandbox(
                 image=image,

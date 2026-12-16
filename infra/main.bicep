@@ -88,6 +88,13 @@ param githubInstallationId string = ''
 @description('Auto-merge arming operator switch (issue #7). Only the exact value on enables unattended arming; default off ships to a ready PR awaiting manual merge. Enabling is a deliberate operator act.')
 param autoMergeArming string = 'off'
 
+@description('Task transport: job (rollback) or queue (scale-to-zero task app). Owner approved queue design Dec 15; default job until deploy flips it.')
+param taskTransport string = 'job'
+@description('Sandbox transport: mailbox (rollback) or http (FastAPI sandbox app).')
+param sandboxTransport string = 'mailbox'
+@description('Ed25519 public key PEM for sandbox session-create verification. Not a secret; deploy.sh derives/stores pair.')
+param sessionPublicKey string = ''
+
 @description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
 param budgetUsd string = '190'
 
@@ -126,18 +133,25 @@ var taskJobName = 'ca-${baseName}-task'
 var sandboxJobName = 'ca-${baseName}-sandbox'
 var reconcileJobName = 'ca-${baseName}-reconcile'
 var smokeJobName = 'ca-${baseName}-smoke'
+var taskAppName = 'ca-${baseName}-task-app'
+var sandboxAppName = 'ca-${baseName}-sandbox-app'
+var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
 var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
 var mailboxContainerName = 'sandbox-mailbox'
 var githubAppPemSecretName = 'github-app-private-key'
 var webhookSecretName = 'github-webhook-secret'
+var sessionSigningSecretName = 'session-signing-key'
 
 // Built-in role definition IDs.
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
 var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
+var queueSenderRoleId = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' // Storage Queue Data Message Sender
+var queueProcessorRoleId = '8a0f0c08-91a1-4084-bc3d-661d67233fed' // Storage Queue Data Message Processor
+var queueReaderRoleId = '19e7f393-937e-4f78-808e-94535e297925' // Storage Queue Data Reader (KEDA scaler)
 
 // --- Observability -------------------------------------------------
 
@@ -207,6 +221,11 @@ resource webhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing =
   name: webhookSecretName
 }
 
+resource sessionSigningSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+  parent: vault
+  name: sessionSigningSecretName
+}
+
 // --- Identities ----------------------------------------------------
 
 // User-assigned, so grants exist before the app/job revisions
@@ -243,6 +262,10 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
 
 resource spendTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
   name: '${storage.name}/default/${spendTableName}'
+}
+
+resource admissionQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
+  name: '${storage.name}/default/${admissionQueueName}'
 }
 
 // --- Storage: sandbox mailbox --------------------------------------
@@ -475,6 +498,18 @@ var sharedEnv = [
     name: 'VARSITY_CUTOFF_AT'
     value: cutoffAt
   }
+  {
+    name: 'VARSITY_TASK_TRANSPORT'
+    value: taskTransport
+  }
+  {
+    name: 'VARSITY_ADMISSION_QUEUE_URL'
+    value: '${storage.properties.primaryEndpoints.queue}${admissionQueueName}'
+  }
+  {
+    name: 'VARSITY_TRANSPORT'
+    value: sandboxTransport
+  }
 ]
 
 // Receiver: webhook ingress, scales to zero, wakes on delivery.
@@ -605,6 +640,11 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -648,6 +688,14 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               // execution; same value as the sandbox job template.
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -701,6 +749,11 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -736,6 +789,14 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -787,6 +848,11 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: taskIdentity.id
         }
         {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
@@ -822,6 +888,14 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
+            }
+            {
+              name: 'VARSITY_SANDBOX_APP_URL'
+              value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}'
+            }
+            {
+              name: 'VARSITY_SESSION_SIGNING_KEY'
+              secretRef: 'sessionsigning'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -877,6 +951,138 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
           }
         }
       ]
+    }
+  }
+}
+
+
+// Scale-to-zero task app (design PR #59): internal ingress,
+// min0/max1, KEDA azure-queue wake + held message scale-in
+// protection. Alongside task job until cutover; flag selects.
+resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
+  name: taskAppName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${taskIdentity.id}': {}
+    }
+  }
+  properties: {
+    managedEnvironmentId: containerEnv.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: false
+        targetPort: 8080
+        transport: 'auto'
+      }
+      secrets: [
+        {
+          name: 'githubapppem'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
+          identity: taskIdentity.id
+        }
+        {
+          name: 'sessionsigning'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${sessionSigningSecretName}'
+          identity: taskIdentity.id
+        }
+        {
+          name: 'appinsights'
+          value: appInsights.properties.ConnectionString
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'task'
+          image: containerImage
+          command: ['python', '-m', 'varsity.task_app']
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: concat(sharedEnv, [
+            { name: 'VARSITY_GITHUB_APP_PRIVATE_KEY', secretRef: 'githubapppem' }
+            { name: 'VARSITY_SESSION_SIGNING_KEY', secretRef: 'sessionsigning' }
+            { name: 'VARSITY_MAILBOX_BLOB_URL', value: mailboxStorage.properties.primaryEndpoints.blob }
+            { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
+            { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
+            { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
+            { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
+            { name: 'PORT', value: '8080' }
+            { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }
+          ])
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 1
+        cooldownPeriod: 300
+        pollingInterval: 30
+        rules: [
+          {
+            name: 'admission-queue'
+            azureQueue: {
+              queueName: admissionQueueName
+              queueLength: 1
+              accountName: storage.name
+              identity: taskIdentity.id
+            }
+          }
+          {
+            name: 'http-scale'
+            http: { metadata: { concurrentRequests: '1' } }
+          }
+        ]
+      }
+    }
+  }
+}
+
+// Scale-to-zero sandbox app: FastAPI, internal ingress, min0/max1,
+// cooldown 300 (keepalive 60s from task), NO identity, NO secrets,
+// public key config only.
+resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
+  name: sandboxAppName
+  location: location
+  properties: {
+    managedEnvironmentId: containerEnv.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: false
+        targetPort: 8080
+        transport: 'auto'
+      }
+    }
+    template: {
+      containers: [
+        {
+          name: 'sandbox'
+          image: sandboxImage
+          command: ['python', '-m', 'varsity.sandbox_http']
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: [
+            { name: 'VARSITY_SANDBOX_MODE', value: 'app' }
+            { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'PORT', value: '8080' }
+            { name: 'PATH', value: '/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
+            { name: 'HOME', value: '/home/varsity' }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 1
+        cooldownPeriod: 300
+        pollingInterval: 30
+        rules: [
+          {
+            name: 'http-scale'
+            http: { metadata: { concurrentRequests: '1' } }
+          }
+        ]
+      }
     }
   }
 }
@@ -1035,6 +1241,53 @@ resource taskSelfAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+
+resource receiverQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, receiverIdentity.id, queueSenderRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueSenderRoleId)
+    principalId: receiverIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskQueueProcessorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueProcessorRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueProcessorRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueSenderRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueSenderRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskQueueReaderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(admissionQueue.id, taskIdentity.id, queueReaderRoleId)
+  scope: admissionQueue
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueReaderRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+resource taskSessionSigningAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(sessionSigningSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
+  scope: sessionSigningSecret
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 // --- Outputs (names/URLs only, no secrets) --------------------------
 
 output resourceGroupName string = resourceGroup().name
@@ -1047,6 +1300,9 @@ output containerEnvName string = containerEnv.name
 output receiverAppName string = receiverApp.name
 output receiverUrl string = 'https://${receiverApp.properties.configuration.ingress.fqdn}'
 output taskJobName string = taskJob.name
+output taskAppName string = taskApp.name
+output sandboxAppName string = sandboxApp.name
+output admissionQueueName string = admissionQueueName
 output sandboxJobName string = sandboxJob.name
 output reconcileJobName string = reconcileJob.name
 output smokeJobName string = smokeJob.name

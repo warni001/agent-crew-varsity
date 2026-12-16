@@ -9,6 +9,13 @@ infra/deploy.sh, created per docs/github-app-setup.md):
 - Receiver also gets ``VARSITY_WEBHOOK_SECRET``; task executions get
   admission identity (``VARSITY_ADMISSION_ID`` and friends) injected
   by the receiver's ARM start override.
+- ``VARSITY_TASK_TRANSPORT``: ``job`` (default, ARM job start) or
+  ``queue`` (enqueue to the scale-to-zero task app; requires
+  ``VARSITY_ADMISSION_QUEUE_URL``, the full queue URL). The flag is
+  global, never per-admission, and reversible: flipping back to
+  ``job`` drains the queue via claim-lost deletions. Invalid values
+  refuse startup. The task app itself runs as
+  ``python -m varsity.task_app`` (healthz/wake + queue consumer).
 - Optional operator knobs ``VARSITY_BUDGET_USD`` /
   ``VARSITY_CUTOFF_AT`` (issue #13): unset = not enforced, set =
   enforced, invalid = startup refusal. Bicep sets both explicitly
@@ -33,6 +40,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -51,10 +59,16 @@ from varsity.admission import (
     PipelineRunner,
     ReceiverService,
     Reconciler,
+    journal_stall,
     run_admission,
     verify_signature,
 )
-from varsity.control import AdmissionRecord, AzureTableControlStore, ControlJournal
+from varsity.control import (
+    AdmissionRecord,
+    AdmissionStatus,
+    AzureTableControlStore,
+    ControlJournal,
+)
 from varsity.fence import AzureTableFenceStore, KillFence
 from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
@@ -70,6 +84,12 @@ from varsity.logsetup import configure_logging
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
 from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
+from varsity.task_queue import (
+    AzureAdmissionQueue,
+    QueueTaskStarter,
+    TaskQueueConsumer,
+    serve_task_app_http,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -117,6 +137,38 @@ _MAX_WEBHOOK_BYTES = 1024 * 1024
 _WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
+
+# Task app: same authority as a task execution, but admission
+# identity arrives via the queue + journal, not env injection.
+TASK_APP_REQUIRED_ENV = (
+    *(
+        name
+        for name in TASK_REQUIRED_ENV
+        if name
+        not in {
+            "VARSITY_ADMISSION_ID",
+            "VARSITY_REPO",
+            "VARSITY_ISSUE_NUMBER",
+            "VARSITY_START_ATTEMPT",
+        }
+    ),
+    "VARSITY_ADMISSION_QUEUE_URL",
+)
+
+
+def _task_start_mode(env: Mapping[str, str]) -> str:
+    mode = env.get("VARSITY_TASK_TRANSPORT") or "job"
+    if mode not in {"job", "queue"}:
+        raise ConfigurationError(
+            "VARSITY_TASK_TRANSPORT must be 'job' or 'queue', "
+            f"got {mode!r}"
+        )
+    if mode == "queue" and not env.get("VARSITY_ADMISSION_QUEUE_URL", "").strip():
+        raise ConfigurationError(
+            "VARSITY_TASK_TRANSPORT=queue requires "
+            "VARSITY_ADMISSION_QUEUE_URL"
+        )
+    return mode
 
 
 class ConfigurationError(Exception):
@@ -192,6 +244,7 @@ class _Services:
     receiver: ReceiverService
     reconciler: Reconciler
     table_client: Any
+    queue: AzureAdmissionQueue | None = None
 
     async def close(self) -> None:
         # Services are built per request/pass; the installation
@@ -204,6 +257,8 @@ class _Services:
         close = getattr(self.table_client, "close", None)
         if close is not None:
             await close()
+        if self.queue is not None:
+            await self.queue.close()
 
 
 
@@ -221,11 +276,17 @@ def _build_services(env: Mapping[str, str]) -> _Services:
     )
     settlement = SettlementService(journal, github)
     gate_config = _validate_gate_env(env)
+    queue_mode = _task_start_mode(env) == "queue"
+    queue = (
+        AzureAdmissionQueue(env["VARSITY_ADMISSION_QUEUE_URL"])
+        if queue_mode
+        else None
+    )
     receiver = ReceiverService(
         journal,
         fence,
         github,
-        arm,
+        QueueTaskStarter(queue) if queue is not None else arm,
         # Receiver consults the same durable spend gate before
         # starting a job (issue #8): same unresolved-request flag
         # (issue #4) and same configured stop/cutoff (issue #13)
@@ -243,9 +304,13 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
         # Operator kill path stops task executions through the same
         # ARM client that starts them (receiver holds the narrow
-        # job-operator custom role on the task job, issue #12).
-        stopper=arm,
+        # job-operator custom role on the task job, issue #12). In
+        # queue mode there is no execution to stop: the fence still
+        # blocks the arm, and the stop attempt reports unconfigured
+        # loud instead of ARM-stopping a queue message id.
+        stopper=None if queue_mode else arm,
         task_job_name=env["VARSITY_TASK_JOB_NAME"],
+        defer_running_to_claim=queue_mode,
     )
     reconciler = Reconciler(fence, settlement, receiver)
     return _Services(
@@ -257,6 +322,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         receiver=receiver,
         reconciler=reconciler,
         table_client=table_client,
+        queue=queue,
     )
 
 
@@ -497,6 +563,7 @@ def receiver_main(
         values = require_env(RECEIVER_REQUIRED_ENV, env)
         _validate_github_app_env(values)
         _validate_gate_env(env)
+        _task_start_mode(env)
     except ConfigurationError as exc:
         print(f"varsity receiver: {exc}", file=sys.stderr)
         return 2
@@ -578,6 +645,9 @@ def _factories(
             status_checker=lambda execution_id: services.arm.execution_status(
                 env["VARSITY_SANDBOX_JOB_NAME"], execution_id
             ),
+            transport=env.get("VARSITY_TRANSPORT") or "mailbox",
+            sandbox_app_url=env.get("VARSITY_SANDBOX_APP_URL") or "",
+            session_signing_key=env.get("VARSITY_SESSION_SIGNING_KEY") or "",
         ),
     )
 
@@ -717,6 +787,7 @@ def task_main(
         values = require_env(required, env)
         _validate_github_app_env(values)
         _validate_gate_env(env)
+        _task_start_mode(env)
         if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke", "canary"}:
             if not env["VARSITY_ISSUE_NUMBER"].isdigit():
                 raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
@@ -739,6 +810,166 @@ def task_main(
         return asyncio.run(_task_from_env(env))
     except ConfigurationError as exc:
         print(f"varsity task: {exc}", file=sys.stderr)
+        return 2
+
+
+# -- task app (scale-to-zero) ----------------------------------------------
+
+
+async def _run_queued_admission(
+    env: Mapping[str, str],
+    admission_id: str,
+    generation: str,
+    message_id: str,
+) -> str:
+    """Run one dequeued admission through the existing seam.
+
+    Fresh services per admission (design section 6: no module-level
+    or process-level state carries across admissions on a warm
+    replica). The journal is the truth: unknown, generation-
+    mismatched, refused, or settled messages run nothing; the CAS
+    claim inside run_admission decides duplicate deliveries.
+    """
+    services = _build_services(env)
+    try:
+        admission = await services.journal.get_admission(admission_id)
+        if admission is None:
+            return "unknown_admission"
+        if admission.generation != generation:
+            return "generation_mismatch"
+        if admission.status in (AdmissionStatus.REFUSED, AdmissionStatus.SETTLED):
+            return admission.status.value
+        if not admission.start_attempt:
+            # Enqueue happens only after the start-attempt CAS, so a
+            # message with no attempt is a reverted/racing drive;
+            # leave it for redelivery/reconcile, never invent one.
+            return "not_started"
+        sandbox_executions: list[str] = []
+        context = AdmissionContext(
+            admission=admission,
+            journal=services.journal,
+            github=services.github,
+            settlement=services.settlement,
+            arm=services.arm,
+            sandbox_executions=sandbox_executions,
+        )
+        result = await run_admission(
+            context,
+            _build_pipeline_runner(env, services, sandbox_executions),
+            start_attempt=admission.start_attempt,
+            execution_id=f"queue:{message_id}",
+            sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
+        )
+        return result.disposition
+    finally:
+        await services.close()
+
+
+async def _journal_stall_from_env(
+    env: Mapping[str, str], admission_id: str
+) -> None:
+    """SIGTERM best effort: stall-journal the in-flight admission."""
+    services = _build_services(env)
+    try:
+        admission = await services.journal.get_admission(admission_id)
+        if admission is None:
+            return
+        context = AdmissionContext(
+            admission=admission,
+            journal=services.journal,
+            github=services.github,
+            settlement=services.settlement,
+            arm=None,
+        )
+        await journal_stall(
+            context, "task app SIGTERM (scale-in/rollover) mid-run"
+        )
+    finally:
+        await services.close()
+
+
+async def _task_app_from_env(env: Mapping[str, str]) -> int:
+    queue = AzureAdmissionQueue(env["VARSITY_ADMISSION_QUEUE_URL"])
+    consumer = TaskQueueConsumer(
+        queue,
+        lambda admission_id, generation, message_id: _run_queued_admission(
+            env, admission_id, generation, message_id
+        ),
+        # Design section 6 wipe roots: the workspace area and $HOME.
+        # The pipeline clones under VARSITY_WORKSPACE_PARENT, which
+        # task_app_main defaults into /workspace so the wipe covers
+        # every checkout this replica ever made.
+        wipe_roots=[
+            Path("/workspace"),
+            Path(env.get("HOME") or "/home/varsity"),
+        ],
+        journal_stall=lambda admission_id: _journal_stall_from_env(
+            env, admission_id
+        ),
+    )
+    port = int(env.get("VARSITY_TASK_APP_PORT") or "8080")
+    server = serve_task_app_http(port)
+    threading.Thread(
+        target=server.serve_forever, daemon=True, name="varsity-task-app-http"
+    ).start()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, consumer.request_stop)
+    _LOG.info("varsity task app listening on port %d, consuming queue", port)
+    try:
+        await consumer.run_forever()
+    finally:
+        server.shutdown()
+        server.server_close()
+        await queue.close()
+    return 0
+
+
+def task_app_main(
+    environ: Mapping[str, str] | None = None,
+    *,
+    _run: Callable[[Mapping[str, str]], int] | None = None,
+) -> int:
+    configure_logging()
+    env = dict(os.environ if environ is None else environ)
+    try:
+        values = require_env(TASK_APP_REQUIRED_ENV, env)
+        _validate_github_app_env(values)
+        _validate_gate_env(env)
+        mode_env = {**env, "VARSITY_TASK_TRANSPORT": env.get("VARSITY_TASK_TRANSPORT") or "queue"}
+        if _task_start_mode(mode_env) != "queue":
+            raise ConfigurationError(
+                "varsity task app requires VARSITY_TASK_TRANSPORT=queue "
+                "(or unset); job mode is varsity.task"
+            )
+        if not is_digest_pinned_image(env["VARSITY_SANDBOX_IMAGE"]):
+            raise ConfigurationError(
+                "VARSITY_SANDBOX_IMAGE must be digest-pinned "
+                "(<image>@sha256:<64 hex>), got "
+                f"{env['VARSITY_SANDBOX_IMAGE']!r}"
+            )
+        port = env.get("VARSITY_TASK_APP_PORT") or "8080"
+        if not port.isdigit():
+            raise ConfigurationError("VARSITY_TASK_APP_PORT must be numeric")
+    except ConfigurationError as exc:
+        print(f"varsity task app: {exc}", file=sys.stderr)
+        return 2
+    # Admission identity is queue/journal-carried; make sure a stale
+    # job-style env cannot leak into services or the sandbox spec.
+    for name in (
+        "VARSITY_ADMISSION_ID",
+        "VARSITY_REPO",
+        "VARSITY_ISSUE_NUMBER",
+        "VARSITY_START_ATTEMPT",
+    ):
+        env.pop(name, None)
+    env.setdefault("VARSITY_WORKSPACE_PARENT", "/workspace")
+    if _run is not None:
+        return _run(env)
+    try:
+        return asyncio.run(_task_app_from_env(env))
+    except ConfigurationError as exc:
+        print(f"varsity task app: {exc}", file=sys.stderr)
         return 2
 
 
@@ -766,6 +997,13 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if env.get("VARSITY_SANDBOX_MODE") == "app":
+        if not env.get("VARSITY_SESSION_PUBLIC_KEY", "").strip():
+            print("varsity sandbox: missing VARSITY_SESSION_PUBLIC_KEY", file=sys.stderr)
+            return 2
+        from varsity.sandbox_http import main as http_main
+        http_main(env)
+        return 0
     missing = [
         name
         for name in (

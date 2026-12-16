@@ -365,6 +365,13 @@ jobs:
           else
             echo "warning: ca-varsity-smoke does not exist yet; run infra/deploy.sh once to create it." >&2
           fi
+          # Scale-to-zero apps alongside jobs; warn-skip pre-deploy.sh.
+          if az containerapp show -g "$RG" -n ca-varsity-task-app >/dev/null 2>&1; then
+            az containerapp update -g "$RG" -n ca-varsity-task-app --image "$IMAGE" --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          else echo "warning: ca-varsity-task-app absent; run infra/deploy.sh." >&2; fi
+          if az containerapp show -g "$RG" -n ca-varsity-sandbox-app >/dev/null 2>&1; then
+            az containerapp update -g "$RG" -n ca-varsity-sandbox-app --image "$SANDBOX"
+          else echo "warning: ca-varsity-sandbox-app absent; run infra/deploy.sh." >&2; fi
 
       - name: Verify the new revision landed
         env:

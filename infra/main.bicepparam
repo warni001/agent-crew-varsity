@@ -68,3 +68,7 @@ param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'of
 // remaining-spend allowance. Invalid values refuse startup.
 param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '2026-12-26T20:08:36Z')
+
+param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'job')
+param sandboxTransport = readEnvironmentVariable('VARSITY_TRANSPORT', 'mailbox')
+param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')

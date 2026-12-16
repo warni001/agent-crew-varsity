@@ -17,6 +17,11 @@ dependencies = [
     # clients; azure-core does not bundle it and construction raises
     # ImportError without it (receiver 500, Dec 15 2026).
     "aiohttp==3.14.5",
+    "fastapi==0.168.1",
+    "uvicorn==0.56.0",
+    "httpx==0.29.0",
+    # Admission queue handoff (scale-to-zero task app, design §3.1).
+    "azure-storage-queue==12.18.2",
 ]
 
 [project.scripts]

@@ -527,3 +527,14 @@ def test_ensure_session_signing_generates_and_never_prints_private(
     assert "PRIVATE KEY" not in result.stdout + result.stderr
     assert "PRIVATE KEY" in (tmp_path / "az-file.log").read_text()
     assert "--file" in (tmp_path / "az.log").read_text()
+
+
+def test_queue_reader_role_guid_and_cutover_verification() -> None:
+    # Live-verified Dec 15 2026 via az role definition list +
+    # Microsoft Learn built-in roles: ...4f77..., not ...4f78...
+    bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
+    assert "19e7f393-937e-4f77-808e-94535e297925" in bicep
+    assert "19e7f393-937e-4f78-808e-94535e297925" not in bicep
+    deploy = (_DEPLOY_SH.parent / "deploy.sh").read_text()
+    assert "cutover incomplete" in deploy
+    assert "Cutover verified" in deploy

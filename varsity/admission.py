@@ -34,6 +34,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from varsity.canary_issue import format_marker
 from varsity.control import (
     ACTIVE_ADMISSION_STATUSES,
     CLAIM_STALE_AFTER,
@@ -728,6 +729,15 @@ class ReceiverService:
             # never re-drives it. A stale STARTING row is re-driven
             # (re-enqueued) by reconcile, and duplicate messages
             # lose the claim and are deleted.
+            _LOG.info(
+                "%s",
+                format_marker(
+                    "enqueued",
+                    admission=admission.admission_id,
+                    issue=f"{admission.repo}#{admission.issue_number}",
+                    execution=execution_id,
+                ),
+            )
             return "enqueued"
         # The task may already have claimed itself running; only fill
         # the execution name if this attempt still owns the row.
@@ -1253,6 +1263,15 @@ async def run_admission(
             admission_id=admission.admission_id,
         )
     context.admission = claimed
+    _LOG.info(
+        "%s",
+        format_marker(
+            "claimed",
+            admission=claimed.admission_id,
+            issue=f"{claimed.repo}#{claimed.issue_number}",
+            execution=claimed.execution_id,
+        ),
+    )
     if on_claim is not None and claimed.claim_id is not None:
         on_claim(claimed.claim_id)
     code = 1

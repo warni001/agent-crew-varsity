@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -39,6 +40,7 @@ from typing import Protocol
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import RoleAgents
+from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
@@ -142,6 +144,11 @@ class PipelineConfig:
     # exact env value "on" enables; anything else ships to a
     # ready PR awaiting manual merge.
     auto_merge_arming: bool = False
+    # Scripted queue canary (canonical issue only, entrypoints
+    # select it): roles are FunctionModels, cost is $0 known, and
+    # ship stops at a verified draft PR -- never ready, never armed,
+    # whatever auto_merge_arming says.
+    queue_canary: bool = False
     # CI/armed watch poll. The old crew polled checks every 30s
     # (orchestration._wait_for_checks); the watch itself is bounded
     # by the remaining task time, not by a second owner number.
@@ -588,11 +595,13 @@ class RemoteSandboxSession:
         mailbox: BlobMailbox | None,
         stopper: Callable[[str], Awaitable[None]] | None = None,
         transport_close: Callable[[], Awaitable[None]] | None = None,
+        admission_id: str = "",
     ) -> None:
         self._launch = launch
         self._mailbox = mailbox
         self._stopper = stopper
         self._transport_close = transport_close
+        self._admission_id = admission_id
         self._closed = False
 
     @property
@@ -631,15 +640,18 @@ class RemoteSandboxSession:
         if self._closed:
             return
         self._closed = True
+        closed_clean = True
         if self._stopper is not None:
             try:
                 await self._stopper(self._launch.execution_id)
             except Exception as exc:
+                closed_clean = False
                 log_failure("sandbox_stop", exc)
         if self._transport_close is not None:
             try:
                 await self._transport_close()
             except Exception as exc:
+                closed_clean = False
                 # Transport close now raises on a failed session
                 # DELETE (issue #85); log it loud like a stopper
                 # failure, but never mask the caller's outcome or
@@ -649,6 +661,24 @@ class RemoteSandboxSession:
                 log_failure("sandbox_transport_close", exc)
         if self._mailbox is not None:
             await self._mailbox.delete()
+        if closed_clean:
+            # Queue-canary proof marker (also useful on real runs):
+            # emitted only when stop/transport close actually
+            # succeeded -- a failed session DELETE must not read
+            # as a closed sandbox.
+            _LOG.info(
+                "%s",
+                format_marker(
+                    "sandbox_session_closed",
+                    admission=self._admission_id or self._launch.execution_id,
+                    execution=self._launch.execution_id,
+                    # Builder + test-gate sessions share the
+                    # admission/execution ids over http; the
+                    # session token keeps their marker lines
+                    # distinct for the operator script's count.
+                    session=uuid.uuid4().hex[:12],
+                ),
+            )
 
 
 WorkspaceFactory = Callable[[Admission], Awaitable[GitWorkspace]]
@@ -708,7 +738,10 @@ def make_remote_sandbox_factory(
                 raise
             backend = RemoteSandboxBackend(http_transport, execution_id=admission.admission_id)
             launch = SandboxLaunch(backend=backend, spec=None, execution_id=admission.admission_id)
-            return RemoteSandboxSession(launch, mailbox, None, http_transport.close)
+            return RemoteSandboxSession(
+                launch, mailbox, None, http_transport.close,
+                admission_id=admission.admission_id,
+            )
         try:
             launch = await launch_sandbox(
                 image=image,
@@ -722,7 +755,9 @@ def make_remote_sandbox_factory(
         except Exception:
             await mailbox.delete()
             raise
-        return RemoteSandboxSession(launch, mailbox, stopper)
+        return RemoteSandboxSession(
+            launch, mailbox, stopper, admission_id=admission.admission_id
+        )
 
     return factory
 
@@ -810,6 +845,17 @@ class Pipeline:
             state.issue = await self.github.get_issue(
                 admission.repo, admission.issue_number
             )
+            canonical = is_canonical_issue(state.issue.title, state.issue.body)
+            if canonical != self.config.queue_canary:
+                # Trust boundary, both directions: the exact
+                # canonical text never runs on billable wiring, and
+                # scripted wiring never runs a real issue. Either
+                # mismatch is a wiring bug; stall, spend nothing.
+                raise PipelineStall(
+                    "queue canary selection mismatch: "
+                    f"canonical_issue={canonical} "
+                    f"queue_canary={self.config.queue_canary}; refusing to run"
+                )
             open_prs = await self.github.list_pull_requests_by_head(
                 admission.repo, admission.branch
             )
@@ -1483,6 +1529,49 @@ class Pipeline:
             return await self._stall(
                 state, "PR head moved after review; refusing to arm unreviewed head"
             )
+        if self.config.queue_canary:
+            # Scripted canary ship = verified draft, full stop.
+            # Never mark ready, never arm, whatever the arming
+            # switch says; the operator script verifies this
+            # marker + the draft PR, then cleans both up.
+            if pr.is_merged or pr.is_closed:
+                return await self._stall(
+                    state,
+                    "queue canary PR merged/closed before draft proof",
+                )
+            await self._check_not_cancelled(state)
+            if not pr.draft:
+                pr = await self.github.convert_pull_request_to_draft(
+                    state.admission.repo, pr.number
+                )
+                state.pr = pr
+                self._verify_pr_shape(state, pr)
+            if pr.draft is not True or pr.head_sha != head:
+                return await self._stall(
+                    state,
+                    "queue canary PR could not be verified draft "
+                    "at the reviewed head",
+                )
+            _LOG.info(
+                "%s",
+                format_marker(
+                    "pr_draft",
+                    admission=state.admission.admission_id,
+                    issue=(
+                        f"{state.admission.repo}"
+                        f"#{state.admission.issue_number}"
+                    ),
+                    pr=pr.number,
+                    head=head,
+                ),
+            )
+            state.findings = [
+                *state.findings,
+                "queue canary: PR verified draft at the reviewed "
+                "head; arming forced off, operator cleanup closes "
+                "the PR and issue",
+            ]
+            return await self._outcome(state, TaskStatus.READY)
         if pr.is_merged:
             return await self._outcome(state, TaskStatus.MERGED)
         if pr.is_closed:
@@ -1723,57 +1812,76 @@ class Pipeline:
         cost_by_role: dict[str, Decimal] = {}
         total = Decimal(0)
         cost_unknown = False
-        try:
-            report = await self.gate.cost_report(state.admission.admission_id)
-            admission_cost = report.by_admission.get(state.admission.admission_id)
-            if admission_cost is None:
+        if self.config.queue_canary:
+            # Scripted FunctionModels only (gate=None wiring is
+            # enforced in build_role_agents): no provider call
+            # exists, so $0 is known exactly -- not a missing
+            # ledger entry dressed up as zero.
+            cost_by_role = {
+                role.value: Decimal(0)
+                for role in (
+                    Role.PLANNER,
+                    Role.BUILDER,
+                    Role.REVIEWER,
+                    Role.AUDITOR,
+                )
+            }
+            state.findings = [
+                *state.findings,
+                "queue canary: scripted models, model cost $0 known",
+            ]
+        else:
+            try:
+                report = await self.gate.cost_report(state.admission.admission_id)
+                admission_cost = report.by_admission.get(state.admission.admission_id)
+                if admission_cost is None:
+                    cost_unknown = True
+                    state.findings = [
+                        *state.findings,
+                        "cost unknown: no ledger entry for this admission; "
+                        "total_cost_usd is not evidence of zero spend",
+                    ]
+                else:
+                    cost_by_role = {
+                        role: bucket.usd
+                        for role, bucket in sorted(admission_cost.by_role.items())
+                    }
+                    total = admission_cost.usd
+            except Exception as exc:
                 cost_unknown = True
                 state.findings = [
                     *state.findings,
-                    "cost unknown: no ledger entry for this admission; "
+                    f"cost unknown: cost report unavailable "
+                    f"({type(exc).__name__}: {exc}); "
                     "total_cost_usd is not evidence of zero spend",
                 ]
-            else:
-                cost_by_role = {
-                    role: bucket.usd
-                    for role, bucket in sorted(admission_cost.by_role.items())
-                }
-                total = admission_cost.usd
-        except Exception as exc:
-            cost_unknown = True
-            state.findings = [
-                *state.findings,
-                f"cost unknown: cost report unavailable "
-                f"({type(exc).__name__}: {exc}); "
-                "total_cost_usd is not evidence of zero spend",
-            ]
-        # Recorded entries are a subtotal while this admission's
-        # unresolved-request flag stands: a later request may have
-        # billed without a ledger entry (issue #82). A flag read
-        # failure is unknown, never exact.
-        try:
-            unresolved = await self.gate.unresolved_for(
-                state.admission.admission_id
-            )
-        except Exception as exc:
-            unresolved = None
-            if not cost_unknown:
+            # Recorded entries are a subtotal while this admission's
+            # unresolved-request flag stands: a later request may have
+            # billed without a ledger entry (issue #82). A flag read
+            # failure is unknown, never exact.
+            try:
+                unresolved = await self.gate.unresolved_for(
+                    state.admission.admission_id
+                )
+            except Exception as exc:
+                unresolved = None
+                if not cost_unknown:
+                    cost_unknown = True
+                    state.findings = [
+                        *state.findings,
+                        "cost unknown: unresolved-request flag unreadable "
+                        f"({type(exc).__name__}: {exc}); recorded "
+                        "total_cost_usd is a subtotal, not an exact total",
+                    ]
+            if unresolved is not None and not cost_unknown:
                 cost_unknown = True
                 state.findings = [
                     *state.findings,
-                    "cost unknown: unresolved-request flag unreadable "
-                    f"({type(exc).__name__}: {exc}); recorded "
+                    "cost unknown: unresolved model request "
+                    f"{unresolved.request_id} (role {unresolved.role}) "
+                    "may have billed without a ledger entry; recorded "
                     "total_cost_usd is a subtotal, not an exact total",
                 ]
-        if unresolved is not None and not cost_unknown:
-            cost_unknown = True
-            state.findings = [
-                *state.findings,
-                "cost unknown: unresolved model request "
-                f"{unresolved.request_id} (role {unresolved.role}) "
-                "may have billed without a ledger entry; recorded "
-                "total_cost_usd is a subtotal, not an exact total",
-            ]
         _LOG.info(
             "stage settle admission=%s status=%s pr=%s "
             "total_cost_usd=%s cost_unknown=%s stage=%s",

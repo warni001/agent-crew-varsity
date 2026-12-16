@@ -73,6 +73,21 @@ WORKLOADS = (
     ("app", "ca-varsity-sandbox-app", False),
 )
 
+# Workloads the deploy sets VARSITY_SANDBOX_IMAGE on (images.yml
+# "Update the Jobs"). If the env was absent at capture, rollback
+# must remove the value the deploy added -- restoring only the
+# image would leave the old release launching the new sandbox.
+# The sandbox workloads themselves never get the env from deploy,
+# so an absent captured value there is left untouched.
+_SANDBOX_ENV_WORKLOADS = frozenset(
+    {
+        "ca-varsity-task",
+        "ca-varsity-reconcile",
+        "ca-varsity-smoke",
+        "ca-varsity-task-app",
+    }
+)
+
 _IMAGE_QUERY = "properties.template.containers[0].image"
 _SANDBOX_ENV_QUERY = (
     "properties.template.containers[0].env"
@@ -112,6 +127,12 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
          "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name",
          "-o", "tsv"]
     ).strip()
+    if not previous_revision:
+        # No active revision to roll back to: fail capture, before
+        # the deploy moves anything, instead of deploying into a
+        # state the watch can only report unverifiable (exit 2,
+        # no rollback) after the whole set has moved.
+        raise RuntimeError("capture: receiver has no active revision")
     workloads = []
     for kind, name, required in WORKLOADS:
         try:
@@ -132,9 +153,10 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
             )
             continue
         if not image:
-            if required:
-                raise RuntimeError(f"capture: {name} reported no image")
-            continue
+            # The workload exists (show succeeded) but its image is
+            # unreadable: deploy will still update it, so skipping
+            # it here would leave it out of the rollback set.
+            raise RuntimeError(f"capture: {name} reported no image")
         workloads.append(
             {
                 "kind": kind,
@@ -186,6 +208,10 @@ def _restore_workload(runner, resource_group: str, workload: dict) -> None:
             "--set-env-vars",
             f"VARSITY_SANDBOX_IMAGE={workload['sandbox_image']}",
         ]
+    elif workload["name"] in _SANDBOX_ENV_WORKLOADS:
+        # Absent before deploy, set by deploy: remove it, or the
+        # restored release still launches the failed sandbox.
+        cmd += ["--remove-env-vars", "VARSITY_SANDBOX_IMAGE"]
     runner(cmd)
 
 
@@ -198,7 +224,11 @@ def _verify_workload(runner, resource_group: str, workload: dict) -> None:
             f"rollback verify: {workload['name']} image {image!r} "
             f"!= previous {workload['image']!r}"
         )
-    if workload.get("sandbox_image"):
+    if workload.get("sandbox_image") or (
+        workload["name"] in _SANDBOX_ENV_WORKLOADS
+    ):
+        # Exact env, including absent: a leftover new sandbox env
+        # on a restored workload is a mixed deployment.
         sandbox_image = _show(
             runner,
             resource_group,
@@ -206,7 +236,7 @@ def _verify_workload(runner, resource_group: str, workload: dict) -> None:
             workload["name"],
             _SANDBOX_ENV_QUERY,
         )
-        if sandbox_image != workload["sandbox_image"]:
+        if sandbox_image != (workload.get("sandbox_image") or ""):
             raise RuntimeError(
                 f"rollback verify: {workload['name']} "
                 f"VARSITY_SANDBOX_IMAGE {sandbox_image!r} "

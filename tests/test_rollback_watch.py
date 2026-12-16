@@ -123,7 +123,7 @@ def _workload_runner(
             return ""
         name = cmd[cmd.index("-n") + 1]
         if absent and name in absent:
-            raise RuntimeError(f"{name} not found")
+            raise RuntimeError(f"ERROR: (ResourceNotFound) The Resource {name} was not found.")
         if "start" in cmd:
             return json.dumps({"name": "ca-varsity-smoke-abc"})
         if "execution" in cmd:
@@ -243,3 +243,70 @@ def test_images_workflow_captures_and_restores_all() -> None:
     ).read_text()
     assert "--capture-previous previous-state.json" in workflow
     assert "--previous-state previous-state.json" in workflow
+
+
+def test_capture_optional_auth_error_fails_loud() -> None:
+    """#93: only ResourceNotFound means absent; auth failure must
+    fail capture before the deploy moves anything."""
+    state = dict(_OLD_STATE)
+    calls: list[list[str]] = []
+    base = _workload_runner(state, calls)
+
+    def run(cmd: list[str]) -> str:
+        if "ca-varsity-task-app" in cmd and "show" in cmd:
+            raise RuntimeError("ERROR: (AuthorizationFailed) no access")
+        return base(cmd)
+
+    try:
+        rollback_watch.capture_previous(run, "rg-agent-crew-varsity")
+    except RuntimeError as exc:
+        assert "AuthorizationFailed" in str(exc)
+    else:
+        raise AssertionError("auth error at capture must fail loud")
+
+
+def test_rollback_only_restores_without_smoke() -> None:
+    """#92: deploy-step failure restores the captured set directly,
+    tolerating a new revision that never landed."""
+    state = {name: (image.replace("old", "new"), sandbox.replace("old", "new"))
+             for name, (image, sandbox) in _OLD_STATE.items()}
+    calls: list[list[str]] = []
+    base = _workload_runner(state, calls)
+
+    def run(cmd: list[str]) -> str:
+        if cmd[2] == "revision" and cmd[3] == "deactivate":
+            raise RuntimeError(
+                "ERROR: (ResourceNotFound) revision rev-new was not found."
+            )
+        if cmd[2] == "revision" and cmd[3] == "list":
+            return "rev-old"
+        return base(cmd)
+
+    previous = {
+        "receiver_revision": "rev-old",
+        "workloads": [
+            {"kind": kind, "name": name, "image": image, "sandbox_image": sandbox}
+            for (kind, name, _required), (image, sandbox) in zip(
+                rollback_watch.WORKLOADS, _OLD_STATE.values(), strict=True
+            )
+        ],
+    }
+    code = rollback_watch.rollback_only(
+        run, "rg-agent-crew-varsity", "ca-varsity-receiver",
+        "rev-old", "rev-new", previous_state=previous,
+    )
+    assert code == rollback_watch.EXIT_HEALTHY
+    assert state == _OLD_STATE
+    assert not any("start" in cmd for cmd in calls)  # no smoke
+
+
+def test_images_workflow_rolls_back_on_deploy_step_failure() -> None:
+    workflow = (
+        Path(__file__).parents[1] / ".github" / "workflows" / "images.yml"
+    ).read_text()
+    assert "--rollback-only" in workflow
+    assert "steps.watch.outcome == 'skipped'" in workflow
+    assert "steps.last-good.outcome == 'success'" in workflow
+    # Optional-workload checks distinguish not-found from other errors.
+    assert '"(ResourceNotFound)"' in workflow
+    assert ">/dev/null 2>&1; then" not in workflow

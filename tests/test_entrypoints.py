@@ -183,6 +183,7 @@ async def test_services_close_revokes_token() -> None:
         github=FakeGitHub(),  # type: ignore[arg-type]
         arm=None,  # type: ignore[arg-type]
         settlement=None,  # type: ignore[arg-type]
+        gate=None,  # type: ignore[arg-type]
         receiver=None,  # type: ignore[arg-type]
         reconciler=None,  # type: ignore[arg-type]
         table_client=FakeTable(),

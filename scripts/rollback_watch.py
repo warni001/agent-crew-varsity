@@ -119,8 +119,12 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
             sandbox_image = _show(
                 runner, resource_group, kind, name, _SANDBOX_ENV_QUERY
             )
-        except RuntimeError:
-            if required:
+        except RuntimeError as exc:
+            # Only an explicit not-found means absent (issue #93):
+            # an auth/transient CLI failure must fail capture before
+            # anything moves, or rollback silently skips a workload
+            # the deploy then updates.
+            if required or "(ResourceNotFound)" not in str(exc):
                 raise
             print(
                 f"warning: {name} absent at capture; rollback will skip it",
@@ -241,6 +245,12 @@ def rollback(
         try:
             runner(cmd)
         except RuntimeError as exc:
+            # Deploy-step failure can precede the new revision
+            # existing (issue #92); deactivating a nonexistent
+            # revision is already the desired state, and the
+            # active-revision verify below still proves it.
+            if cmd[3] == "deactivate" and "(ResourceNotFound)" in str(exc):
+                continue
             errors.append(str(exc))
     for workload in workloads:
         try:
@@ -281,6 +291,39 @@ def rollback(
             errors.append(str(exc))
     if errors:
         raise RuntimeError("rollback incomplete: " + "; ".join(errors))
+
+
+def rollback_only(
+    runner,
+    resource_group: str,
+    app: str,
+    previous_revision: str,
+    new_revision: str,
+    previous_state: dict | None = None,
+) -> int:
+    """Roll back without smoke (issue #92): a deploy step failed.
+
+    The workflow's update steps can fail partway, skipping the
+    smoke watch; this restores the captured set directly and
+    verifies it. Exit 0 means restoration verified (the original
+    step failure still fails the job); exit 1 means rollback
+    itself failed loud; exit 2 means no captured state to restore.
+    """
+    if not previous_revision and previous_state:
+        previous_revision = str(previous_state.get("receiver_revision") or "")
+    if not previous_revision:
+        print("cannot roll back: no captured previous revision", file=sys.stderr)
+        return EXIT_CANNOT_VERIFY
+    try:
+        rollback(
+            runner, resource_group, app, previous_revision, new_revision,
+            previous_state=previous_state,
+        )
+    except RuntimeError as exc:
+        print(f"rollback failed: {exc}", file=sys.stderr)
+        return EXIT_ROLLED_BACK
+    print(f"rolled back to {previous_revision}; restoration verified.")
+    return EXIT_HEALTHY
 
 
 def watch(
@@ -370,6 +413,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="JSON captured by --capture-previous; rollback restores it all",
     )
+    parser.add_argument(
+        "--rollback-only",
+        action="store_true",
+        help="restore captured state without smoke (deploy step failed)",
+    )
     parser.add_argument("--watch-seconds", type=int, default=DEFAULT_WATCH_SECONDS)
     parser.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
     args = parser.parse_args(argv)
@@ -390,6 +438,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.previous_state:
         with open(args.previous_state, encoding="utf-8") as handle:
             previous_state = json.load(handle)
+    if args.rollback_only:
+        return rollback_only(
+            _run,
+            args.resource_group,
+            args.app,
+            args.previous_revision,
+            args.new_revision,
+            previous_state=previous_state,
+        )
     return watch(
         args.resource_group,
         args.app,

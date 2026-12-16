@@ -27,6 +27,7 @@ import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Protocol
@@ -1047,6 +1048,12 @@ class AdmissionContext:
     # before each stage and any external execution stop.
     fence: KillFence | None = None
     sandbox_executions: list[str] = field(default_factory=list)
+    # Ledger rollup for this admission (issue #94): cancelled and
+    # stalled outcomes report the recorded subtotal under
+    # cost_unknown instead of hiding known spend. Wired from the
+    # same SpendGate the pipeline uses; None keeps the old
+    # unknown/no-subtotal outcome.
+    cost_report: Callable[[str], Awaitable[Any]] | None = None
 
     @property
     def admission_id(self) -> str:
@@ -1074,7 +1081,13 @@ def _outcome_payload(raw: Any) -> dict[str, Any]:
     raise TypeError(f"pipeline returned {type(raw).__name__}, not a TaskOutcome")
 
 
-def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
+def _stalled_outcome(
+    admission: AdmissionRecord,
+    reason: str,
+    *,
+    total_cost_usd: Decimal = Decimal(0),
+    cost_by_role: dict[str, Decimal] | None = None,
+) -> dict[str, Any]:
     """Exact models.TaskOutcome payload for a pipeline that crashed.
 
     Built as the model itself, never a hand-copied field dict: the
@@ -1089,16 +1102,24 @@ def _stalled_outcome(admission: AdmissionRecord, reason: str) -> dict[str, Any]:
         issue_number=admission.issue_number,
         task_branch=f"crew/task-{admission.issue_number}",
         cost_unknown=True,
+        total_cost_usd=total_cost_usd,
+        cost_by_role=cost_by_role or {},
         stall_reason=reason[:1000],
     ).model_dump(mode="json")
 
 
-def _cancelled_outcome(admission: AdmissionRecord) -> dict[str, Any]:
+def _cancelled_outcome(
+    admission: AdmissionRecord,
+    *,
+    total_cost_usd: Decimal = Decimal(0),
+    cost_by_role: dict[str, Decimal] | None = None,
+) -> dict[str, Any]:
     """REFUSED outcome for a pipeline cancelled by operator fence.
 
-    Cost is unknown, not the recorded subtotal: cancellation can
-    land mid-model-request, whose billing is exactly what the
-    unresolved flag is still holding (issue #82).
+    Cost stays unknown -- cancellation can land mid-model-request,
+    whose billing is exactly what the unresolved flag is still
+    holding (issue #82) -- but the recorded subtotal rides along,
+    labelled, instead of hiding known spend (issue #94).
     """
     return TaskOutcome(
         status=TaskStatus.REFUSED,
@@ -1107,8 +1128,39 @@ def _cancelled_outcome(admission: AdmissionRecord) -> dict[str, Any]:
         issue_number=admission.issue_number,
         task_branch=f"crew/task-{admission.issue_number}",
         cost_unknown=True,
+        total_cost_usd=total_cost_usd,
+        cost_by_role=cost_by_role or {},
         stall_reason="operator cancellation; pipeline terminated by fence monitor",
     ).model_dump(mode="json")
+
+
+async def _recorded_subtotal(
+    context: AdmissionContext,
+) -> tuple[Decimal, dict[str, Decimal]]:
+    """Ledger subtotal for this admission; (0, {}) when unreadable.
+
+    Enrichment only (issue #94): a report-read failure or a
+    missing admission entry keeps the unknown/no-subtotal outcome
+    and logs -- cancellation/stall settlement must not die
+    because accounting enrichment failed.
+    """
+    if context.cost_report is None:
+        return Decimal(0), {}
+    try:
+        report = await context.cost_report(context.admission_id)
+        admission_cost = report.by_admission.get(context.admission_id)
+        if admission_cost is None:
+            return Decimal(0), {}
+        return admission_cost.usd, {
+            role: bucket.usd
+            for role, bucket in sorted(admission_cost.by_role.items())
+        }
+    except Exception:
+        _LOG.exception(
+            "cost subtotal unreadable for %s; reporting unknown only",
+            context.admission_id,
+        )
+        return Decimal(0), {}
 
 
 async def run_admission(
@@ -1251,7 +1303,10 @@ async def run_admission(
             except asyncio.CancelledError:
                 if not cancelled_by_fence:
                     raise  # outer shutdown (SIGTERM), not operator cancel
-                outcome = _cancelled_outcome(admission)
+                total, by_role = await _recorded_subtotal(context)
+                outcome = _cancelled_outcome(
+                    admission, total_cost_usd=total, cost_by_role=by_role
+                )
             else:
                 outcome = _outcome_payload(raw_outcome)
             finally:
@@ -1272,8 +1327,12 @@ async def run_admission(
             # Attempt returned (badly) is still an outcome: journal it
             # and let settlement tag the hold. Never vanish silently.
             _LOG.exception("pipeline failed for %s", admission.admission_id)
+            total, by_role = await _recorded_subtotal(context)
             outcome = _stalled_outcome(
-                admission, f"{type(exc).__name__}: {exc}"
+                admission,
+                f"{type(exc).__name__}: {exc}",
+                total_cost_usd=total,
+                cost_by_role=by_role,
             )
         result = await context.settlement.record_and_settle(outcome)
         if cancelled_by_fence and result.settled:
@@ -1330,8 +1389,14 @@ async def journal_stall(
     if await context.journal.get_outcome(context.admission_id) is not None:
         return False
     try:
+        total, by_role = await _recorded_subtotal(context)
         await context.settlement.record_and_settle(
-            _stalled_outcome(context.admission, reason),
+            _stalled_outcome(
+                context.admission,
+                reason,
+                total_cost_usd=total,
+                cost_by_role=by_role,
+            ),
             admission_condition=lambda current: (
                 current.status is AdmissionStatus.RUNNING
                 and current.claim_id == claim_id

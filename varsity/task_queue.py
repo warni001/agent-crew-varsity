@@ -437,9 +437,12 @@ def task_app_handler() -> type[BaseHTTPRequestHandler]:
     """GET /healthz and POST /wake; no endpoint accepts an admission.
 
     The queue is the only handoff (design section 4), so there is no
-    receiver-to-task auth to design or leak. /wake starts no work
-    and spends nothing; it exists so an operator request can hold a
-    replica up for exec, visibly distinct in logs from a real run.
+    receiver-to-task auth to design or leak. The task app's scale
+    rules are queue-only, so /wake does NOT wake it from zero and
+    cannot hold a replica up: unauthenticated HTTP must not keep the
+    privileged app awake. It only answers (and logs, distinct from a
+    real run) when a replica is already running; operator exec
+    happens during a queue-held run or after a manual scale-up.
     Config validation happens before the server binds, so /healthz
     never reports ready for an unconfigured replica.
     """

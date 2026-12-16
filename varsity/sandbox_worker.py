@@ -134,19 +134,40 @@ class SandboxWorker:
         self._env = shell_env(os.environ if env is None else env)
         self._active: set[subprocess.Popen[bytes]] = set()
         self._active_lock = threading.Lock()
+        self._cond = threading.Condition(self._active_lock)
+        self._closed = False
+        self._inflight = 0
 
-    def terminate_active(self) -> None:
-        """Kill/reap every shell process group before session reuse."""
-        with self._active_lock:
+    def terminate_active(self, timeout: float = 10.0) -> bool:
+        """Close the worker and kill/reap every shell process group.
+
+        Shutdown is atomic with process registration: ``_closed`` is
+        set under the same lock ``_run`` holds across Popen+register,
+        so a shell either registers before the snapshot (and is
+        killed) or sees the closed flag and never starts. Returns
+        True only when every in-flight handler has actually stopped;
+        False means the workspace must not be released or reused.
+        """
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            self._closed = True
             procs = list(self._active)
         for proc in procs:
             _kill_tree(proc)
         for proc in procs:
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=max(0.0, min(5.0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    return False
+        with self._cond:
+            return self._cond.wait_for(
+                lambda: self._inflight == 0,
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
 
     # -- path mapping -------------------------------------------------
 
@@ -205,6 +226,18 @@ class SandboxWorker:
     # -- dispatch -----------------------------------------------------
 
     def handle(self, request: RpcRequest) -> RpcResponse:
+        with self._cond:
+            if self._closed:
+                return self._error(request, "permission", "sandbox session closed")
+            self._inflight += 1
+        try:
+            return self._handle(request)
+        finally:
+            with self._cond:
+                self._inflight -= 1
+                self._cond.notify_all()
+
+    def _handle(self, request: RpcRequest) -> RpcResponse:
         try:
             result = self._dispatch(request)
         except _Refused as refused:
@@ -342,32 +375,37 @@ class SandboxWorker:
                 raise _Refused("permission", f"env {name} is not allowed in the sandbox")
             env[name] = value
         started = time.monotonic()
-        try:
-            proc = subprocess.Popen(
-                request.command,
-                shell=request.shell,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-        except FileNotFoundError:
-            return RunResult(
-                exit_code=127,
-                stdout="",
-                stderr="command not found",
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
-        except PermissionError:
-            return RunResult(
-                exit_code=126,
-                stdout="",
-                stderr="command not executable",
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
+        # Popen + registration under the shutdown lock: terminate_active
+        # either snapshots this proc or _closed refuses it first. No
+        # window where a live shell is unregistered.
         with self._active_lock:
+            if self._closed:
+                raise _Refused("permission", "sandbox session closed")
+            try:
+                proc = subprocess.Popen(
+                    request.command,
+                    shell=request.shell,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError:
+                return RunResult(
+                    exit_code=127,
+                    stdout="",
+                    stderr="command not found",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            except PermissionError:
+                return RunResult(
+                    exit_code=126,
+                    stdout="",
+                    stderr="command not executable",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
             self._active.add(proc)
         try:
             out, err, overflow, timed_out = _collect_output(proc, request.timeout)

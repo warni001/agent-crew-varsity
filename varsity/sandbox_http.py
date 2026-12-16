@@ -73,6 +73,7 @@ KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 SHELL_POLL_INTERVAL_SECONDS = 2.0
 MAX_SHELL_JOBS = 64
+CLOSE_TIMEOUT_SECONDS = 10.0
 
 
 class _Model(BaseModel):
@@ -247,17 +248,28 @@ def create_sandbox_app(
         session = current(session_id, authorization)
         with lock:
             session.closing = True
-        def stop() -> None:
-            session.worker.terminate_active()
+        def stop() -> bool:
+            stopped = session.worker.terminate_active(timeout=CLOSE_TIMEOUT_SECONDS)
+            deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
             for job in list(session.shells.values()):
                 if job.thread is not None:
-                    job.thread.join(timeout=10)
-            session.shells.clear()
-        await asyncio.to_thread(stop)
+                    job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            return stopped and all(
+                job.thread is None or not job.thread.is_alive()
+                for job in session.shells.values()
+            )
+        if not await asyncio.to_thread(stop):
+            # Fail closed: a live shell thread may still write, so the
+            # session stays busy and the workspace is not wiped or
+            # handed to the next admission. Close may be retried.
+            raise HTTPException(
+                503, "session close incomplete: shell still running, workspace not released"
+            )
         with lock:
+            _wipe(workspace)
             if state["session"] is session:
                 state["session"] = None
-            _wipe(workspace)
+            session.shells.clear()
         return {"status": "closed"}
 
     @app.post("/sessions/{session_id}/rpc")
@@ -272,6 +284,9 @@ def create_sandbox_app(
             raise HTTPException(400, "invalid rpc request") from None
         if rpc_request.op == "run":
             raise HTTPException(400, "run uses async shell endpoints")
+        with lock:
+            if session.closing:
+                raise HTTPException(409, "session closing")
         started = time.monotonic()
         response = await asyncio.to_thread(session.worker.handle, rpc_request)
         _LOG.info("sandbox op=%s duration_ms=%d error=%s", rpc_request.op,
@@ -291,19 +306,23 @@ def create_sandbox_app(
             raise HTTPException(400, "shell endpoint takes run requests")
         if rpc_request.timeout is not None and rpc_request.timeout > 1800:
             raise HTTPException(400, "shell timeout exceeds 1800s cap")
-        if session.closing:
-            raise HTTPException(409, "session closing")
-        # Evict completed-unpolled results; bound outstanding jobs.
-        for shell_id in [k for k, j in session.shells.items() if j.response is not None]:
-            del session.shells[shell_id]
-        if len(session.shells) >= MAX_SHELL_JOBS:
-            raise HTTPException(429, "too many outstanding shell jobs")
-        job = _ShellJob()
-        def run() -> None:
-            job.response = session.worker.handle(rpc_request)
-        job.thread = threading.Thread(target=run, daemon=True)
-        session.shells[rpc_request.id] = job
-        job.thread.start()
+        # Closing check, registration, and thread start under the
+        # same lock close_session uses to set closing: a shell either
+        # registers before close (and close joins it) or is refused.
+        with lock:
+            if session.closing:
+                raise HTTPException(409, "session closing")
+            # Evict completed-unpolled results; bound outstanding jobs.
+            for shell_id in [k for k, j in session.shells.items() if j.response is not None]:
+                del session.shells[shell_id]
+            if len(session.shells) >= MAX_SHELL_JOBS:
+                raise HTTPException(429, "too many outstanding shell jobs")
+            job = _ShellJob()
+            def run() -> None:
+                job.response = session.worker.handle(rpc_request)
+            job.thread = threading.Thread(target=run, daemon=True)
+            session.shells[rpc_request.id] = job
+            job.thread.start()
         return {"shell_id": rpc_request.id}
 
     @app.get("/sessions/{session_id}/shell/{shell_id}")

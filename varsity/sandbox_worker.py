@@ -105,14 +105,25 @@ def is_protected_path(path: str) -> bool:
     the pipeline (plan/commit/import checks): two divergent sets
     are what made archive import reject unchanged workflow files
     the exporter had legitimately carried back (issue #6).
+
+    One explicit exception: a file whose basename is exactly
+    ``.env.example`` is config, not secret -- a tracked template --
+    so it is not protected and may be planned, changed, and staged
+    like any config file (owner directive, Dec 16, 2026; archive
+    treatment already exempted it, issue #75). Every other
+    ``.env*`` name, anything under a ``.env*`` directory, and an
+    ``.env.example`` under a protected directory stay protected.
     """
     parts = PurePosixPath(path).parts
     return (
         any(
             part in _PROTECTED_NAMES
             or part in {".env", ".envrc"}
-            or part.startswith(".env.")
-            for part in parts
+            or (
+                part.startswith(".env.")
+                and not (part == ".env.example" and index == len(parts) - 1)
+            )
+            for index, part in enumerate(parts)
         )
         or any(
             parts[i : i + 2] == (".github", "workflows")
@@ -556,11 +567,12 @@ def is_archive_excluded_path(path: str) -> bool:
 
     One explicit exception (issue #75): a file whose basename is
     exactly ``.env.example`` is a tracked, non-secret template, so
-    it travels like a workflow file -- still protected
-    (``is_protected_path``), so the importer refuses a changed,
-    created, or deleted one, and ``tree_fingerprint`` includes it
-    on both sides of the test gate. Every other ``.env*`` name,
-    and anything under a ``.env*`` directory, stays excluded.
+    it travels like any config file -- not protected either
+    (``is_protected_path``), so plan/commit/import treat a changed,
+    created, or deleted one as ordinary config, and
+    ``tree_fingerprint`` includes it on both sides of the test
+    gate. Every other ``.env*`` name, and anything under a
+    ``.env*`` directory, stays excluded.
     """
     parts = PurePosixPath(path).parts
     return (
@@ -751,9 +763,9 @@ def export_tree_archive(root: Path) -> bytes:
 
     Archive-excluded paths never travel back (a builder-planted
     .env must not land in the pipeline checkout, and their absence
-    is not a deletion). Other protected paths -- .env.example
-    included (issue #75) -- travel so the importer can accept
-    them unchanged and reject changes or deletions.
+    is not a deletion). Protected paths travel so the importer can
+    accept them unchanged and reject changes or deletions;
+    .env.example travels as ordinary config (issue #75).
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:

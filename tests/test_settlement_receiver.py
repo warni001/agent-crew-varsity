@@ -42,6 +42,7 @@ from varsity.gate import SpendGate
 from varsity.ledger import AdmissionCost, CostBucket, CostReport
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
+from varsity.isolation import SandboxSpec
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService, render_outcome_comment
 
@@ -776,6 +777,32 @@ async def test_arm_start_task_merges_env_preserving_secret_refs() -> None:
     }
     assert env["VARSITY_ADMISSION_ID"]["value"] == "adm-1"
     assert env["VARSITY_START_ATTEMPT"]["value"] == "attempt-1"
+
+
+async def test_arm_start_sandbox_sizes_2cpu_4gib() -> None:
+    """Owner sizing Dec 16: strict mypy peaks ~1.25 GiB RSS, so the
+    sandbox runs 2 vCPU / 4 GiB (ACA ties 2 GiB per vCPU)."""
+    calls: list[tuple[str, str, Any]] = []
+
+    def transport(method: str, url: str, body: Any, headers: Any) -> dict[str, Any]:
+        calls.append((method, url, body))
+        return {"name": "exec-10"}
+
+    arm = ArmJobClient(
+        subscription_id="sub",
+        resource_group="rg",
+        task_job_name="ca-varsity-task",
+        sandbox_job_name="ca-varsity-sandbox",
+        token_provider=lambda: "arm-token",
+        transport=transport,
+    )
+    spec = SandboxSpec(
+        image="ghcr.io/example/sandbox@sha256:" + "a" * 64,
+        command=("python", "-m", "varsity.sandbox_worker"),
+    )
+    assert await arm.start_sandbox(spec) == "exec-10"
+    container = calls[0][2]["containers"][0]
+    assert container["resources"] == {"cpu": 2, "memory": "4Gi"}
 
 
 async def test_pipeline_crash_settles_stalled_cost_unknown() -> None:

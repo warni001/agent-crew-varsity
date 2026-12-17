@@ -753,6 +753,9 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
       ]
     }
   }
+  dependsOn: [
+    lunaDeployment
+  ]
 }
 
 // Reconcile job (issue #7): schedule-triggered liveness pass, so a
@@ -1084,6 +1087,9 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
       }
     }
   }
+  dependsOn: [
+    lunaDeployment
+  ]
 }
 
 // Scale-to-zero sandbox app: FastAPI, internal ingress, min0/max1,

@@ -223,6 +223,9 @@ def test_luna_deployment_is_serialized_after_astra() -> None:
 def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
     bicep = _BICEP.read_text()
     block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
+    depends_on = re.search(r"^  dependsOn: \[([^\]]+)\]", block, re.MULTILINE)
+    assert depends_on is not None
+    assert "lunaDeployment" in depends_on[1].split()
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
     shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env

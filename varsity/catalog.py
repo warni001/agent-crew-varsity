@@ -15,8 +15,8 @@ Meter naming is irregular ("DeepSeek V3.2" vs "DeepSeek-V4-Pro",
 "Ch Inp" vs "Cache Inp", "FW " vendor prefixes, zone markers in
 inconsistent positions), so matching is by normalized exact name
 only: lowercase, strip every non-alphanumeric character, compare.
-Use catalog_names when names differ (e.g. "6.3-astra"). No match
-means no rate row; guessing could silently misprice calls.
+Use catalog_names when names differ (e.g. "6.3-astra" or "6-luna").
+No match means no rate row; guessing could silently misprice calls.
 
 Cached/cache-write rates are taken when the catalog exposes those
 meters. When it does not, the tier's cached rate is None -- explicit,

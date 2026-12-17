@@ -7,13 +7,17 @@ green. See docs/azure-shape-audit.md for the per-surface table.
 
 import io
 import json
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from varsity.admission import ArmError, ArmJobClient
+from varsity.agents import AgentConfig
 from varsity.control import AzureTableControlStore, RowOperation
 from varsity.fence import AzureTableFenceStore, FenceRecord, FenceState
+from varsity.models import Role
 from varsity.sandbox import RemoteSandboxBackend
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from varsity.sandbox_worker import UrllibMailboxHttp
@@ -21,6 +25,8 @@ from varsity.sandbox_worker import UrllibMailboxHttp
 from test_control_store import FakeControlTable
 from test_kill_fence import FakeFenceTable
 from test_sandbox_backend import FakeBlob
+
+_BICEP = Path(__file__).parents[1] / "infra" / "main.bicep"
 
 
 def test_fake_blob_enforces_sdk_offset_validation() -> None:
@@ -193,3 +199,46 @@ async def test_table_and_blob_clients_disable_sdk_retries(
         await table_client.close()
     blob_client = _blob_service_client("https://dummy.blob.core.windows.net/")
     assert blob_client._config.retry_policy.total_retries == 0
+
+
+def test_luna_deployment_is_serialized_after_astra() -> None:
+    bicep = _BICEP.read_text()
+    assert "param deployLuna bool = true" in bicep
+    assert "param lunaCapacity int = 500" in bicep
+    block = bicep.split("resource lunaDeployment ", 1)[1].split("\n}", 1)[0]
+    assert "'Microsoft.CognitiveServices/accounts/deployments@" in block
+    assert "if (deployModels && deployLuna)" in block
+    assert "\n  parent: foundry\n  name: 'gpt-6-luna'\n" in block
+    assert re.search(r"sku: \{\s+name: 'GlobalStandard'\s+capacity: lunaCapacity\s+\}", block)
+    assert re.search(
+        r"model: \{\s+format: 'OpenAI'\s+name: 'gpt-6-luna'\s+version: '2026-09-22'\s+\}",
+        block,
+    )
+    depends_on = re.search(r"dependsOn: \[([^\]]+)\]", block)
+    assert depends_on is not None
+    assert set(depends_on[1].split()) >= {"astraDeployment", "solDeployment", "foundryProject"}
+
+
+@pytest.mark.parametrize("task", ["taskApp", "taskJob"])
+def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
+    bicep = _BICEP.read_text()
+    block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
+    task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
+    shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
+    declared_env = shared_env + task_env
+    assert re.findall(
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT))'",
+        declared_env,
+    ) == ["VARSITY_REVIEWER_MODEL"]
+    literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
+    config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
+    expected = {
+        Role.PLANNER: "gpt-6-2-sol",
+        Role.BUILDER: "gpt-6-2-sol",
+        Role.REVIEWER: "gpt-6-luna",
+        Role.AUDITOR: "gpt-6-2-sol",
+    }
+    for role, deployment in expected.items():
+        role_config = config.for_role(role)
+        assert role_config.deployment == deployment
+        assert role_config.reasoning_effort == "max"

@@ -5,6 +5,9 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.catalog import (
     CatalogError,
@@ -14,6 +17,7 @@ from varsity.catalog import (
     refresh_file,
     refresh_table,
 )
+from varsity.gate import SpendGate
 from varsity.prices import PriceTable
 
 
@@ -23,7 +27,7 @@ def item(meter: str, price: str, unit: str = "1M") -> CatalogItem:
     )
 
 
-def astra_items() -> list[CatalogItem]:
+def tiered_items() -> list[CatalogItem]:
     rows = [
         ("6.3-astra ShortCo Inp Std Gl 1M Tokens", "8"),
         ("6.3-astra ShortCo Ch Inp Std Gl 1M Tokens", "0.4"),
@@ -36,6 +40,14 @@ def astra_items() -> list[CatalogItem]:
         # Flex tier and training meters must not leak into the row.
         ("6.3-astra ShortCo Inp Flex Gl 1M Tokens", "4"),
         ("6.3-astra ShortCo Inp Training Std Gl 1M Tokens", "1"),
+        ("6-luna ShortCo Inp Std Gl 1M Tokens", "0.1"),
+        ("6-luna ShortCo Outp Std Gl 1M Tokens", "0.5"),
+        ("6-luna ShortCo Ch Inp Std Gl 1M Tokens", "0.01"),
+        ("6-luna ShortCo Cd Wr Std Gl 1M Tokens", "0.125"),
+        ("6-luna LongCo Inp Std Gl 1M Tokens", "0.2"),
+        ("6-luna LongCo Outp Std Gl 1M Tokens", "0.75"),
+        ("6-luna LongCo Ch Inp Std Gl 1M Tokens", "0.02"),
+        ("6-luna LongCo Cd Wr Std Gl 1M Tokens", "0.25"),
     ]
     return [item(meter, price) for meter, price in rows]
 
@@ -53,7 +65,7 @@ def sol_items() -> list[CatalogItem]:
 def test_refresh_updates_rates_including_cached() -> None:
     stale = PriceTable.load_default()
     stale.deployments["gpt-6-2-sol"].tiers[0].input_per_million = Decimal("99")
-    refreshed = refresh_table(stale, sol_items() + astra_items())
+    refreshed = refresh_table(stale, sol_items() + tiered_items())
     sol = refreshed.deployments["gpt-6-2-sol"].tiers[0]
     assert sol.input_per_million == Decimal("2")
     assert sol.cached_input_per_million == Decimal("0.1")
@@ -68,22 +80,49 @@ def test_refresh_updates_rates_including_cached() -> None:
     assert stale.deployments["gpt-6-2-sol"].tiers[0].input_per_million == Decimal("99")
     assert refreshed.catalog_names["gpt-6-3-astra"] == "6.3-astra"
     assert refreshed.aliases["gpt-6.3-astra"] == "gpt-6-3-astra"
+    assert refreshed.catalog_names["gpt-6-luna"] == "6-luna"
+    assert refreshed.resolve("gpt-6-luna-2026-09-22") == "gpt-6-luna"
+    # The refreshed row uses the verified rates for every meter and tier.
+    luna = stale.deployments["gpt-6-luna"]
+    assert [tier.min_input_tokens for tier in luna.tiers] == [0, 272_001]
+    assert refreshed.deployments["gpt-6-luna"] == luna
+
+
+@pytest.mark.parametrize(
+    ("input_tokens", "expected_usd"), [(272_000, "0.0437"), (272_001, "0.0749002")]
+)
+def test_spend_gate_prices_luna_at_context_boundary(input_tokens: int, expected_usd: str) -> None:
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    price = gate.capability().price
+    assert price is not None
+    response = ModelResponse(
+        parts=[],
+        model_name="gpt-6-luna",
+        usage=RequestUsage(
+            input_tokens=input_tokens,
+            output_tokens=50_000,
+            cache_read_tokens=100_000,
+            cache_write_tokens=20_000,
+        ),
+    )
+    assert price(response) == Decimal(expected_usd)
+    assert gate.blocked_reason is None
 
 
 def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:
     table_path = tmp_path / "model_prices.json"
     table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
     before = table_path.read_text()
-    # Catalog has Astra but no Sol: fail loud, write nothing.
+    # Catalog has Astra and Luna but no Sol: fail loud, write nothing.
     with pytest.raises(CatalogError, match="gpt-6-2-sol"):
-        refresh_file(table_path, astra_items())
+        refresh_file(table_path, tiered_items())
     assert table_path.read_text() == before
 
 
 def test_refresh_without_cache_meters_leaves_rate_none() -> None:
     items = [i for i in sol_items() if "Cache" not in i.meter_name and "Cd Wr" not in i.meter_name]
     refreshed = refresh_table(
-        PriceTable.load_default(), items + astra_items()
+        PriceTable.load_default(), items + tiered_items()
     )
     sol = refreshed.deployments["gpt-6-2-sol"].tiers[0]
     assert sol.cached_input_per_million is None
@@ -109,7 +148,7 @@ def test_cli_dry_run_and_write(tmp_path: Path) -> None:
     table = PriceTable.load_default()
     table.deployments["gpt-6-2-sol"].tiers[0].output_per_million = Decimal("99")
     table_path.write_text(table.model_dump_json(indent=2))
-    items = sol_items() + astra_items()
+    items = sol_items() + tiered_items()
 
     assert main(["--table", str(table_path), "--dry-run"], items=items) == 0
     assert json.loads(table_path.read_text())["deployments"]["gpt-6-2-sol"]["tiers"][0][
@@ -127,7 +166,7 @@ def test_cli_missing_model_returns_failure(tmp_path: Path) -> None:
     before = table_path.read_text()
     code = main(
         ["--table", str(table_path), "--model", "no-such-model"],
-        items=sol_items() + astra_items(),
+        items=sol_items() + tiered_items(),
     )
     assert code == 1
     assert table_path.read_text() == before
@@ -136,7 +175,7 @@ def test_cli_missing_model_returns_failure(tmp_path: Path) -> None:
 def test_cli_adds_new_model_with_display_name(tmp_path: Path) -> None:
     table_path = tmp_path / "model_prices.json"
     table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
-    items = sol_items() + astra_items() + [
+    items = sol_items() + tiered_items() + [
         item("Large 3 Inp Gl 1M Tokens", "3"),
         item("Large 3 Outp Gl 1M Tokens", "9"),
     ]

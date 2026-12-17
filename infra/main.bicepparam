@@ -1,6 +1,6 @@
 // Parameter file for infra/main.bicep. Values that vary per run
-// come from the environment; deploy.sh exports them and sources
-// no .env file. OWNER NUMBERS (his word before first deploy):
+// come from the environment; deploy.sh parses .env without sourcing
+// it. OWNER NUMBERS (his word before first deploy):
 // location, model capacities, daily ingestion cap, images.
 
 using './main.bicep'
@@ -32,15 +32,16 @@ param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.micro
 param deployModels = true
 param deploySol = true
 param deployAstra = true
+param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
-// 500 each, matching agent-crew live values (John, Dec 13). A capacity
-// raised only live by CLI is reset by the next deploy run;
-// export VARSITY_SOL_CAPACITY / VARSITY_ASTRA_CAPACITY to keep a
-// raised value. readEnvironmentVariable returns strings, hence
-// int() around string defaults.
+// 500 each. A capacity raised only live by CLI is reset by the
+// next deploy run; export the corresponding capacity variable to
+// keep a raised value. readEnvironmentVariable returns strings,
+// hence int() around string defaults.
 param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '500'))
 param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500'))
+param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '500'))
 
 // GitHub App identity (docs/github-app-setup.md). Owner-supplied
 // after creating/installing the App; not secrets. Empty until

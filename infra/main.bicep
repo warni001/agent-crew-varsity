@@ -46,11 +46,10 @@
 //     assignments exist before any revision starts). The sandbox
 //     job gets NO identity, NO secrets, NO vault/model access —
 //     builder isolation is the point of the separate job.
-//   Foundry AIServices account + gpt-6-2-sol and gpt-6-3-astra
-//     deployments, GlobalStandard, per-model toggles. Model
-//     name/version/SKU mirror the agent-crew template, where they
-//     were verified live (westus3 catalog, Dec 2026). Quota on
-//     this new account is NOT verified — deploy.sh pre-checks
+//   Foundry AIServices account + gpt-6-2-sol, gpt-6-3-astra, and
+//     gpt-6-luna deployments, GlobalStandard, per-model toggles.
+//     Model names, versions, and SKUs were verified in the
+//     westus3 catalog (Dec 2026). deploy.sh pre-checks quota
 //     warn-only, and deployModels=false deploys infra first.
 //
 // Teardown is NOT automated: no resource-group auto-delete, no
@@ -60,7 +59,7 @@
 // purge-protected Key Vault must be recovered, not purged).
 //
 // Owner numbers (his word before this goes live): location,
-// sol/astra capacities, dailyIngestionCapGb, container image.
+// model capacities, dailyIngestionCapGb, container image.
 
 targetScope = 'resourceGroup'
 
@@ -107,17 +106,23 @@ param reconcileCron string = '*/30 * * * *'
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
-@description('Set false to skip the gpt-6-2-sol deployment only. deployModels still gates both models.')
+@description('Set false to skip the gpt-6-2-sol deployment only. deployModels still gates all models.')
 param deploySol bool = true
 
-@description('Set false to skip the gpt-6-3-astra deployment only. deployModels still gates both models.')
+@description('Set false to skip the gpt-6-3-astra deployment only. deployModels still gates all models.')
 param deployAstra bool = true
+
+@description('Set false to skip the gpt-6-luna deployment only. The task reviewer still targets Luna.')
+param deployLuna bool = true
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
 param solCapacity int = 500
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6-3-astra. Owner number: 500 (John, Dec 13).')
 param astraCapacity int = 500
+
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-luna. Owner number: 500 (Dec 16).')
+param lunaCapacity int = 500
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''
@@ -428,6 +433,31 @@ resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-
   ]
 }
 
+// gpt-6-luna, GlobalStandard (westus3 catalog verified Dec 16, 2026).
+// Serialize after Astra. ARM drops dependencies on skipped deployments,
+// so also wait for Sol and the project if a predecessor is disabled.
+resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployLuna) {
+  parent: foundry
+  name: 'gpt-6-luna'
+  sku: {
+    name: 'GlobalStandard'
+    capacity: lunaCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-6-luna'
+      version: '2026-09-22'
+    }
+    versionUpgradeOption: 'OnceCurrentVersionExpired'
+  }
+  dependsOn: [
+    astraDeployment
+    solDeployment
+    foundryProject
+  ]
+}
+
 // --- Container Apps ------------------------------------------------
 
 resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
@@ -711,6 +741,10 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'sessionsigning'
             }
             {
+              name: 'VARSITY_REVIEWER_MODEL'
+              value: 'gpt-6-luna'
+            }
+            {
               name: 'AZURE_CLIENT_ID'
               value: taskIdentity.properties.clientId
             }
@@ -719,14 +753,17 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
       ]
     }
   }
+  dependsOn: [
+    lunaDeployment
+  ]
 }
 
 // Reconcile job (issue #7): schedule-triggered liveness pass, so a
 // pending disarm (kill driver died, GitHub was unreachable) is
 // driven even when the receiver has scaled to zero and its
-// in-process timer is not running. Same image, identity, secrets,
-// and env as the task job -- a reconcile pass needs the fence and
-// journal tables, the GitHub App PEM, and starting the task job
+// in-process timer is not running. Shares the task job's image,
+// identity, secrets, and shared env. A reconcile pass needs the
+// fence and journal tables, the GitHub App PEM, and starting the task job
 // (task identity already holds all of those; no new grants, and
 // deliberately no webhook secret). VARSITY_TASK_MODE=reconcile
 // selects the pass in varsity.entrypoints.task_main. Passes are
@@ -828,7 +865,7 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
 
 // Smoke job: manual only, started by the deploy rollback watch
 // after an image update (agent-crew's ca-agent-crew-smoke model).
-// Same image, identity, secrets, and env as the task job;
+// Same image, identity, secrets, and shared env as the task job;
 // VARSITY_TASK_MODE=smoke selects varsity.smoke: one small model
 // call through the role wiring, a Table probe, and a $0 spend
 // accrual read-back. Clean signal: no admission, no issue writes,
@@ -1025,6 +1062,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
+            { name: 'VARSITY_REVIEWER_MODEL', value: 'gpt-6-luna' }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
             { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }
@@ -1053,6 +1091,9 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
       }
     }
   }
+  dependsOn: [
+    lunaDeployment
+  ]
 }
 
 // Scale-to-zero sandbox app: FastAPI, internal ingress, min0/max1,
@@ -1354,6 +1395,7 @@ output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
 output solDeploymentName string = deployModels && deploySol ? 'gpt-6-2-sol' : ''
 output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-3-astra' : ''
+output lunaDeploymentName string = deployModels && deployLuna ? 'gpt-6-luna' : ''
 output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name
 output taskIdentityName string = taskIdentity.name

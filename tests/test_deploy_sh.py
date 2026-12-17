@@ -578,8 +578,9 @@ def test_dotenv_example_and_loader_audit() -> None:
     root = _DEPLOY_SH.parent.parent
     example = (root / ".env.example").read_text()
     for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
-                "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190"):
-        assert key in example
+                "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
+                "DEPLOY_LUNA=true", "VARSITY_LUNA_CAPACITY=500"):
+        assert key in example.splitlines()
     assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
     assert ".env\n" in (root / ".gitignore").read_text()
     deploy = _DEPLOY_SH.read_text()
@@ -587,6 +588,28 @@ def test_dotenv_example_and_loader_audit() -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "'VARSITY_TASK_TRANSPORT', 'queue'" in param
     assert "'VARSITY_TRANSPORT', 'http'" in param
+
+
+def test_luna_deploy_values_from_dotenv(tmp_path: Path) -> None:
+    param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))" in param
+    assert "param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '500'))" in param
+    (tmp_path / ".env").write_text("DEPLOY_LUNA=false\nVARSITY_LUNA_CAPACITY=321\n")
+    env = dict(os.environ)
+    env.pop("DEPLOY_LUNA", None)
+    env.pop("VARSITY_LUNA_CAPACITY", None)
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'set -euo pipefail\nREPO_ROOT="$1"\n'
+            + _extract_function(_DEPLOY_SH.read_text(), "load_dotenv")
+            + "load_dotenv\nprintenv DEPLOY_LUNA VARSITY_LUNA_CAPACITY\n",
+            "test", str(tmp_path),
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-2:] == ["false", "321"]
 
 
 def test_operator_foundry_review_grant() -> None:

@@ -48,9 +48,12 @@
 #      merge (smoke Job + rollback watch included); this script
 #      is for infra/bicep/secrets and first bootstrap, not
 #      image rollouts.
-#   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.3-astra.
-#      Zero quota fails the model deployments, not the rest;
-#      re-run with DEPLOY_MODELS=false to land infra first.
+#   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna.
+#      Zero quota fails the model deployments; a failed Luna
+#      deployment also blocks taskApp/taskJob updates (they
+#      depend on lunaDeployment). DEPLOY_MODELS=false skips
+#      model provisioning to land infra first, but leaves the
+#      reviewer pointed at gpt-6-luna.
 #   3. Ensures the webhook secret (github-webhook-secret) and,
 #      when VARSITY_GITHUB_APP_PEM_FILE points at the downloaded
 #      App private key, the GitHub App PEM
@@ -91,8 +94,9 @@
 # Configuration: .env (allowlisted non-secrets, parsed) < shell env;
 # defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
+#   DEPLOY_LUNA (false skips Luna provisioning, not reviewer routing),
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
-#   VARSITY_ASTRA_CAPACITY, VARSITY_DAILY_CAP_GB,
+#   VARSITY_ASTRA_CAPACITY, VARSITY_LUNA_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
 #   VARSITY_GITHUB_APP_PEM_FILE, VARSITY_BUDGET_USD,
 #   VARSITY_CUTOFF_AT, DEPLOY_SP_NAME,
@@ -146,7 +150,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_LUNA|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -171,7 +175,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
+for _var in DEPLOY_LUNA VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -383,12 +387,12 @@ fi
 # render as None), so the query pulls name.value out explicitly.
 echo "Quota pre-check (warn-only)..."
 OUT="$(az cognitiveservices usage list --location "$LOCATION" \
-  --query "[?contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6.3-astra')].{model:name.value, used:currentValue, limit:limit}" \
+  --query "[?contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6.3-astra') || contains(name.value, 'gpt-6-luna')].{model:name.value, used:currentValue, limit:limit}" \
   -o table 2>/dev/null || true)"
 if [ -n "$OUT" ]; then
   echo "$OUT"
 else
-  echo "  (no quota listed for gpt-6.2-sol / gpt-6.3-astra in $LOCATION — check the portal; DEPLOY_MODELS=false lands infra without models)"
+  echo "  (no quota listed for gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna in $LOCATION — check the portal; DEPLOY_MODELS=false lands infra without models)"
 fi
 
 # vault_secret_exists <vault> <secret>: 0 exists, 1 definitively

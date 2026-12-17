@@ -958,9 +958,13 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
           command: [
             'false'
           ]
+          // 2 vCPU / 4 GiB (owner, Dec 16): strict mypy peaks
+          // ~1.25 GiB RSS measured; 1 GiB OOM-killed it. ACA ties
+          // 2 GiB per vCPU. Keep in sync with sandboxApp and
+          // varsity/admission.py start_sandbox.
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json('2')
+            memory: '4Gi'
           }
         }
       ]
@@ -1073,7 +1077,9 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
           name: 'sandbox'
           image: sandboxImage
           command: ['python', '-m', 'varsity.sandbox_http']
-          resources: { cpu: json('0.5'), memory: '1Gi' }
+          // 2 vCPU / 4 GiB: strict mypy peaks ~1.25 GiB RSS
+          // (measured Dec 16); ACA ties 2 GiB per vCPU.
+          resources: { cpu: json('2'), memory: '4Gi' }
           env: [
             { name: 'VARSITY_SANDBOX_MODE', value: 'app' }
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }

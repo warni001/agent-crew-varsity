@@ -49,8 +49,11 @@
 #      is for infra/bicep/secrets and first bootstrap, not
 #      image rollouts.
 #   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna.
-#      Zero quota fails the model deployments, not the rest;
-#      re-run with DEPLOY_MODELS=false to land infra first.
+#      Zero quota fails the model deployments; a failed Luna
+#      deployment also blocks taskApp/taskJob updates (they
+#      depend on lunaDeployment). DEPLOY_MODELS=false skips
+#      model provisioning to land infra first, but leaves the
+#      reviewer pointed at gpt-6-luna.
 #   3. Ensures the webhook secret (github-webhook-secret) and,
 #      when VARSITY_GITHUB_APP_PEM_FILE points at the downloaded
 #      App private key, the GitHub App PEM

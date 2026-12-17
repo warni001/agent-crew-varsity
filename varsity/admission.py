@@ -933,7 +933,10 @@ class ArmJobClient:
             "env": [
                 {"name": name, "value": value} for name, value in spec.env.items()
             ],
-            "resources": {"cpu": 0.5, "memory": "1Gi"},
+            # 2 vCPU / 4 GiB (owner, Dec 16): strict mypy peaks
+            # ~1.25 GiB RSS measured; 1 GiB OOM-killed it. ACA
+            # ties 2 GiB per vCPU. Sync: infra/main.bicep sandbox.
+            "resources": {"cpu": 2, "memory": "4Gi"},
         }
         return await self._start(self._sandbox_job_name, {"containers": [container]})
 

@@ -37,6 +37,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
@@ -256,6 +257,20 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
         return response
 
 
+def _log_spend_warnings(snapshot: Any) -> None:
+    """warn_at subscriber: without it warn_at is decoration."""
+    for status in snapshot.budgets:
+        if status.warning:
+            _LOG.warning(
+                "spend budget warning name=%s spent_usd=%s limit_usd=%s "
+                "remaining_usd=%s",
+                status.budget.name,
+                status.spent.usd,
+                status.usd_limit,
+                status.remaining_usd,
+            )
+
+
 class SpendGate:
     """Budgets + admission control + per-role/per-model cost ledger."""
 
@@ -319,12 +334,15 @@ class SpendGate:
                     window="total",
                     scope=lambda ctx: ctx.deps.admission_id,
                     name="task",
+                    warn_at=0.7,
                 ),
                 # Unconfigured stop: count-only (usd omitted, as
                 # for roles below) so the total counter keeps
                 # recording while unenforced. usd=0 would mean
                 # exhausted, not disabled.
-                Budget(usd=self._total_stop, window="total", name="total")
+                Budget(
+                    usd=self._total_stop, window="total", name="total", warn_at=0.9
+                )
                 if self._total_stop is not None
                 else Budget(window="total", name="total"),
                 # Count-only: no ceiling. usd=0 would mean exhausted.
@@ -336,6 +354,7 @@ class SpendGate:
             ],
             store=self._store,
             price=price,
+            on_spend=_log_spend_warnings,
             on_unpriced="raise",
             record=self._record,
             begin=self._begin_request,

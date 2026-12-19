@@ -7,6 +7,7 @@ rather than silently falling back to input pricing.
 """
 
 import json
+import logging
 from decimal import Decimal
 from importlib import resources
 from typing import Self
@@ -16,6 +17,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_ai.usage import RequestUsage
 
 _PER_MILLION = Decimal(1_000_000)
+_LOG = logging.getLogger(__name__)
 
 
 class UnknownDeploymentError(Exception):
@@ -72,13 +74,44 @@ class PriceTable(BaseModel):
 
     def price_response(self, response: ModelResponse) -> Decimal:
         """PriceFunc for SpendLimits: Decimal cost, or raise (fail closed)."""
-        return self.price_usage(response.model_name, response.usage)
+        try:
+            return self.price_usage(response.model_name, response.usage)
+        except MissingUsageError:
+            usage = response.usage
+            _LOG.warning(
+                "unpriceable response model=%s provider_response_id=%s "
+                "finish_reason=%s usage=%s",
+                response.model_name,
+                response.provider_response_id,
+                response.finish_reason,
+                None
+                if usage is None
+                else (
+                    f"input={usage.input_tokens} output={usage.output_tokens} "
+                    f"cache_read={usage.cache_read_tokens} "
+                    f"cache_write={usage.cache_write_tokens} "
+                    f"unmeasured_requests={usage.unmeasured_requests}"
+                ),
+            )
+            raise
 
     def price_usage(self, model_name: str | None, usage: RequestUsage | None) -> Decimal:
         """Price one usage record; missing usage/unknown model raises."""
-        if usage is None or usage.unmeasured_requests or (usage.input_tokens == 0 and usage.output_tokens == 0):
+        if usage is None:
             raise MissingUsageError(
-                f"no usage on response from {model_name!r}; refusing to price at $0"
+                f"usage is None on response from {model_name!r}; "
+                "refusing to price at $0"
+            )
+        if usage.unmeasured_requests:
+            raise MissingUsageError(
+                f"provider returned no usage (unmeasured_requests="
+                f"{usage.unmeasured_requests}) for {model_name!r}; "
+                "refusing to price at $0"
+            )
+        if usage.input_tokens == 0 and usage.output_tokens == 0:
+            raise MissingUsageError(
+                f"zero input/output tokens on response from {model_name!r}; "
+                "refusing to price at $0"
             )
         prices = self.deployments.get(self.resolve(model_name))
         if prices is None:

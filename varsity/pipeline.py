@@ -39,7 +39,7 @@ from typing import Protocol
 
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
-from varsity.agents import RoleAgents
+from varsity.agents import ROLE_USAGE_LIMITS, RoleAgents
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
@@ -1050,6 +1050,7 @@ class Pipeline:
                 admission_id=state.admission.admission_id, role=Role.PLANNER
             ),
             timeout=self._remaining(state),
+            usage_limits=ROLE_USAGE_LIMITS[Role.PLANNER],
         )
         return result.output
 
@@ -1082,6 +1083,7 @@ class Pipeline:
                 ),
                 workspace=session.backend,
                 timeout=self._remaining(state),
+                usage_limits=ROLE_USAGE_LIMITS[Role.BUILDER],
             )
             state.build_summary = result.output.summary
             archive = await session.export_tree()
@@ -1295,6 +1297,7 @@ class Pipeline:
                 admission_id=state.admission.admission_id, role=Role.REVIEWER
             ),
             timeout=self._remaining(state),
+            usage_limits=ROLE_USAGE_LIMITS[Role.REVIEWER],
         )
         return result.output
 
@@ -1796,6 +1799,7 @@ class Pipeline:
                     admission_id=state.admission.admission_id, role=Role.AUDITOR
                 ),
                 timeout=self._remaining(state),
+            usage_limits=ROLE_USAGE_LIMITS[Role.AUDITOR],
             )
             return result.output
         except Exception:

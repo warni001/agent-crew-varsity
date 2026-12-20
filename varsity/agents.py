@@ -20,7 +20,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
@@ -30,6 +30,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
+    ContextUsageMeasuredEvent,
     DeduplicateFileReads,
     ReportContextUsage,
 )
@@ -372,7 +373,8 @@ def build_builder_agent(
             tokens=60_000,
             capability=DeduplicateFileReads(file_key=_read_file_key),
         ),
-        ReportContextUsage(on_usage=_log_context_usage),
+        ReportContextUsage(),
+        _LogContextUsage(),
         WarnOnCacheBusts(warn=False),
         # No working_dir: Coder requires the run workspace, which the
         # pipeline always sets to the remote sandbox.
@@ -434,8 +436,21 @@ def _read_file_key(call: ToolCallPart) -> str | None:
     return f"{args['path']}:{args.get('offset')}:{args.get('limit')}"
 
 
-def _log_context_usage(usage: Any) -> None:
-    _LOG.info("builder context estimate %s", usage)
+class _LogContextUsage(AbstractCapability[AdmissionDeps]):
+    """Log each context-usage reading; the on_usage callback is deprecated."""
+
+    @on_event(ContextUsageMeasuredEvent)
+    async def _measured(
+        self, ctx: RunContext[AdmissionDeps], event: ContextUsageMeasuredEvent
+    ) -> None:
+        _LOG.info(
+            "builder context estimate used_tokens=%s window_tokens=%s "
+            "resolved=%s fraction=%s",
+            event.used_tokens,
+            event.window_tokens,
+            event.resolved,
+            event.fraction,
+        )
 
 
 def build_role_agents(

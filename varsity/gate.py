@@ -43,7 +43,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
@@ -54,6 +53,7 @@ from pydantic_ai_harness.compaction import estimate_context_tokens
 from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
     Budget,
+    BudgetStatus,
     SpendEntry,
     SpendLimitExceeded,
     SpendLimits,
@@ -294,6 +294,22 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
                 )
         finally:
             _PRICING_BOUNDS.reset(token)
+        # warn_at logging without the deprecated on_spend callback
+        # (and without SpendRecordedEvent, whose listener would
+        # force streamed requests): read statuses back after
+        # accrual. A status failure must not kill a paid, accrued,
+        # recorded request or skip flag clearing below.
+        try:
+            _log_spend_warnings(await self.status(ctx))
+        except Exception as exc:
+            _LOG.warning(
+                "spend budget status check failed role=%s admission=%s "
+                "error=%s: %s",
+                ctx.deps.role.value,
+                ctx.deps.admission_id,
+                type(exc).__name__,
+                redact(str(exc)),
+            )
         if self.finish is not None and request_id is not None:
             await self.finish(request_id)
         return response
@@ -326,9 +342,9 @@ def _pricing_bounds(
     )
 
 
-def _log_spend_warnings(snapshot: Any) -> None:
-    """warn_at subscriber: without it warn_at is decoration."""
-    for status in snapshot.budgets:
+def _log_spend_warnings(statuses: Sequence[BudgetStatus]) -> None:
+    """warn_at logging: without it warn_at is decoration."""
+    for status in statuses:
         if status.warning:
             _LOG.warning(
                 "spend budget warning name=%s spent_usd=%s limit_usd=%s "
@@ -418,7 +434,6 @@ class SpendGate:
             ],
             store=self._store,
             price=price,
-            on_spend=_log_spend_warnings,
             on_unpriced="raise",
             record=self._record,
             begin=self._begin_request,

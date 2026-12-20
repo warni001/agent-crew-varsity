@@ -7,6 +7,8 @@ current defaults ($190 / 2026-12-26T20:08:36Z) so a deploy cannot
 silently drop either. Offline, in-memory store, zero spend.
 """
 
+import logging
+import warnings
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -178,3 +180,45 @@ def test_bicep_sets_both_knobs_explicitly_with_owner_defaults() -> None:
         "readEnvironmentVariable('VARSITY_CUTOFF_AT', '2026-12-26T20:08:36Z')"
         in bicepparam
     )
+
+
+async def test_no_deprecation_warning_and_warn_at_still_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # on_spend is deprecated; warn_at logging now reads statuses
+    # back after accrual in wrap_model_request. Building the
+    # capability and running a request through it must emit no
+    # deprecation warning, and crossing warn_at (0.7 of the $2
+    # task cap = $1.40; the call costs $1.50) must still log.
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        task_cap_usd=Decimal("2"),
+        total_stop_usd=None,
+        deadline=None,
+    )
+
+    async def fake(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(input_tokens=500_000, output_tokens=50_000),
+            model_name="gpt-6.2-sol",
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        agent = Agent(
+            FunctionModel(fake, model_name="gpt-6.2-sol"),
+            deps_type=AdmissionDeps,
+            capabilities=[gate.capability()],
+        )
+        with caplog.at_level(logging.WARNING, logger="varsity.gate"):
+            await agent.run(
+                "x",
+                deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER),
+            )
+    assert "spend budget warning name=task" in caplog.text
+    assert "spent_usd=1.5" in caplog.text
+    assert "limit_usd=2" in caplog.text

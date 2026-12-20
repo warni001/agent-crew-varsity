@@ -84,7 +84,7 @@ flowchart TB
         Q[("Queue varsity-admissions<br/>NEW: wake + scale-in signal")]
         BLOB[("Blob mailbox<br/>checkout archive only, see §6")]
         KV["Key Vault<br/>App PEM, webhook secret,<br/>session-signing private key (NEW)"]
-        FND["Foundry AIServices<br/>gpt-6-2-sol, gpt-6-3-astra"]
+        FND["Foundry AIServices<br/>gpt-6.2-sol, gpt-6.3-astra"]
         LOG["App Insights / Log Analytics<br/>0.1 GB/day cap"]
     end
     MUSE["Muse (operator)<br/>az containerapp exec"]

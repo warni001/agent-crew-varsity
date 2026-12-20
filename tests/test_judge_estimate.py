@@ -60,7 +60,7 @@ def test_canary_builder_has_deterministic_three_and_no_judge() -> None:
 def test_gated_builder_has_charged_judge() -> None:
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
     agent = build_builder_agent(
-        _scripted("gpt-6-2-sol"), gate=gate, judge_model=_scripted()
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
     names = _capability_names(agent)
     assert "_ChargedTrajectoryJudge" in names
@@ -74,7 +74,7 @@ async def test_judge_evaluation_charges_estimate_to_gate_and_ledger(
     store = InMemorySpendStore()
     gate = SpendGate(store, PriceTable.load_default())
     agent = build_builder_agent(
-        _scripted("gpt-6-2-sol"), gate=gate, judge_model=_scripted()
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
     root: Any = agent.root_capability
     judge = next(
@@ -142,7 +142,7 @@ def test_old_ledger_row_without_estimated_reads_false() -> None:
         {
             "admission_id": "issue-1",
             "role": "builder",
-            "model": "gpt-6-2-sol",
+            "model": "gpt-6.2-sol",
             "input_tokens": 10,
             "output_tokens": 5,
             "usd": "0.001",
@@ -155,10 +155,10 @@ def test_estimate_formula_worked_examples() -> None:
     table = PriceTable.load_default()
     # Sol builder, 100k input bound: 100k @ $2/M + 32768 @ $10/M.
     assert table.estimate_usage(
-        "gpt-6-2-sol", None, input_bound=100_000, output_bound=32_768
+        "gpt-6.2-sol", None, input_bound=100_000, output_bound=32_768
     ) == Decimal("0.52768")
     # Astra planner, 20k input bound: 20k @ $8/M + 16384 @ $40/M.
     # Well under the $3 task cap a flat 200k bound would blow.
     assert table.estimate_usage(
-        "gpt-6-3-astra", None, input_bound=20_000, output_bound=16_384
+        "gpt-6.3-astra", None, input_bound=20_000, output_bound=16_384
     ) == Decimal("0.81536")

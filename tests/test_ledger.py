@@ -39,23 +39,23 @@ def event(
 
 async def test_rollups_by_admission_role_model() -> None:
     ledger = InMemorySpendLedger()
-    await ledger.append(event("issue-1", Role.PLANNER, "gpt-6-2-sol", "1.5"))
-    await ledger.append(event("issue-1", Role.BUILDER, "gpt-6-2-sol", "2", cache_read=600_000))
-    await ledger.append(event("issue-1", Role.BUILDER, "gpt-6-3-astra", "4"))
-    await ledger.append(event("issue-2", Role.REVIEWER, "gpt-6-2-sol", "0.5"))
+    await ledger.append(event("issue-1", Role.PLANNER, "gpt-6.2-sol", "1.5"))
+    await ledger.append(event("issue-1", Role.BUILDER, "gpt-6.2-sol", "2", cache_read=600_000))
+    await ledger.append(event("issue-1", Role.BUILDER, "gpt-6.3-astra", "4"))
+    await ledger.append(event("issue-2", Role.REVIEWER, "gpt-6.2-sol", "0.5"))
 
     report = await ledger.report()
     assert report.total.usd == Decimal("8")
     assert report.total.requests == 4
     assert report.by_role["builder"].usd == Decimal("6")
     assert report.by_role["builder"].cache_read_tokens == 600_000
-    assert report.by_model["gpt-6-2-sol"].usd == Decimal("4")
-    assert report.by_model["gpt-6-3-astra"].requests == 1
+    assert report.by_model["gpt-6.2-sol"].usd == Decimal("4")
+    assert report.by_model["gpt-6.3-astra"].requests == 1
 
     admission = report.by_admission["issue-1"]
     assert admission.usd == Decimal("7.5")
     assert admission.by_role["planner"].usd == Decimal("1.5")
-    assert admission.by_model["gpt-6-3-astra"].usd == Decimal("4")
+    assert admission.by_model["gpt-6.3-astra"].usd == Decimal("4")
 
     scoped = await ledger.report("issue-2")
     assert scoped.total.usd == Decimal("0.5")
@@ -64,7 +64,7 @@ async def test_rollups_by_admission_role_model() -> None:
     snapshot = report.snapshot()
     assert snapshot["usd"] == "8"
     assert snapshot["by_role"]["builder"]["usd"] == "6"
-    assert snapshot["by_model"]["gpt-6-2-sol"]["requests"] == 3
+    assert snapshot["by_model"]["gpt-6.2-sol"]["requests"] == 3
 
 
 def test_empty_report() -> None:
@@ -106,8 +106,8 @@ class FakeTableClient:
 async def test_table_ledger_round_trip() -> None:
     client = FakeTableClient()
     ledger = AzureTableSpendLedger(client)
-    await ledger.append(event("issue-1", Role.PLANNER, "gpt-6-2-sol", "1.5"))
-    await ledger.append(event("issue-2", Role.BUILDER, "gpt-6-3-astra", "4"))
+    await ledger.append(event("issue-1", Role.PLANNER, "gpt-6.2-sol", "1.5"))
+    await ledger.append(event("issue-2", Role.BUILDER, "gpt-6.3-astra", "4"))
 
     assert client.entities[0]["PartitionKey"] == "spend-events"
     billionths = client.entities[0]["usd_billionths"]
@@ -145,7 +145,7 @@ async def test_gate_records_attributed_events() -> None:
     )
     # Astra alias name resolves to the deployment row: 100k @8 = $0.80
     astra_usage = RequestUsage(input_tokens=100_000, output_tokens=0)
-    await make_agent(gate, sol_usage, "gpt-6-2-sol").run(
+    await make_agent(gate, sol_usage, "gpt-6.2-sol").run(
         "plan", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
     )
     await make_agent(gate, astra_usage, "gpt-6.3-astra").run(
@@ -156,7 +156,7 @@ async def test_gate_records_attributed_events() -> None:
     assert report.total.usd == Decimal("2.66")
     assert report.by_role["planner"].usd == Decimal("1.86")
     assert report.by_role["planner"].cache_read_tokens == 600_000
-    assert report.by_model["gpt-6-3-astra"].usd == Decimal("0.8")
+    assert report.by_model["gpt-6.3-astra"].usd == Decimal("0.8")
     assert report.by_admission["issue-1"].requests == 2
 
 
@@ -173,10 +173,10 @@ async def test_gate_records_failed_attempts() -> None:
         return ModelResponse(
             parts=[TextPart("ok")],
             usage=RequestUsage(input_tokens=100_000, output_tokens=0),
-            model_name="gpt-6-2-sol",
+            model_name="gpt-6.2-sol",
             failed_attempts=[
                 ModelRequestAttempt(
-                    model_name="gpt-6-3-astra",
+                    model_name="gpt-6.3-astra",
                     outcome="rejected",
                     timestamp=datetime.now(UTC),
                     duration=timedelta(seconds=1),
@@ -186,7 +186,7 @@ async def test_gate_records_failed_attempts() -> None:
         )
 
     agent = Agent(
-        FunctionModel(fake, model_name="gpt-6-2-sol"),
+        FunctionModel(fake, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         capabilities=[gate.capability()],
     )
@@ -196,7 +196,7 @@ async def test_gate_records_failed_attempts() -> None:
     report = await gate.cost_report()
     # Sol 100k @2 = $0.20 committed + Astra 100k @8 = $0.80 failed attempt.
     assert report.total.usd == Decimal("1")
-    assert report.by_model["gpt-6-3-astra"].usd == Decimal("0.8")
+    assert report.by_model["gpt-6.3-astra"].usd == Decimal("0.8")
     events = await gate.ledger.events()
     assert [e.failed_attempt for e in events] == [True, False]
 
@@ -212,7 +212,7 @@ async def test_ledger_write_failure_blocks_admissions() -> None:
     )
     usage = RequestUsage(input_tokens=1000, output_tokens=10)
     with pytest.raises(Exception):
-        await make_agent(gate, usage, "gpt-6-2-sol").run(
+        await make_agent(gate, usage, "gpt-6.2-sol").run(
             "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER)
         )
     assert gate.blocked_reason is not None

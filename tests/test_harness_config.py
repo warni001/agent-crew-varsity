@@ -61,11 +61,11 @@ def test_read_file_key_includes_range() -> None:
 def test_missing_usage_cases_distinct() -> None:
     table = PriceTable.load_default()
     with pytest.raises(MissingUsageError, match="usage is None"):
-        table.price_usage("gpt-6-2-sol", None)
+        table.price_usage("gpt-6.2-sol", None)
     with pytest.raises(MissingUsageError, match="unmeasured_requests=1"):
-        table.price_usage("gpt-6-2-sol", RequestUsage(unmeasured_requests=1))
+        table.price_usage("gpt-6.2-sol", RequestUsage(unmeasured_requests=1))
     with pytest.raises(MissingUsageError, match="zero input/output"):
-        table.price_usage("gpt-6-2-sol", RequestUsage())
+        table.price_usage("gpt-6.2-sol", RequestUsage())
 
 
 def test_builder_construction_no_deprecation_warning() -> None:

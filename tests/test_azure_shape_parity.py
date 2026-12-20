@@ -236,10 +236,10 @@ def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
-        Role.PLANNER: "gpt-6-2-sol",
-        Role.BUILDER: "gpt-6-2-sol",
+        Role.PLANNER: "gpt-6.2-sol",
+        Role.BUILDER: "gpt-6.2-sol",
         Role.REVIEWER: "gpt-6-luna",
-        Role.AUDITOR: "gpt-6-2-sol",
+        Role.AUDITOR: "gpt-6.2-sol",
     }
     # Effort defaults: max every role; the dollar gate bounds cost.
     expected_effort = {

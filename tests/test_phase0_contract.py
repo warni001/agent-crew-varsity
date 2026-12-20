@@ -29,7 +29,7 @@ USAGE = RequestUsage(input_tokens=500_000, output_tokens=50_000)
 
 
 def make_agent(gate: SpendGate, calls: list[int], usage: RequestUsage = USAGE,
-               model_name: str = "gpt-6-2-sol") -> Agent[AdmissionDeps, str]:
+               model_name: str = "gpt-6.2-sol") -> Agent[AdmissionDeps, str]:
     async def fake(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append(1)
         return ModelResponse(
@@ -180,12 +180,12 @@ def test_astra_long_context_tier() -> None:
     short = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(input_tokens=100_000, output_tokens=0),
-        model_name="gpt-6-3-astra",
+        model_name="gpt-6.3-astra",
     )
     long = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(input_tokens=300_000, output_tokens=0),
-        model_name="gpt-6-3-astra",
+        model_name="gpt-6.3-astra",
     )
     assert table.price_response(short) == Decimal("0.8")   # 100k @ $8/M
     assert table.price_response(long) == Decimal("4.8")    # 300k @ $16/M

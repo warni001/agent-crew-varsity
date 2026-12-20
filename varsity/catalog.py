@@ -56,7 +56,7 @@ FETCH_TIMEOUT_SECONDS = 30
 
 #: Short/long context tiers from Std Global meters, threshold 272K
 #: input tokens (long tier applies above it, to the whole call).
-TIERED_DEPLOYMENTS = frozenset({"gpt-6-luna", "gpt-6-3-astra"})
+TIERED_DEPLOYMENTS = frozenset({"gpt-6-luna", "gpt-6.3-astra"})
 TIER_THRESHOLD_TOKENS = 272_000
 
 _ZONE = r"(?:dz|gl|dzone|glbl|regnl)"

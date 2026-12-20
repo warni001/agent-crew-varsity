@@ -203,6 +203,8 @@ class FakeGitHub:
         self.review_state = "APPROVED"
         self.review_head: str | None = None  # None = current head
         self.reviews: list[Review] | None = None  # explicit override
+        # Per-read review lists (approval arriving mid-poll).
+        self.review_sequence: deque[list[Review]] = deque()
         # CI knobs: a deque of per-read check lists, else green.
         self.check_sequence: deque[list[CheckRun]] = deque()
         self.comments: list[Comment] = []
@@ -294,6 +296,8 @@ class FakeGitHub:
 
     async def list_reviews(self, repo: str, number: int) -> list[Review]:
         self.events.append("list-reviews")
+        if self.review_sequence:
+            return self.review_sequence.popleft()
         if self.reviews is not None:
             return list(self.reviews)
         return [
@@ -977,20 +981,34 @@ async def test_no_push_or_pr_before_test_gate_passes(tmp_path: Path) -> None:
     assert calls.count("builder") == 2
 
 
+def _bound_spent_ship(pipeline: Pipeline) -> Pipeline:
+    from dataclasses import replace
+
+    return replace(
+        pipeline,
+        config=PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0.05),
+    )
+
+
 async def test_missing_collaborator_approval_ships_ready_not_armed(
     tmp_path: Path,
 ) -> None:
     # The reviewer LLM approved; nobody with write access has.
     # That verdict must not be confused with collaborator approval.
-    pipeline, events, _, _ = make_pipeline(tmp_path)
+    # Ship polls for approval; bound expiry stays READY, unarmed.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     github.reviews = []
-    outcome = await pipeline.run_task(ADMISSION)
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
-    assert "mark-ready" in events
     assert "arm" not in events
     assert "direct-merge" not in events
     assert any("awaiting collaborator approval" in f for f in outcome.findings)
+    assert any("approval still pending" in f for f in outcome.findings)
 
 
 @pytest.mark.parametrize(
@@ -1004,13 +1022,42 @@ async def test_missing_collaborator_approval_ships_ready_not_armed(
 async def test_unusable_approval_does_not_arm(
     tmp_path: Path, knob: str, value: str, finding: str
 ) -> None:
-    pipeline, events, _, _ = make_pipeline(tmp_path)
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     setattr(github, knob, value)
-    outcome = await pipeline.run_task(ADMISSION)
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
     assert "arm" not in events
     assert any(finding in f for f in outcome.findings)
+    if value == "CHANGES_REQUESTED":
+        # Terminal: one approval check, no polling to bound expiry.
+        assert events.count("list-reviews") == 1
+
+
+async def test_approval_arriving_mid_poll_arms(tmp_path: Path) -> None:
+    # Approver acts after the PR is ready: first polls see no
+    # approval, then it lands and ship proceeds to arm/merge.
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    approved = [
+        Review.model_validate(
+            {
+                "id": 1,
+                "state": "APPROVED",
+                "commit_id": github.workspace.head,
+                "user": {"login": github.approver, "type": "User"},
+            }
+        )
+    ]
+    github.review_sequence = deque([[], [], approved, approved])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert events.count("list-reviews") >= 3
+    assert "arm" in events
 
 
 async def test_ci_watch_waits_for_green_before_arming(tmp_path: Path) -> None:

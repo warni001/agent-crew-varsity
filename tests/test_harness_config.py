@@ -6,9 +6,11 @@ import warnings
 
 import pytest
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models.function import FunctionModel
-from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 
 from varsity.agents import (
     ROLE_DEFAULT_EFFORT,
@@ -22,6 +24,13 @@ from varsity.agents import (
 )
 from varsity.models import Role
 from varsity.prices import MissingUsageError, PriceTable
+
+
+def test_suite_guards_block_model_requests_and_harness_deprecations() -> None:
+    with pytest.raises(RuntimeError, match="Model requests are not allowed"):
+        check_allow_model_requests()
+    with pytest.raises(HarnessDeprecationWarning, match="test harness deprecation"):
+        warnings.warn("test harness deprecation", HarnessDeprecationWarning)
 
 
 def test_builder_limits_per_request_backstop_only() -> None:

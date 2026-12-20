@@ -64,28 +64,44 @@ def sol_items() -> list[CatalogItem]:
 
 def test_refresh_updates_rates_including_cached() -> None:
     stale = PriceTable.load_default()
-    stale.deployments["gpt-6-2-sol"].tiers[0].input_per_million = Decimal("99")
+    stale.deployments["gpt-6.2-sol"].tiers[0].input_per_million = Decimal("99")
     refreshed = refresh_table(stale, sol_items() + tiered_items())
-    sol = refreshed.deployments["gpt-6-2-sol"].tiers[0]
+    sol = refreshed.deployments["gpt-6.2-sol"].tiers[0]
     assert sol.input_per_million == Decimal("2")
     assert sol.cached_input_per_million == Decimal("0.1")
     assert sol.cache_write_per_million == Decimal("2.5")
-    astra = refreshed.deployments["gpt-6-3-astra"].tiers
+    astra = refreshed.deployments["gpt-6.3-astra"].tiers
     assert [t.min_input_tokens for t in astra] == [0, 272_001]
     assert astra[0].cached_input_per_million == Decimal("0.4")
     assert astra[1].input_per_million == Decimal("16")
     assert astra[1].output_per_million == Decimal("60")
     assert astra[1].cache_write_per_million == Decimal("20")
     # Input table untouched; aliases/catalog names preserved.
-    assert stale.deployments["gpt-6-2-sol"].tiers[0].input_per_million == Decimal("99")
-    assert refreshed.catalog_names["gpt-6-3-astra"] == "6.3-astra"
-    assert refreshed.aliases["gpt-6.3-astra"] == "gpt-6-3-astra"
+    assert stale.deployments["gpt-6.2-sol"].tiers[0].input_per_million == Decimal("99")
+    assert refreshed.catalog_names["gpt-6.3-astra"] == "6.3-astra"
+    assert refreshed.aliases["gpt-6-3-astra"] == "gpt-6.3-astra"
+    assert refreshed.aliases["gpt-6-2-sol"] == "gpt-6.2-sol"
     assert refreshed.catalog_names["gpt-6-luna"] == "6-luna"
     assert refreshed.resolve("gpt-6-luna-2026-09-22") == "gpt-6-luna"
     # The refreshed row uses the verified rates for every meter and tier.
     luna = stale.deployments["gpt-6-luna"]
     assert [tier.min_input_tokens for tier in luna.tiers] == [0, 272_001]
     assert refreshed.deployments["gpt-6-luna"] == luna
+
+
+def test_hyphenated_deployment_names_still_resolve_via_alias() -> None:
+    # Pre-rename ledger rows carry hyphenated deployment names; they must
+    # keep pricing against the dotted primary rows.
+    table = PriceTable.load_default()
+    usage = RequestUsage(input_tokens=1_000_000, output_tokens=100_000)
+    assert table.resolve("gpt-6-2-sol") == "gpt-6.2-sol"
+    assert table.resolve("gpt-6-3-astra") == "gpt-6.3-astra"
+    assert table.price_usage("gpt-6-2-sol", usage) == table.price_usage(
+        "gpt-6.2-sol", usage
+    )
+    assert table.price_usage("gpt-6-3-astra", usage) == table.price_usage(
+        "gpt-6.3-astra", usage
+    )
 
 
 @pytest.mark.parametrize(
@@ -114,7 +130,7 @@ def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:
     table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
     before = table_path.read_text()
     # Catalog has Astra and Luna but no Sol: fail loud, write nothing.
-    with pytest.raises(CatalogError, match="gpt-6-2-sol"):
+    with pytest.raises(CatalogError, match="gpt-6.2-sol"):
         refresh_file(table_path, tiered_items())
     assert table_path.read_text() == before
 
@@ -124,7 +140,7 @@ def test_refresh_without_cache_meters_leaves_rate_none() -> None:
     refreshed = refresh_table(
         PriceTable.load_default(), items + tiered_items()
     )
-    sol = refreshed.deployments["gpt-6-2-sol"].tiers[0]
+    sol = refreshed.deployments["gpt-6.2-sol"].tiers[0]
     assert sol.cached_input_per_million is None
     assert sol.cache_write_per_million is None
 
@@ -146,18 +162,18 @@ def test_dedup_lowest_region_and_unit_scaling() -> None:
 def test_cli_dry_run_and_write(tmp_path: Path) -> None:
     table_path = tmp_path / "model_prices.json"
     table = PriceTable.load_default()
-    table.deployments["gpt-6-2-sol"].tiers[0].output_per_million = Decimal("99")
+    table.deployments["gpt-6.2-sol"].tiers[0].output_per_million = Decimal("99")
     table_path.write_text(table.model_dump_json(indent=2))
     items = sol_items() + tiered_items()
 
     assert main(["--table", str(table_path), "--dry-run"], items=items) == 0
-    assert json.loads(table_path.read_text())["deployments"]["gpt-6-2-sol"]["tiers"][0][
+    assert json.loads(table_path.read_text())["deployments"]["gpt-6.2-sol"]["tiers"][0][
         "output_per_million"
     ] == "99"
 
     assert main(["--table", str(table_path)], items=items) == 0
     written = PriceTable.model_validate(json.loads(table_path.read_text()))
-    assert written.deployments["gpt-6-2-sol"].tiers[0].output_per_million == Decimal("10")
+    assert written.deployments["gpt-6.2-sol"].tiers[0].output_per_million == Decimal("10")
 
 
 def test_cli_missing_model_returns_failure(tmp_path: Path) -> None:

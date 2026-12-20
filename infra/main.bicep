@@ -46,7 +46,7 @@
 //     assignments exist before any revision starts). The sandbox
 //     job gets NO identity, NO secrets, NO vault/model access —
 //     builder isolation is the point of the separate job.
-//   Foundry AIServices account + gpt-6-2-sol, gpt-6-3-astra, and
+//   Foundry AIServices account + gpt-6.2-sol, gpt-6.3-astra, and
 //     gpt-6-luna deployments, GlobalStandard, per-model toggles.
 //     Model names, versions, and SKUs were verified in the
 //     westus3 catalog (Dec 2026). deploy.sh pre-checks quota
@@ -106,19 +106,19 @@ param reconcileCron string = '*/30 * * * *'
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
-@description('Set false to skip the gpt-6-2-sol deployment only. deployModels still gates all models.')
+@description('Set false to skip the gpt-6.2-sol deployment only. deployModels still gates all models.')
 param deploySol bool = true
 
-@description('Set false to skip the gpt-6-3-astra deployment only. deployModels still gates all models.')
+@description('Set false to skip the gpt-6.3-astra deployment only. deployModels still gates all models.')
 param deployAstra bool = true
 
 @description('Set false to skip the gpt-6-luna deployment only. The task reviewer still targets Luna.')
 param deployLuna bool = true
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6.2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
 param solCapacity int = 500
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-3-astra. Owner number: 500 (John, Dec 13).')
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6.3-astra. Owner number: 500 (John, Dec 13).')
 param astraCapacity int = 500
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6-luna. Owner number: 500 (Dec 16).')
@@ -389,7 +389,7 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-0
 // agent-crew template, verified in the westus3 catalog Dec 2026).
 resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deploySol) {
   parent: foundry
-  name: 'gpt-6-2-sol'
+  name: 'gpt-6.2-sol'
   sku: {
     name: 'GlobalStandard'
     capacity: solCapacity
@@ -415,7 +415,7 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
 // still orders Astra after the (skipped) Sol deployment.
 resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployAstra) {
   parent: foundry
-  name: 'gpt-6-3-astra'
+  name: 'gpt-6.3-astra'
   sku: {
     name: 'GlobalStandard'
     capacity: astraCapacity
@@ -1393,8 +1393,8 @@ output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
-output solDeploymentName string = deployModels && deploySol ? 'gpt-6-2-sol' : ''
-output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6-3-astra' : ''
+output solDeploymentName string = deployModels && deploySol ? 'gpt-6.2-sol' : ''
+output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6.3-astra' : ''
 output lunaDeploymentName string = deployModels && deployLuna ? 'gpt-6-luna' : ''
 output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name

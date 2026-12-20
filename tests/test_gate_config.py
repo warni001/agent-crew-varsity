@@ -72,11 +72,11 @@ async def test_unset_budget_still_records_total_counter() -> None:
             parts=[TextPart("ok")],
             # $1.50/call at bundled sol rates.
             usage=RequestUsage(input_tokens=500_000, output_tokens=50_000),
-            model_name="gpt-6-2-sol",
+            model_name="gpt-6.2-sol",
         )
 
     agent = Agent(
-        FunctionModel(fake, model_name="gpt-6-2-sol"),
+        FunctionModel(fake, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         capabilities=[gate.capability()],
     )

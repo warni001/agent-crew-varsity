@@ -587,7 +587,7 @@ def _flag_agent(
     model: Callable[[list[ModelMessage], AgentInfo], Any],
 ) -> Agent[AdmissionDeps, str]:
     return Agent(
-        FunctionModel(model, model_name="gpt-6-2-sol"),
+        FunctionModel(model, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         capabilities=[gate.capability()],
     )
@@ -597,7 +597,7 @@ def _ok_model(calls: list[str], label: str = "ok") -> Any:
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append(label)
         return ModelResponse(
-            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6.2-sol"
         )
 
     return model
@@ -612,7 +612,7 @@ async def test_flag_marked_before_call_and_cleared_after_accrual() -> None:
         # The flag must already be durable while the request runs.
         seen.append(fake.entities["current"][0]["admission_id"])
         return ModelResponse(
-            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6.2-sol"
         )
 
     await _flag_agent(gate, model).run(
@@ -696,7 +696,7 @@ async def test_missing_usage_estimates_and_clears_flag_for_new_process() -> None
         return ModelResponse(
             parts=[TextPart("ok")],
             usage=RequestUsage(unmeasured_requests=1),
-            model_name="gpt-6-2-sol",
+            model_name="gpt-6.2-sol",
         )
 
     result = await _flag_agent(gate, no_usage).run(
@@ -846,7 +846,7 @@ async def test_concurrent_request_refused_while_one_unresolved() -> None:
         started.set()
         await release.wait()
         return ModelResponse(
-            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6-2-sol"
+            parts=[TextPart("ok")], usage=_FLAG_USAGE, model_name="gpt-6.2-sol"
         )
 
     task = asyncio.create_task(

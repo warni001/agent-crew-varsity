@@ -75,11 +75,11 @@ def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str
         return ModelResponse(
             parts=[ToolCallPart(tool.name, args)],
             usage=RequestUsage(input_tokens=1000, output_tokens=100),
-            model_name="gpt-6-2-sol",
+            model_name="gpt-6.2-sol",
         )
 
     return Agent(
-        FunctionModel(fake, model_name="gpt-6-2-sol"),
+        FunctionModel(fake, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         output_type=output_type,
         capabilities=[gate.capability()],
@@ -1169,7 +1169,7 @@ async def test_outcome_cost_unknown_while_own_request_unresolved(
         SpendEvent(
             admission_id="adm-1",
             role=Role.PLANNER,
-            model="gpt-6-2-sol",
+            model="gpt-6.2-sol",
             input_tokens=1000,
             cache_read_tokens=0,
             cache_write_tokens=0,

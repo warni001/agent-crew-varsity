@@ -1,6 +1,6 @@
 {
   "deployments": {
-    "gpt-6-2-sol": {
+    "gpt-6.2-sol": {
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -11,7 +11,7 @@
         }
       ]
     },
-    "gpt-6-3-astra": {
+    "gpt-6.3-astra": {
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -49,14 +49,14 @@
     }
   },
   "catalog_names": {
-    "gpt-6-3-astra": "6.3-astra",
+    "gpt-6.3-astra": "6.3-astra",
     "gpt-6-luna": "6-luna"
   },
   "aliases": {
-    "gpt-6.2-sol": "gpt-6-2-sol",
-    "gpt-6.2-sol-2026-11-17": "gpt-6-2-sol",
-    "gpt-6.3-astra": "gpt-6-3-astra",
-    "gpt-6.3-astra-2026-12-11": "gpt-6-3-astra",
+    "gpt-6-2-sol": "gpt-6.2-sol",
+    "gpt-6.2-sol-2026-11-17": "gpt-6.2-sol",
+    "gpt-6-3-astra": "gpt-6.3-astra",
+    "gpt-6.3-astra-2026-12-11": "gpt-6.3-astra",
     "gpt-6-luna-2026-09-22": "gpt-6-luna"
   }
 }

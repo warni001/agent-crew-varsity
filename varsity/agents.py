@@ -159,10 +159,10 @@ class RoleModelConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     foundry_endpoint: str
-    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
-    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
-    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
-    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6-2-sol")
+    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentConfig":
@@ -173,7 +173,7 @@ class AgentConfig:
 
         def role_config(role: Role) -> RoleModelConfig:
             prefix = f"VARSITY_{role.value.upper()}"
-            deployment = values.get(f"{prefix}_MODEL", "gpt-6-2-sol").strip()
+            deployment = values.get(f"{prefix}_MODEL", "gpt-6.2-sol").strip()
             effort = values.get(
                 f"{prefix}_REASONING_EFFORT", ROLE_DEFAULT_EFFORT[role]
             ).strip().lower()

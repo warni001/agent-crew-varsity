@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.azure import AzureProvider
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
@@ -34,12 +35,24 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles
+from pydantic_ai_harness.require_verification import RequireVerification
+from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 from varsity.gate import SpendGate
-from varsity.models import AdmissionDeps, BuildReport, Plan, Prescription, Role, Verdict
+from varsity.models import (
+    ROLE_MAX_TOKENS as ROLE_MAX_TOKENS,
+    AdmissionDeps,
+    BuildReport,
+    Plan,
+    Prescription,
+    Role,
+    Verdict,
+)
+
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 _EFFORTS: frozenset[str] = frozenset(
@@ -66,13 +79,6 @@ BUILDER_USAGE_LIMITS = UsageLimits(
 # because omitting usage_limits would silently restore the core
 # default request_limit=50.
 NO_USAGE_LIMITS = UsageLimits(request_limit=None)
-# Caps reasoning+visible together; too tight wastes the input spend.
-ROLE_MAX_TOKENS: dict[Role, int] = {
-    Role.BUILDER: 32_768,
-    Role.PLANNER: 16_384,
-    Role.REVIEWER: 16_384,
-    Role.AUDITOR: 24_576,
-}
 # Max effort every role: the dollar gate bounds the cost of thinking
 # harder, and a weaker plan or prescription wastes the builder spend
 # downstream of it.
@@ -263,11 +269,69 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
     }
 
 
+# Trajectory judge cadence/window: Harness defaults, owner-approved
+# for merge review (Dec 20, 2026). The estimate bound covers the
+# 20k-token trajectory window plus judge instructions/framing, and
+# the judge agent's own max_tokens cap below.
+JUDGE_EVERY = 10
+JUDGE_WINDOW = 20_000
+JUDGE_INPUT_BOUND = 22_000
+JUDGE_OUTPUT_BOUND = 1_024
+JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
+You are shown the most recent slice of its trajectory as JSON entries.
+Deliver exactly one verdict: all-good when the run is on track, or
+steer with a short, specific, actionable correction. Steering
+interrupts the running agent, so steer only when worth it.
+Review focus: rereading files that have not changed; context
+ballooning through large-file reads instead of grep or range reads;
+work drifting off the plan; claiming verification without running it."""
+
+
+@dataclass(kw_only=True)
+class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
+    """TrajectoryJudge whose evaluations are charged to the spend gate.
+
+    The judge runs its own agent concurrently with the builder, with
+    no gate capability and no admission deps, and the gate's single
+    unresolved-request flag would collide with the builder's
+    in-flight request -- so judge calls cannot route through the
+    normal gate path. Instead each evaluation first charges a
+    bounded worst-case estimate through SpendGate.charge_estimate
+    (task/total/role counters + estimated ledger row), so judge
+    spend is inside the $3/$190 totals, never silent undercount.
+    shortcut: estimate, not exact usage; upgrade if the judge ever
+    exposes per-evaluation usage to charge exactly.
+    """
+
+    gate: SpendGate
+    deployment: str
+
+    async def _evaluate(
+        self,
+        ctx: RunContext[AdmissionDeps],
+        prompt: str,
+        usage_limits: UsageLimits | None,
+    ) -> None:
+        await self.gate.charge_estimate(
+            ctx.deps,
+            self.deployment,
+            input_bound=JUDGE_INPUT_BOUND,
+            output_bound=JUDGE_OUTPUT_BOUND,
+        )
+        await super()._evaluate(ctx, prompt, usage_limits)
+
+
+def _log_judge_verdict(verdict: Any) -> None:
+    _LOG.info("trajectory judge verdict %s", verdict)
+
+
 def build_builder_agent(
     model: Model,
     *,
     gate: SpendGate | None = None,
     settings: OpenAIResponsesModelSettings | None = None,
+    judge_model: Model | None = None,
+    judge_deployment: str = "gpt-6-luna",
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
@@ -283,6 +347,26 @@ def build_builder_agent(
         capabilities.append(gate_capability)
         # ~30 tokens/request pacing signal; dollar gate is authority.
         capabilities.append(ReportRemainingBudget(gate_capability))
+        if judge_model is not None:
+            # Judge only with a gate: a billable judge must never
+            # pair with the gate=None scripted canary.
+            capabilities.append(
+                _ChargedTrajectoryJudge(
+                    gate=gate,
+                    deployment=judge_deployment,
+                    agent=Agent(
+                        judge_model,
+                        instructions=JUDGE_INSTRUCTIONS,
+                        model_settings=ModelSettings(max_tokens=JUDGE_OUTPUT_BOUND),
+                        # One evaluation, one billed call: output
+                        # retries would spend past the charged bound.
+                        retries=0,
+                    ),
+                    every=JUDGE_EVERY,
+                    window=JUDGE_WINDOW,
+                    on_verdict=_log_judge_verdict,
+                )
+            )
     capabilities += [
         CompactionThreshold(
             tokens=60_000,
@@ -314,6 +398,13 @@ def build_builder_agent(
             unrestricted_filesystem=False,
             max_image_side=None,
         ),
+        # Deterministic, no model cost. RepairToolArguments is
+        # already composed by Coder (pinned by test), so it is not
+        # added twice. RequireVerification defaults match how the
+        # builder runs checks in the sandbox (uv run pytest/mypy
+        # from the workspace root) and exempt *.md edits.
+        RequireVerification(),
+        ReportStaleFiles(),
     ]
     return Agent(
         model,
@@ -412,7 +503,11 @@ def build_role_agents(
             capabilities=list(capabilities),
         ),
         builder=build_builder_agent(
-            resolved[Role.BUILDER], gate=gate, settings=settings(Role.BUILDER)
+            resolved[Role.BUILDER],
+            gate=gate,
+            settings=settings(Role.BUILDER),
+            judge_model=resolved[Role.REVIEWER] if gate is not None else None,
+            judge_deployment=config.for_role(Role.REVIEWER).deployment,
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

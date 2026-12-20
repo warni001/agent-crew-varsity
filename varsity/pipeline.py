@@ -1312,8 +1312,13 @@ class Pipeline:
 
     async def _approval_blocker(
         self, state: _State, pr: PullRequest, head: str
-    ) -> str | None:
-        """None iff a write collaborator approved this exact head.
+    ) -> tuple[str | None, bool]:
+        """(blocker, terminal); blocker None iff approved at head.
+
+        Terminal means polling cannot fix it: a write
+        collaborator's outstanding changes-requested. Missing or
+        stale-head approval is not terminal -- the approver acts
+        after the PR is ready, so ship polls for it.
 
         The reviewer LLM's verdict is not this approval (issue
         #10): crew PRs are App-authored and approved by a write
@@ -1347,7 +1352,8 @@ class Pipeline:
             if review.state == "CHANGES_REQUESTED":
                 return (
                     f"collaborator {login} requested changes; PR is "
-                    "ready awaiting collaborator re-review, not armed"
+                    "ready awaiting collaborator re-review, not armed",
+                    True,
                 )
             if review.state == "APPROVED":
                 if review.commit_id == head:
@@ -1355,19 +1361,20 @@ class Pipeline:
                 else:
                     stale.append(login)
         if approved:
-            return None
+            return None, False
         if stale:
             return (
                 "collaborator approval is for a superseded head "
                 f"({', '.join(stale)}), not {head}; PR is ready "
                 "awaiting collaborator approval of the reviewed "
-                "head, not armed"
+                "head, not armed",
+                False,
             )
         return (
             "no write-collaborator approval of the reviewed head "
             f"{head} on PR #{pr.number}; PR is ready awaiting "
-            "collaborator approval, not armed. After approval, "
-            "re-admit the issue to ship, or merge manually"
+            "collaborator approval, not armed",
+            False,
         )
 
     @staticmethod
@@ -1458,6 +1465,39 @@ class Pipeline:
                 return "green", []
             if not await self._sleep_watch(state):
                 return "pending", waiting
+
+    async def _watch_approval(
+        self, state: _State, head: str
+    ) -> tuple[str, str | None]:
+        """Poll for collaborator approval at the reviewed head.
+
+        The approver acts after the PR is ready, so a single
+        check at ship time always races them. Same watch bound
+        and cadence as _watch_checks. Returns (kind, blocker):
+        approved / changes_requested (terminal, stop polling) /
+        pending (bound spent) / merged / closed.
+        """
+        while True:
+            await self._check_not_cancelled(state)
+            pr = await self._read_pr(state)
+            if pr.head_sha != head:
+                raise PipelineStall(
+                    "PR head moved during approval watch; refusing "
+                    "to ship an unreviewed head"
+                )
+            if pr.is_merged:
+                return "merged", None
+            if pr.is_closed:
+                return "closed", None
+            blocker, terminal = await self._approval_blocker(
+                state, pr, head
+            )
+            if blocker is None:
+                return "approved", None
+            if terminal:
+                return "changes_requested", blocker
+            if not await self._sleep_watch(state):
+                return "pending", blocker
 
     async def _watch_armed(
         self, state: _State, head: str
@@ -1632,8 +1672,19 @@ class Pipeline:
             ]
             return await self._outcome(state, TaskStatus.READY)
 
-        blocker = await self._approval_blocker(state, pr, head)
+        kind, blocker = await self._watch_approval(state, head)
+        if kind == "merged":
+            return await self._outcome(state, TaskStatus.MERGED)
+        if kind == "closed":
+            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
         if blocker is not None:
+            if kind == "pending":
+                blocker = (
+                    f"{blocker}; approval still pending when the "
+                    "watch bound expired. PR is ready, not armed; "
+                    "re-admit the issue to revisit shipping, or "
+                    "merge manually"
+                )
             state.findings = [*state.findings, blocker]
             if already_armed:
                 state.findings = [
@@ -1686,7 +1737,7 @@ class Pipeline:
             return await self._outcome(state, TaskStatus.MERGED)
         if pr.is_closed:
             return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
-        blocker = await self._approval_blocker(state, pr, head)
+        blocker, _ = await self._approval_blocker(state, pr, head)
         if blocker is not None:
             state.findings = [*state.findings, blocker]
             status = TaskStatus.ARMED if already_armed else TaskStatus.READY
@@ -1725,7 +1776,7 @@ class Pipeline:
                 return await self._outcome(state, TaskStatus.MERGED)
             if pr.auto_merge_armed:
                 return await self._watch_armed(state, head)
-            blocker = await self._approval_blocker(state, pr, head)
+            blocker, _ = await self._approval_blocker(state, pr, head)
             runs = await self.github.list_check_runs(
                 state.admission.repo, head
             )

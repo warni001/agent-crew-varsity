@@ -1,4 +1,4 @@
-"""Harness configuration owner-approved Dec 19, 2026: resolved values pinned."""
+"""Harness configuration: dollar gate is sole cost authority; values pinned."""
 
 import pytest
 from pydantic_ai.messages import ToolCallPart
@@ -7,7 +7,8 @@ from pydantic_ai.usage import RequestUsage
 from varsity.agents import (
     ROLE_DEFAULT_EFFORT,
     ROLE_MAX_TOKENS,
-    ROLE_USAGE_LIMITS,
+    BUILDER_USAGE_LIMITS,
+    NO_USAGE_LIMITS,
     AgentConfig,
     _read_file_key,
 )
@@ -15,18 +16,26 @@ from varsity.models import Role
 from varsity.prices import MissingUsageError, PriceTable
 
 
-def test_role_limits_below_price_tier_step() -> None:
-    for limits in ROLE_USAGE_LIMITS.values():
-        assert limits.per_request_input_tokens_limit == 200_000
-        assert limits.input_tokens_limit is None  # cache reads not punished
-    assert ROLE_USAGE_LIMITS[Role.BUILDER].request_limit == 40
+def test_builder_limits_per_request_backstop_only() -> None:
+    # Sole token limit: bounds the spend gate's crossing call and guards
+    # overflow while Sol's window is unverified. No request/tool/output
+    # or cumulative-input caps -- the dollar gate is cost authority.
+    assert BUILDER_USAGE_LIMITS.per_request_input_tokens_limit == 200_000
+    assert BUILDER_USAGE_LIMITS.request_limit is None
+    assert BUILDER_USAGE_LIMITS.tool_calls_limit is None
+    assert BUILDER_USAGE_LIMITS.input_tokens_limit is None
+    assert BUILDER_USAGE_LIMITS.output_tokens_limit is None
     assert ROLE_MAX_TOKENS[Role.BUILDER] == 32_768
+    # Tool-free roles: no limits at all, explicit so the core default
+    # request_limit=50 does not silently return.
+    assert NO_USAGE_LIMITS.request_limit is None
+    assert NO_USAGE_LIMITS.per_request_input_tokens_limit is None
 
 
 def test_default_efforts() -> None:
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://x.openai.azure.com"})
-    assert config.planner.reasoning_effort == "high"
-    assert config.auditor.reasoning_effort == "high"
+    assert config.planner.reasoning_effort == "max"
+    assert config.auditor.reasoning_effort == "max"
     assert config.builder.reasoning_effort == "max"
     assert config.reviewer.reasoning_effort == "max"
     assert ROLE_DEFAULT_EFFORT[Role.REVIEWER] == "max"

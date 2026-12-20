@@ -241,13 +241,12 @@ def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
         Role.REVIEWER: "gpt-6-luna",
         Role.AUDITOR: "gpt-6-2-sol",
     }
-    # Effort defaults owner-approved Dec 19, 2026: planner/auditor
-    # high, builder/reviewer max (harness config design §6/§11).
+    # Effort defaults: max every role; the dollar gate bounds cost.
     expected_effort = {
-        Role.PLANNER: "high",
+        Role.PLANNER: "max",
         Role.BUILDER: "max",
         Role.REVIEWER: "max",
-        Role.AUDITOR: "high",
+        Role.AUDITOR: "max",
     }
     for role, deployment in expected.items():
         role_config = config.for_role(role)

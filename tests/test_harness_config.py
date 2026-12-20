@@ -1,7 +1,13 @@
 """Harness configuration: dollar gate is sole cost authority; values pinned."""
 
+import asyncio
+import logging
+import warnings
+
 import pytest
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai.usage import RequestUsage
 
 from varsity.agents import (
@@ -10,7 +16,9 @@ from varsity.agents import (
     BUILDER_USAGE_LIMITS,
     NO_USAGE_LIMITS,
     AgentConfig,
+    _LogContextUsage,
     _read_file_key,
+    build_builder_agent,
 )
 from varsity.models import Role
 from varsity.prices import MissingUsageError, PriceTable
@@ -58,3 +66,22 @@ def test_missing_usage_cases_distinct() -> None:
         table.price_usage("gpt-6-2-sol", RequestUsage(unmeasured_requests=1))
     with pytest.raises(MissingUsageError, match="zero input/output"):
         table.price_usage("gpt-6-2-sol", RequestUsage())
+
+
+def test_builder_construction_no_deprecation_warning() -> None:
+    async def respond(messages: object, info: object) -> ModelResponse:
+        return ModelResponse(parts=[TextPart("x")])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        build_builder_agent(FunctionModel(respond))
+
+
+def test_context_usage_event_logged(caplog: pytest.LogCaptureFixture) -> None:
+    event = ContextUsageMeasuredEvent(
+        used_tokens=123, window_tokens=200_000, resolved=False, fraction=0.000615
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        asyncio.run(_LogContextUsage()._measured(None, event))  # type: ignore[arg-type]
+    assert "used_tokens=123" in caplog.text
+    assert "resolved=False" in caplog.text

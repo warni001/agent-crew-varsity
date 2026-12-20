@@ -29,25 +29,12 @@ from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
-    ClampOversizedMessages,
-    ClearToolResults,
-    CompactOnRequest,
     DeduplicateFileReads,
-    PruneToolResults,
     ReportContextUsage,
-    WarnNearLimits,
 )
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
-from pydantic_ai_harness.tool_budgets import ToolBudgets
-from pydantic_ai_harness.tool_output_limits import (
-    Band,
-    Spill,
-    ToolOutputLimits,
-    Truncate,
-    TruncationStrategy,
-)
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
@@ -62,37 +49,23 @@ _EFFORTS: frozenset[str] = frozenset(
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 _LOG = logging.getLogger(__name__)
 
-# Owner-approved Dec 19, 2026 (harness config design report §11
-# superseding): token proxies next to the dollar gate, which stays
-# authority. Per-request input cap 200k sits below the 272k
-# price-tier step; no cumulative input limit (counts cache reads
-# at full weight, punishing cheap re-reads).
-ROLE_USAGE_LIMITS: dict[Role, UsageLimits] = {
-    Role.BUILDER: UsageLimits(
-        request_limit=40,
-        tool_calls_limit=150,
-        output_tokens_limit=256_000,
-        per_request_input_tokens_limit=200_000,
-    ),
-    Role.PLANNER: UsageLimits(
-        request_limit=10,
-        tool_calls_limit=25,
-        output_tokens_limit=64_000,
-        per_request_input_tokens_limit=200_000,
-    ),
-    Role.REVIEWER: UsageLimits(
-        request_limit=10,
-        tool_calls_limit=40,
-        output_tokens_limit=128_000,
-        per_request_input_tokens_limit=200_000,
-    ),
-    Role.AUDITOR: UsageLimits(
-        request_limit=20,
-        tool_calls_limit=75,
-        output_tokens_limit=128_000,
-        per_request_input_tokens_limit=200_000,
-    ),
-}
+# The dollar gate is the sole cost authority: no token proxies, tool
+# budgets, or output bands that can strand a legitimate run mid-flight
+# (a no-result run wastes everything spent on it). The one token limit
+# kept bounds the gate's crossing call -- the gate checks before a
+# request and prices after it, so without a per-request ceiling one
+# enormous request could blow through the stop line unbounded -- and
+# guards overflow while Sol's context window on this deployment is
+# unverified. Revisit when the window is verified.
+# request_limit=None explicitly: the core default (50) would otherwise
+# silently re-impose a request cap this configuration removed.
+BUILDER_USAGE_LIMITS = UsageLimits(
+    request_limit=None, per_request_input_tokens_limit=200_000
+)
+# Tool-free single-shot roles get no token limits at all; explicit
+# because omitting usage_limits would silently restore the core
+# default request_limit=50.
+NO_USAGE_LIMITS = UsageLimits(request_limit=None)
 # Caps reasoning+visible together; too tight wastes the input spend.
 ROLE_MAX_TOKENS: dict[Role, int] = {
     Role.BUILDER: 32_768,
@@ -100,28 +73,21 @@ ROLE_MAX_TOKENS: dict[Role, int] = {
     Role.REVIEWER: 16_384,
     Role.AUDITOR: 24_576,
 }
-ROLE_REQUEST_TIMEOUT: dict[Role, float] = {
-    Role.BUILDER: 600.0,
-    Role.PLANNER: 300.0,
-    Role.REVIEWER: 300.0,
-    Role.AUDITOR: 300.0,
-}
-# Planner/auditor bounded typed work at high; builder/reviewer max
-# (reviewer is Luna, 20x cheaper, verdict quality gates merges).
+# Max effort every role: the dollar gate bounds the cost of thinking
+# harder, and a weaker plan or prescription wastes the builder spend
+# downstream of it.
 ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.BUILDER: "max",
-    Role.PLANNER: "high",
+    Role.PLANNER: "max",
     Role.REVIEWER: "max",
-    Role.AUDITOR: "high",
+    Role.AUDITOR: "max",
 }
 
 HEADLESS_TEXT = (
-    "Headless run: nobody can answer questions. Context is budget: every tool result "
-    "you ingest is resent on every later request. Grep before reading; read ranges "
-    "(offset/limit, ≤200 lines), never a whole file over ~15KB; never re-read a file "
-    "that has not changed — take notes instead. Tool results are spilled to a handle "
-    "past a size cap — grep the spill, don't page it whole. If blocked, stop and "
-    "report the blocker; do not retry variations hoping."
+    "Headless run: nobody can answer questions. Read what the task needs; "
+    "prefer grep and range reads on large files; never re-read a file that "
+    "has not changed. If blocked, stop and report the blocker; do not "
+    "retry variations hoping."
 )
 WRAP_UP_TEXT = (
     "Budget limit reached. Stop tool work. Report: files changed, what each change "
@@ -305,12 +271,11 @@ def build_builder_agent(
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
-    Harness configuration owner-approved Dec 19, 2026: prevention
-    (output bands, tool budgets, dedupe) before compaction
-    (cache-bust cost), token proxies next to the dollar gate.
-    No paid compaction tier. ToolOutputLimits listed AFTER Coder:
-    after_tool_execute runs reverse dispatch, so the standalone
-    bands reduce first and Coder's 64k band no-ops.
+    The dollar gate is the sole cost authority. Tooling here only
+    prevents overflow and demonstrably useless repetition: exact-repeat
+    read dedupe, loop nudges, and Coder's bundled spill/compaction as
+    the overflow backstop. No tool budgets, output bands, or
+    cost-sized compaction that could strand a legitimate run.
     """
     capabilities: list[Any] = []
     if gate is not None:
@@ -323,25 +288,8 @@ def build_builder_agent(
             tokens=60_000,
             capability=DeduplicateFileReads(file_key=_read_file_key),
         ),
-        CompactionThreshold(
-            tokens=100_000,
-            capability=ClearToolResults(keep_pairs=2, min_clear_tokens=8_000),
-        ),
-        WarnNearLimits(
-            max_iterations=40,
-            max_context_tokens=100_000,
-            warning_threshold=0.7,
-            critical_remaining_iterations=3,
-        ),
         ReportContextUsage(on_usage=_log_context_usage),
-        PruneToolResults(),
-        CompactOnRequest(min_tokens=32_000, max_per_run=2),
-        ClampOversizedMessages(max_part_tokens=16_000),
         WarnOnCacheBusts(warn=False),
-        ToolBudgets(
-            total=72,
-            per_tool={"read_file": 20, "grep": 12, "shell": 20},
-        ),
         # No working_dir: Coder requires the run workspace, which the
         # pipeline always sets to the remote sandbox.
         Coder(
@@ -366,32 +314,6 @@ def build_builder_agent(
             unrestricted_filesystem=False,
             max_image_side=None,
         ),
-        ToolOutputLimits(
-            strip_ansi=True,
-            bands=[
-                Band(
-                    over=16_000,
-                    action=Spill(
-                        preview_chars=2_000,
-                        then=Truncate(max_chars=6_000),
-                    ),
-                )
-            ],
-            per_tool={
-                "read_file": [
-                    Band(
-                        over=32_000,
-                        action=Spill(
-                            preview_chars=4_000,
-                            then=Truncate(max_chars=16_000),
-                        ),
-                    )
-                ],
-                "shell": [_small_band()],
-                "grep": [_small_band()],
-                "list_files": [_small_band()],
-            },
-        ),
     ]
     return Agent(
         model,
@@ -405,19 +327,9 @@ def build_builder_agent(
     )
 
 
-def _small_band() -> Band:
-    return Band(
-        over=8_000,
-        action=Spill(
-            preview_chars=1_500,
-            then=Truncate(strategy=TruncationStrategy.tail, max_chars=4_000),
-        ),
-    )
-
-
 def _read_file_key(call: ToolCallPart) -> str | None:
     """Dedupe key path+offset+limit; shell cat bypasses (named gap,
-    bounded by output bands/tool budgets/instructions)."""
+    bounded by the dollar gate and instructions)."""
     if call.tool_name != "read_file":
         return None
     args: Any = call.args
@@ -485,8 +397,6 @@ def build_role_agents(
             cache=True,
             openai_prompt_cache_key=f"varsity:{role.value}:v1",
             openai_truncation="disabled",
-            openai_text_verbosity="low",
-            request_timeout=ROLE_REQUEST_TIMEOUT[role],
         )
 
     capabilities: list[Any] = [gate.capability()] if gate is not None else []

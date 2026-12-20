@@ -85,18 +85,27 @@ async def test_seeded_190_refuses_before_model_invoked() -> None:
     assert calls == []
 
 
-async def test_missing_usage_fails_closed_and_blocks() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+async def test_missing_usage_charges_estimate_and_keeps_work() -> None:
+    # Owner decision Dec 20, 2026: spend already happened, rates are
+    # known -- charge a conservative estimate, keep the response,
+    # do not block admissions. Unknown deployment still fails loud
+    # (next test).
+    store = InMemorySpendStore()
+    gate = SpendGate(store, PriceTable.load_default())
     calls: list[int] = []
     agent = make_agent(gate, calls, usage=RequestUsage(unmeasured_requests=1))
-    with pytest.raises(Exception) as excinfo:
-        await agent.run("x", deps=deps(Role.PLANNER))
-    assert isinstance(excinfo.value, MissingUsageError) or isinstance(
-        excinfo.value.__cause__, MissingUsageError
-    ) or "usage" in str(excinfo.value).lower()
-    assert gate.blocked_reason is not None
-    with pytest.raises(AdmissionsBlockedError):
-        await gate.check_admission()
+    result = await agent.run("x", deps=deps(Role.PLANNER))
+    assert result.output == "ok"
+    assert gate.blocked_reason is None
+    await gate.check_admission()
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].estimated is True
+    assert events[0].usd > 0
+    totals = await store.get_many(["total|total|*|total", "task|total|issue-1|total"])
+    # Accrual and ledger are the same number.
+    assert totals["total|total|*|total"].usd == events[0].usd
+    assert totals["task|total|issue-1|total"].usd == events[0].usd
 
 
 async def test_unknown_deployment_fails_closed() -> None:

@@ -25,6 +25,17 @@ class Role(StrEnum):
     DIAGNOSIS = "diagnosis"
 
 
+# Caps reasoning+visible together; too tight wastes the input spend.
+# Lives here, not agents.py: the spend gate bounds missing-usage
+# estimates by the role's output cap and must not import agents.
+ROLE_MAX_TOKENS: dict[Role, int] = {
+    Role.BUILDER: 32_768,
+    Role.PLANNER: 16_384,
+    Role.REVIEWER: 16_384,
+    Role.AUDITOR: 24_576,
+}
+
+
 @dataclass(frozen=True, kw_only=True)
 class AdmissionDeps:
     """Run dependencies: one admission identity across all roles.

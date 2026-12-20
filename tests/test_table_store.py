@@ -683,7 +683,10 @@ async def test_death_after_counter_commit_blocks_new_process_gate() -> None:
         await gate2.check_admission()
 
 
-async def test_missing_usage_leaves_flag_for_new_process() -> None:
+async def test_missing_usage_estimates_and_clears_flag_for_new_process() -> None:
+    # Dec 20, 2026: missing usage on a priced deployment charges a
+    # labeled estimate and keeps the work; the flag clears and a
+    # fresh process admits normally.
     shared: SharedTable = {}
     gate, _fake = _durable_gate(shared)
 
@@ -696,13 +699,16 @@ async def test_missing_usage_leaves_flag_for_new_process() -> None:
             model_name="gpt-6-2-sol",
         )
 
-    with pytest.raises(Exception):
-        await _flag_agent(gate, no_usage).run(
-            "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
-        )
+    result = await _flag_agent(gate, no_usage).run(
+        "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.PLANNER)
+    )
+    assert result.output == "ok"
+    assert gate.blocked_reason is None
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].estimated is True
     gate2, _fake2 = _durable_gate(shared)
-    with pytest.raises(AdmissionsBlockedError, match="unresolved"):
-        await gate2.check_admission()
+    await gate2.check_admission()
 
 
 @pytest.mark.parametrize(

@@ -1,9 +1,11 @@
 """Price table port: deployment rates from model_prices.json.
 
-Fails closed: unknown deployment or missing usage raises, never $0
-(FEATURE-MAP.md section 3; closes old-crew decision #453 in the safe
-direction). Cache tokens with no cached rate in the table also raise
-rather than silently falling back to input pricing.
+Exact pricing fails closed: unknown deployment or missing usage
+raises, never $0 (FEATURE-MAP.md section 3). The gate's escape for
+missing usage on a deployment WITH a price row is estimate_usage:
+the spend already happened and the rates are known, so charge a
+conservative bound and keep the work (owner decision, Dec 20, 2026)
+instead of killing the run. Unknown deployment still fails loud.
 """
 
 import json
@@ -66,6 +68,9 @@ class PriceTable(BaseModel):
     def load_default(cls) -> Self:
         text = resources.files("varsity").joinpath("model_prices.json").read_text()
         return cls.model_validate(json.loads(text))
+
+    def has_price_row(self, model_name: str | None) -> bool:
+        return self.resolve(model_name) in self.deployments
 
     def resolve(self, model_name: str | None) -> str:
         """Deployment row key for a response model name, via aliases."""
@@ -139,3 +144,49 @@ class PriceTable(BaseModel):
             + Decimal(usage.output_tokens) * tier.output_per_million
         )
         return total / _PER_MILLION
+
+
+    def estimate_usage(
+        self,
+        model_name: str | None,
+        usage: RequestUsage | None,
+        *,
+        input_bound: int,
+        output_bound: int,
+    ) -> Decimal:
+        """Conservative bound for a response exact pricing refused.
+
+        Missing/zero usage: input bound at the uncached input rate
+        plus output bound at the output rate, tier selected by the
+        bound. Usage present but unpriceable only for cache tokens
+        without a cached rate: those tokens price at the uncached
+        input rate. Unmeasured usage with partial tokens: the
+        larger of the known-token price and the bound, since the
+        unmeasured portion is unknown. Unknown deployment raises:
+        no rates, no bound, fail loud as before.
+        """
+        prices = self.deployments.get(self.resolve(model_name))
+        if prices is None:
+            raise UnknownDeploymentError(
+                f"no price row for deployment {model_name!r}"
+            )
+        tier = prices.tier_for(input_bound)
+        bound = (
+            Decimal(input_bound) * tier.input_per_million
+            + Decimal(output_bound) * tier.output_per_million
+        ) / _PER_MILLION
+        if usage is None or (usage.input_tokens == 0 and usage.output_tokens == 0):
+            return bound
+        tier = prices.tier_for(usage.input_tokens)
+        cache_read = usage.cache_read_tokens
+        cache_write = usage.cache_write_tokens
+        uncached = max(usage.input_tokens - cache_read - cache_write, 0)
+        known = (
+            Decimal(uncached) * tier.input_per_million
+            + Decimal(cache_read)
+            * (tier.cached_input_per_million or tier.input_per_million)
+            + Decimal(cache_write)
+            * (tier.cache_write_per_million or tier.input_per_million)
+            + Decimal(usage.output_tokens) * tier.output_per_million
+        ) / _PER_MILLION
+        return max(known, bound) if usage.unmeasured_requests else known

@@ -314,9 +314,22 @@ def _builder_model(
     state = [0, len(steps)]  # steps issued/total; caller verifies
     model_name = "canary-scripted" if full else "queue-canary-scripted"
 
+    summary_issued = [False]
+
     async def scripted(
         messages: list[ModelMessage], info: AgentInfo
     ) -> ModelResponse:
+        # RequireVerification redirect after the summary: the
+        # scripted builder cannot run verification on demand, so
+        # answer with the summary again (the capability exhausts
+        # its attempts and lets the run end).
+        if summary_issued[0]:
+            tool = info.output_tools[0]
+            return ModelResponse(
+                parts=[ToolCallPart(tool.name, {"summary": summary})],
+                usage=RequestUsage(input_tokens=0, output_tokens=0),
+                model_name=model_name,
+            )
         index = state[0]
         if index > 0:
             name, _args, expect = steps[index - 1]
@@ -334,6 +347,7 @@ def _builder_model(
                 )
             _stage(f"builder_tool_ok:{name}")
         if index >= len(steps):
+            summary_issued[0] = True
             tool = info.output_tools[0]
             return ModelResponse(
                 parts=[ToolCallPart(tool.name, {"summary": summary})],

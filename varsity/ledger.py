@@ -57,6 +57,10 @@ class SpendEvent(BaseModel):
     output_tokens: int = Field(ge=0)
     usd: Decimal = Field(ge=0)
     failed_attempt: bool = False
+    # True when usd is a conservative bound, not provider usage:
+    # missing-usage estimate or trajectory-judge charge. Old Table
+    # rows without the field read back False (default).
+    estimated: bool = False
 
 
 class CostBucket(BaseModel):

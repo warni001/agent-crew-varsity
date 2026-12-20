@@ -49,7 +49,7 @@ sequenceDiagram
     S-->>T: tool results
     T->>T: sync main, test gate, reviewer verdict
     T->>GH: open PR, settle issue with exact cost
-    Note over GH: manual merge; arming default-off
+    Note over GH: manual merge, arming default-off
 ```
 
 Resume after a stall takes both steps: remove the `stalled` label **and** edit the issue body (the edit is what re-queues; label removal alone does not).

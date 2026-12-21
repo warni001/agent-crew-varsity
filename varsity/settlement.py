@@ -131,6 +131,29 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         lines.append("")
         lines.append("Findings:")
         lines.extend(f"- {finding}" for finding in outcome["findings"])
+    if outcome.get("evidence_branch") or outcome.get("evidence_report") or outcome.get("evidence_test_output"):
+        lines.append("")
+        lines.append("Stall evidence:")
+        branch = outcome.get("evidence_branch")
+        if branch:
+            lines.append(
+                f"- WIP branch [`{branch}`]"
+                f"(https://github.com/{outcome['repo']}/tree/{branch}) "
+                "-- inspection only, never merge; "
+                "delete when the issue closes."
+            )
+        if outcome.get("evidence_report"):
+            report = str(outcome["evidence_report"])[:12000].replace("```", "``\u200b`")
+            lines.append("- Builder report:")
+            lines.append("```")
+            lines.append(report)
+            lines.append("```")
+        if outcome.get("evidence_test_output"):
+            tail = str(outcome["evidence_test_output"])[-4000:].replace("```", "``\u200b`")
+            lines.append("- Test gate output (tail):")
+            lines.append("```")
+            lines.append(tail)
+            lines.append("```")
     prescription = outcome.get("prescription")
     if isinstance(prescription, Mapping):
         lines.append("")

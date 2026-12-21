@@ -26,6 +26,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -79,6 +80,26 @@ _LOG = logging.getLogger(__name__)
 
 class PipelineStall(RuntimeError):
     """Deterministic stall; settlement receives it as an outcome."""
+
+
+_VERDICT_LINE = re.compile(
+    r"^Verdict:\s*(Ship\.|fix\b.*\bfirst\.)\s*$", re.MULTILINE
+)
+
+
+def parse_verdict_prose(prose: str) -> bool:
+    """Approved iff the prose review's Verdict line says Ship.
+
+    Deterministic transcription: no model rewrites the verdict.
+    Missing or malformed line fails loud -- never guess approval.
+    """
+    matches = _VERDICT_LINE.findall(prose)
+    if len(matches) != 1:
+        raise PipelineStall(
+            f"reviewer prose has {len(matches)} verdict lines; "
+            "refusing to guess approval"
+        )
+    return bool(matches[0] == "Ship.")
 
 
 class SyncConflict(PipelineStall):
@@ -1289,7 +1310,7 @@ class Pipeline:
             f"Plan:\n{plan_text}\n\nHead: {state.head_sha}\nTree: {state.tree_sha}\n"
             f"Tested tree: {state.tested_tree_sha}\n"
             f"Builder summary:\n{state.build_summary}\n\nDiff:\n{diff}\n\n"
-            "Check the diff against ponytail.md as instructed."
+            "Review the diff as instructed; end with the Verdict line."
         )
         result = await self.agents.reviewer.run(
             prompt,
@@ -1299,7 +1320,32 @@ class Pipeline:
             timeout=self._remaining(state),
             usage_limits=NO_USAGE_LIMITS,
         )
-        return result.output
+        prose = result.output
+        approved = parse_verdict_prose(prose)
+        if approved:
+            return Verdict(approved=True, findings=[prose])
+        fault_target = FaultTarget.BUILD
+        try:
+            route = await self.agents.fault_router.run(
+                prose,
+                deps=AdmissionDeps(
+                    admission_id=state.admission.admission_id,
+                    role=Role.REVIEWER,
+                ),
+                timeout=self._remaining(state),
+                usage_limits=NO_USAGE_LIMITS,
+            )
+            # Ambiguous transcription (quote not in the prose)
+            # defaults to build; the quote must be verbatim.
+            if route.output.quote and route.output.quote in prose:
+                fault_target = route.output.fault_target
+        except Exception:
+            # Extraction failure defaults to build; never mask the
+            # rejection, never guess a replan.
+            _LOG.warning("fault-route extraction failed; defaulting build")
+        return Verdict(
+            approved=False, findings=[prose], fault_target=fault_target
+        )
 
     async def _read_pr(self, state: _State) -> PullRequest:
         assert state.pr is not None

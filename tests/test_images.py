@@ -17,13 +17,34 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_runtime_image_creates_writable_workspace() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
     runtime = dockerfile.split("FROM base AS runtime", 1)[1].split(
-        "FROM runtime AS sandbox", 1
+        "FROM base AS sandbox", 1
     )[0]
-    # Created and chowned before dropping to the varsity user;
-    # the sandbox target inherits it from runtime.
-    assert "mkdir -p /workspace" in runtime
-    assert "chown -R varsity:varsity /app /home/varsity /workspace" in runtime
-    assert runtime.index("mkdir -p /workspace") < runtime.index("USER varsity")
+    sandbox = dockerfile.split("FROM base AS sandbox", 1)[1]
+    # Created and chowned before dropping to the varsity user in
+    # both final targets; sandbox no longer inherits from runtime.
+    for target in (runtime, sandbox):
+        assert "mkdir -p /workspace" in target
+        assert "chown -R varsity:varsity /app /home/varsity /workspace" in target
+        assert target.index("mkdir -p /workspace") < target.index("USER varsity")
+        # Both ponytail files load verbatim at runtime; a missing
+        # copy only fails when a role is constructed in production.
+        assert "ponytail.md ponytail-review.md" in target
+
+
+def test_dockerfile_layers_stable_first_code_last() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    # Dependency venvs key only on the manifests: no code copy may
+    # appear before the deps syncs, or every code change busts
+    # the package layers.
+    deps = dockerfile.split("FROM base AS deps", 1)[1].split(
+        "FROM base AS runtime", 1
+    )[0]
+    assert "COPY varsity" not in deps
+    assert "uv sync --frozen --no-dev --no-install-project" in deps
+    assert "uv sync --frozen --no-install-project" in deps
+    # Sandbox apt layer sits above the code copy, not below it.
+    sandbox = dockerfile.split("FROM base AS sandbox", 1)[1]
+    assert sandbox.index("apt-get install") < sandbox.index("COPY --chown")
 
 
 def test_runtime_smoke_attaches_stdin_and_probes_workspace() -> None:

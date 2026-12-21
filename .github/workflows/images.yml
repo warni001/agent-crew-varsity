@@ -87,7 +87,7 @@ jobs:
             test "$(stat -c %U /workspace)" = varsity
             test -w /workspace && cd /workspace && cp -r /probe/. /workspace/ && cd /workspace
             uv sync --frozen
-            uv run pytest -q
+            uv run pytest -q -n auto
             uv run mypy --strict varsity
             echo smoke >> README.md && git add README.md \
               && git -c user.name=smoke -c user.email=smoke@example.invalid \

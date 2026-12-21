@@ -12,8 +12,17 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --group dev
+      # Mypy cache: cold mypy dominates this job; cache keyed on
+      # lockfile+config, restore-keys fall back to any prior cache
+      # (mypy validates entries itself, stale cache cannot pass
+      # bad code — it only skips rechecking unchanged files).
+      - uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ hashFiles('uv.lock', 'pyproject.toml') }}-${{ github.sha }}
+          restore-keys: mypy-${{ hashFiles('uv.lock', 'pyproject.toml') }}-
       - run: uv run mypy
-      - run: uv run pytest -q
+      - run: uv run pytest -q -n auto
   bicep:
     runs-on: ubuntu-latest
     steps:

@@ -67,22 +67,10 @@ PONYTAIL_REVIEW_PATH = (
 )
 _LOG = logging.getLogger(__name__)
 
-# The dollar gate is the sole cost authority: no token proxies, tool
-# budgets, or output bands that can strand a legitimate run mid-flight
-# (a no-result run wastes everything spent on it). The one token limit
-# kept bounds the gate's crossing call -- the gate checks before a
-# request and prices after it, so without a per-request ceiling one
-# enormous request could blow through the stop line unbounded -- and
-# guards overflow while Sol's context window on this deployment is
-# unverified. Revisit when the window is verified.
-# request_limit=None explicitly: the core default (50) would otherwise
-# silently re-impose a request cap this configuration removed.
-BUILDER_USAGE_LIMITS = UsageLimits(
-    request_limit=None, per_request_input_tokens_limit=200_000
-)
-# Tool-free single-shot roles get no token limits at all; explicit
-# because omitting usage_limits would silently restore the core
-# default request_limit=50.
+# Tooling never enforces spending; the dollar gate alone does.
+# No token limits on any role. request_limit=None explicitly:
+# omitting usage_limits would silently restore the core default
+# request_limit=50.
 NO_USAGE_LIMITS = UsageLimits(request_limit=None)
 # Max effort every role: the dollar gate bounds the cost of thinking
 # harder, and a weaker plan or prescription wastes the builder spend

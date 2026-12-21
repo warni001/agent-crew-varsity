@@ -103,7 +103,7 @@ Ship marks the PR ready, then splits on `VARSITY_AUTO_MERGE_ARMING`. Off (the bi
 
 ### Harness capability stack and limits
 
-The dollar gate is the sole cost authority (`varsity/agents.py`, `varsity/gate.py`): $3 per admission shared across roles, $190 total stop, hard deadline — no token proxies, tool budgets, output bands, or cost-sized compaction that can strand a legitimate run mid-flight and waste everything already spent on it. The token bounds that remain only bound the gate's crossing call and overflow: the builder's per-request input cap of 200,000 tokens (`request_limit=None`, so no request-count cap), per-role per-request output caps, and max reasoning effort on every role by default.
+The dollar gate is the sole cost authority (`varsity/agents.py`, `varsity/gate.py`): $3 per admission shared across roles, $190 total stop, hard deadline — no token proxies, tool budgets, output bands, or cost-sized compaction that can strand a legitimate run mid-flight and waste everything already spent on it. No role carries token limits (`request_limit=None` explicitly, so no request-count cap either), and max reasoning effort runs on every role by default. Tooling never enforces spending; the dollar gate alone does.
 
 Every role carries the spend-gate capability. The builder additionally carries, in `build_builder_agent`:
 

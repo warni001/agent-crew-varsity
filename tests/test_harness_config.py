@@ -14,8 +14,6 @@ from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 
 from varsity.agents import (
     ROLE_DEFAULT_EFFORT,
-    ROLE_MAX_TOKENS,
-    BUILDER_USAGE_LIMITS,
     NO_USAGE_LIMITS,
     AgentConfig,
     _LogContextUsage,
@@ -33,20 +31,15 @@ def test_suite_guards_block_model_requests_and_harness_deprecations() -> None:
         warnings.warn("test harness deprecation", HarnessDeprecationWarning)
 
 
-def test_builder_limits_per_request_backstop_only() -> None:
-    # Sole token limit: bounds the spend gate's crossing call and guards
-    # overflow while Sol's window is unverified. No request/tool/output
-    # or cumulative-input caps -- the dollar gate is cost authority.
-    assert BUILDER_USAGE_LIMITS.per_request_input_tokens_limit == 200_000
-    assert BUILDER_USAGE_LIMITS.request_limit is None
-    assert BUILDER_USAGE_LIMITS.tool_calls_limit is None
-    assert BUILDER_USAGE_LIMITS.input_tokens_limit is None
-    assert BUILDER_USAGE_LIMITS.output_tokens_limit is None
-    assert ROLE_MAX_TOKENS[Role.BUILDER] == 32_768
-    # Tool-free roles: no limits at all, explicit so the core default
-    # request_limit=50 does not silently return.
+def test_no_usage_limits_any_role() -> None:
+    # Tooling never enforces spending; the dollar gate alone does.
+    # Explicit request_limit=None so the core default 50 does not
+    # silently return.
     assert NO_USAGE_LIMITS.request_limit is None
     assert NO_USAGE_LIMITS.per_request_input_tokens_limit is None
+    assert NO_USAGE_LIMITS.tool_calls_limit is None
+    assert NO_USAGE_LIMITS.input_tokens_limit is None
+    assert NO_USAGE_LIMITS.output_tokens_limit is None
 
 
 def test_default_efforts() -> None:

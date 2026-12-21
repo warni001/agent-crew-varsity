@@ -9,6 +9,8 @@ alone cannot catch its own smoke being disarmed.
 
 from pathlib import Path
 
+from varsity.agents import PONYTAIL_PATH, PONYTAIL_REVIEW_PATH
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -42,3 +44,20 @@ def test_runtime_smoke_attaches_stdin_and_probes_workspace() -> None:
     assert "grep -qx sandbox-builder-smoke-ok" in images
     assert "grep -qx 'runtime role smoke ok'" in images
     assert images.count("set -o pipefail") >= 2
+
+
+def test_runtime_image_copies_runtime_loaded_repo_files() -> None:
+    # Reviewer construction reads ponytail-review.md at runtime;
+    # PR #123 added the file but not the COPY, so the deployed
+    # image crashed with FileNotFoundError and stalled issue #126.
+    # Every repo file agents.py loads by path must be COPYed into
+    # the runtime image, or this fails in CI instead of production.
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    runtime = dockerfile.split("FROM base AS runtime", 1)[1].split(
+        "FROM runtime AS sandbox", 1
+    )[0]
+    copy_lines = [
+        line for line in runtime.splitlines() if line.startswith("COPY ")
+    ]
+    for path in (PONYTAIL_PATH, PONYTAIL_REVIEW_PATH):
+        assert any(path.name in line for line in copy_lines), path.name

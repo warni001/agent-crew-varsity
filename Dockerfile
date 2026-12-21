@@ -17,6 +17,15 @@
 # uv is pinned to the version that generated uv.lock locally;
 # dependencies install frozen from the lockfile. Runtime excludes
 # the dev group; sandbox includes it for builder/test tooling.
+#
+# Layer order: things that change go as far down as possible.
+# apt and uv in base, dependency venvs in deps/dev-deps keyed
+# only on pyproject.toml + uv.lock, code copied last into each
+# final target. A code-only change reuses every apt and package
+# layer; only the project install (and sandbox mypy cache bake)
+# re-runs. Sandbox no longer builds FROM runtime, which put the
+# code layers under its apt layer and reinstalled nodejs/npm/gh
+# on every code change.
 
 FROM python:3.12-slim AS base
 
@@ -32,21 +41,36 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system varsity \
-    && useradd --system --gid varsity --home-dir /home/varsity --create-home varsity
+    && useradd --system --gid varsity --home-dir /home/varsity --create-home varsity \
+    && pip install uv==0.13.7
 
 WORKDIR /app
 
+# Dependency venv, keyed only on the manifests. --no-install-
+# project: the varsity package itself installs in the final
+# targets after the code copy, so code changes never bust this.
+FROM base AS deps
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Sandbox venv: deps plus the locked dev group, same keying.
+FROM deps AS dev-deps
+
+RUN uv sync --frozen --no-install-project
+
 FROM base AS runtime
 
+COPY --from=deps --chown=varsity:varsity /app/.venv ./.venv
 COPY --chown=varsity:varsity pyproject.toml uv.lock README.md ponytail.md ponytail-review.md ./
 COPY --chown=varsity:varsity varsity ./varsity
 
+# Install the project itself (entrypoints); dependencies are
+# already in the copied venv, so this downloads nothing.
 # /workspace must exist varsity-owned in the runtime image: the
 # task app wipe_and_verify(/workspace) before claiming an
 # admission, and non-root cannot create it under / (issue #74).
-# The sandbox target inherits it from runtime.
-RUN pip install uv==0.13.7 \
-    && uv sync --frozen --no-dev \
+RUN uv sync --frozen --no-dev \
     && mkdir -p /workspace \
     && chown -R varsity:varsity /app /home/varsity /workspace
 
@@ -56,7 +80,7 @@ USER varsity
 # refuses. Bicep always sets the role argv explicitly.
 CMD ["python", "-m", "varsity.task"]
 
-FROM runtime AS sandbox
+FROM base AS sandbox
 
 # Builder shell tools, proven set from agent-crew's Dockerfile
 # (curl/file/findutils/diffutils/nodejs/npm/gh) plus ripgrep/jq/
@@ -67,7 +91,6 @@ FROM runtime AS sandbox
 # its official apt repository, as in agent-crew. No compiler:
 # uv sync installs wheels; add build-essential when a target
 # repo actually needs an sdist build.
-USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       curl file findutils diffutils nodejs npm \
@@ -80,7 +103,10 @@ RUN apt-get update \
     && apt-get update \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
-USER varsity
+
+COPY --from=dev-deps --chown=varsity:varsity /app/.venv ./.venv
+COPY --chown=varsity:varsity pyproject.toml uv.lock README.md ponytail.md ponytail-review.md ./
+COPY --chown=varsity:varsity varsity ./varsity
 
 # shortcut: toolchain is this repo's locked dev group plus the
 # shell tools above; arbitrary target repos may need tools not
@@ -89,9 +115,13 @@ USER varsity
 # defaults to `uv run pytest -q`, so pytest/mypy must be present
 # rather than merely claimed. Mypy cache baked: cold mypy on
 # 0.5 CPU outlives the smoke replica timeout (canary Dec 15).
+# /workspace varsity-owned as in runtime (issue #74).
 RUN uv sync --frozen \
     && .venv/bin/mypy --strict varsity \
-    && chown -R varsity:varsity /app /home/varsity
+    && mkdir -p /workspace \
+    && chown -R varsity:varsity /app /home/varsity /workspace
+
+USER varsity
 
 # Image default is the boundary shell, not the backend module:
 # secret-looking env is refused before any worker code runs. The

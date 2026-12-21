@@ -46,7 +46,6 @@ from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import (
-    ROLE_MAX_TOKENS as ROLE_MAX_TOKENS,
     AdmissionDeps,
     BuildReport,
     Plan,
@@ -548,7 +547,6 @@ def build_role_agents(
         return OpenAIResponsesModelSettings(
             openai_reasoning_effort=config.for_role(role).reasoning_effort,
             max_retries=0,
-            max_tokens=ROLE_MAX_TOKENS[role],
             cache=True,
             openai_prompt_cache_key=f"varsity:{role.value}:v1",
             openai_truncation="disabled",

@@ -174,6 +174,24 @@ class Verdict(_Contract):
         return self
 
 
+class FaultRoute(_Contract):
+    """Transcription of a rejected prose review's route.
+
+    The verdict itself is parsed deterministically from the prose;
+    this only carries the plan-vs-build judgment his format lacks,
+    with the quoted finding text that justifies it.
+    """
+
+    fault_target: FaultTarget
+    quote: str = ""
+
+    @model_validator(mode="after")
+    def _routed(self) -> "FaultRoute":
+        if self.fault_target is FaultTarget.NONE:
+            raise ValueError("a rejected review routes to plan or build")
+        return self
+
+
 class PrescriptionTarget(StrEnum):
     TEST = "test"
     PLAN = "plan"

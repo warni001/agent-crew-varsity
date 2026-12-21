@@ -14,12 +14,18 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
-from varsity.agents import AgentConfig, RoleAgents, build_role_agents, load_ponytail_text
+from varsity.agents import (
+    AgentConfig,
+    RoleAgents,
+    build_role_agents,
+    load_ponytail_review_text,
+    load_ponytail_text,
+)
 from varsity.fence import (
     AdmissionRefusedError,
     InMemoryFenceStore,
@@ -30,7 +36,7 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, FaultRoute, Plan, Prescription, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
@@ -40,6 +46,7 @@ from varsity.pipeline import (
     _State,
     _format_issue_comments,
     is_protected_path,
+    parse_verdict_prose,
 )
 from varsity.prices import PriceTable
 from varsity.sandbox import RemoteSandboxBackend
@@ -53,7 +60,8 @@ PLAN = {
     "scenarios": [{"given": "g", "when": "w", "then": "t"}],
     "approach": "smallest change",
 }
-APPROVE = {"approved": True, "findings": [], "fault_target": "none"}
+APPROVE = "What this change does: x.\nLooks good. Ship.\nVerdict: Ship."
+REJECT = "What this change does: x.\n1. **Bug**\nVerdict: fix 1 first."
 
 
 def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate, prompts: list[tuple[str, str]] | None = None) -> Agent[Any, Any]:
@@ -69,6 +77,12 @@ def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str
             )
             prompts.append((role, text))
         args = queue.popleft()
+        if isinstance(args, str):
+            return ModelResponse(
+                parts=[TextPart(args)],
+                usage=RequestUsage(input_tokens=1000, output_tokens=100),
+                model_name="gpt-6.2-sol",
+            )
         tool = info.output_tools[-1] if args is None else info.output_tools[0]
         if args is None:
             args = {"response": None}
@@ -356,6 +370,7 @@ def make_pipeline(
     *,
     plans: list[Any] | None = None,
     verdicts: list[Any] | None = None,
+    routes: list[Any] | None = None,
     tests: list[SuiteResult] | None = None,
     existing_pr: bool = False,
     gate: SpendGate | None = None,
@@ -380,7 +395,14 @@ def make_pipeline(
             gate,
             prompts,
         ),
-        reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
+        reviewer=fake_agent(str, verdicts or [APPROVE], calls, "reviewer", gate),
+        fault_router=fake_agent(
+            FaultRoute,
+            routes or [{"fault_target": "build", "quote": "Bug"}] * 4,
+            calls,
+            "fault_router",
+            gate,
+        ),
         auditor=fake_agent(
             Prescription | None,
             [
@@ -494,15 +516,13 @@ async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
         plans=[PLAN, PLAN],
-        verdicts=[
-            {"approved": False, "findings": ["wrong scope"], "fault_target": "plan"},
-            APPROVE,
-        ],
+        verdicts=[REJECT, APPROVE],
+        routes=[{"fault_target": "plan", "quote": "Bug"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "planner", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "fault_router", "planner", "builder", "reviewer"]
 
 
 async def test_verdict_findings_logged_and_posted_to_pr(
@@ -513,13 +533,10 @@ async def test_verdict_findings_logged_and_posted_to_pr(
         tmp_path,
         plans=[PLAN, PLAN],
         verdicts=[
-            {
-                "approved": False,
-                "findings": [long_finding],
-                "fault_target": "plan",
-            },
+            f"What this change does: x.\n{long_finding}\nVerdict: fix 1 first.",
             APPROVE,
         ],
+        routes=[{"fault_target": "plan", "quote": "wrong scope"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     with caplog.at_level(logging.INFO):
@@ -538,7 +555,7 @@ async def test_verdict_findings_logged_and_posted_to_pr(
     assert "fault_target: plan" in rejected and "head: `" in rejected
     assert "detail " * 200 in rejected  # full finding, not truncated
     assert "cycle 2" in approved and "approved: true" in approved
-    assert "- none" in approved
+    assert "Verdict: Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text
         assert "GITHUB_TOKEN=[redacted]" in text
@@ -552,19 +569,16 @@ async def test_verdict_findings_logged_and_posted_to_pr(
 async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
-        verdicts=[
-            {"approved": False, "findings": ["bug"], "fault_target": "build"},
-            APPROVE,
-        ],
+        verdicts=[REJECT, APPROVE],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "fault_router", "builder", "reviewer"]
 
 
 async def test_second_stall_stops_and_audits(tmp_path: Path) -> None:
-    reject = {"approved": False, "findings": ["still bad"], "fault_target": "build"}
+    reject = REJECT
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
         verdicts=[reject, reject],
@@ -676,13 +690,43 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     reviewer_instructions = cast(str, agents.reviewer._instructions[0].instruction)  # noqa: SLF001
     planner_instructions = cast(str, agents.planner._instructions[0].instruction)  # noqa: SLF001
     auditor_instructions = cast(str, agents.auditor._instructions[0].instruction)  # noqa: SLF001
-    assert "Check the diff against ponytail.md explicitly" in reviewer_instructions
+    review_raw = (root / "ponytail-review.md").read_bytes()
+    # Upstream ponytail-review body, frontmatter stripped; drift fails.
+    assert hashlib.sha256(review_raw).hexdigest() == (
+        "d422c19fce253dc4f2c19270b9c0c12bf72c2229c6261285db3108d6ee1bf1c2"
+    )
+    review_text = review_raw.decode()
+    assert load_ponytail_review_text() == review_text
+    assert review_text in reviewer_instructions
+    assert "Verdict: Ship." in reviewer_instructions
     assert "curl -s localhost:8080/tools" in builder_instructions
     # Verbatim in every role, not substance, not a reference.
     assert text in builder_instructions
-    assert text in reviewer_instructions
     assert text in planner_instructions
     assert text in auditor_instructions
+
+
+def test_parse_verdict_prose() -> None:
+    assert parse_verdict_prose("Looks good. Ship.\nVerdict: Ship.") is True
+    assert parse_verdict_prose("1. Bug\nVerdict: fix 1 and 3 first.") is False
+    for bad in ["no verdict here", "Verdict: maybe.", "Verdict: Ship.\nVerdict: fix 1 first."]:
+        with pytest.raises(PipelineStall):
+            parse_verdict_prose(bad)
+
+
+async def test_fault_route_extraction_failure_defaults_build(
+    tmp_path: Path,
+) -> None:
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        verdicts=[REJECT, APPROVE],
+        routes=[{"fault_target": "plan", "quote": "not in the prose"}],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert "fault_router" in calls
+    assert calls.count("planner") == 1  # defaulted build, no replan
 
 
 def test_protected_paths_at_any_depth() -> None:

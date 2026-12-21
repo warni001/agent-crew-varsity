@@ -21,7 +21,13 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -208,12 +214,21 @@ def _scripted_model(
     return FunctionModel(respond, stream_function=stream, model_name=model_name)
 
 
-def _output_model(args: dict[str, Any] | None, *, model_name: str) -> FunctionModel:
-    """One fixed structured output; ``None`` selects the None output tool."""
+def _output_model(
+    args: dict[str, Any] | str | None, *, model_name: str
+) -> FunctionModel:
+    """One fixed output; ``None`` selects the None output tool, a
+    string is plain-text output (the prose reviewer)."""
 
     async def respond(
         messages: list[ModelMessage], info: AgentInfo
     ) -> ModelResponse:
+        if isinstance(args, str):
+            return ModelResponse(
+                parts=[TextPart(args)],
+                usage=RequestUsage(input_tokens=0, output_tokens=0),
+                model_name=model_name,
+            )
         tool = info.output_tools[-1] if args is None else info.output_tools[0]
         return ModelResponse(
             parts=[
@@ -401,7 +416,8 @@ def scripted_role_models(*, full: bool = False) -> dict[Role, Model]:
         ),
         Role.BUILDER: builder,
         Role.REVIEWER: _output_model(
-            {"approved": True, "findings": [], "fault_target": "none"},
+            "What this change does: canary file.\n"
+            "Looks good. Ship.\nVerdict: Ship.",
             model_name="queue-canary-scripted",
         ),
         Role.AUDITOR: _output_model(None, model_name="queue-canary-scripted"),

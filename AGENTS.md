@@ -43,8 +43,8 @@ label alone, never its "substance" paraphrased.
   GitHub or Azure authority is brokered into the sandbox.
 - Limits principle: the dollar gate is the sole cost authority. Do
   not reintroduce tooling cost limits — tool budgets, output bands,
-  and cost-sized compaction were removed Dec 19–20, 2026 because
-  they cause no-result runs that waste everything spent on them.
+  output-token caps, and cost-sized compaction were removed
+  Dec 19–21, 2026 because they cause no-result runs that waste everything spent on them.
   The builder 200k per-request input cap is an overflow backstop
   only; revisit it when the Sol context window is verified.
 - Branch protection on `main` (verified live Dec 20, 2026): strict

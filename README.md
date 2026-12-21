@@ -2,7 +2,7 @@
 
 Restart of [agent-crew](https://github.com/warni001/agent-crew) on Pydantic AI + Pydantic AI Harness: deterministic pipeline, typed planner/builder/reviewer/auditor agents, ported cost discipline. An issue tagged `crew-task` is admitted, worked in Azure Container Apps, and settled as a PR — or an honest stall with its recorded cost (including any labeled estimates, below).
 
-Design history: [FEATURE-MAP.md](FEATURE-MAP.md). Current architecture, diagrams, and runbook: [docs/architecture.md](docs/architecture.md). Azure surfaces proven live vs mocked-only: [docs/azure-shape-audit.md](docs/azure-shape-audit.md).
+Current architecture, diagrams, and runbook: [docs/architecture.md](docs/architecture.md). Azure surfaces proven live vs mocked-only: [docs/azure-shape-audit.md](docs/azure-shape-audit.md).
 
 ## Status (Dec 20, 2026)
 

@@ -1,6 +1,6 @@
 # Architecture (current, Dec 20, 2026)
 
-What the code and infra in this repo define, as opposed to [FEATURE-MAP.md](../FEATURE-MAP.md), which is the design history. Names below match code and Azure resource names. Live-proven vs mocked-only grading for every Azure surface is in [azure-shape-audit.md](azure-shape-audit.md).
+What the code and infra in this repo define. Names below match code and Azure resource names. Live-proven vs mocked-only grading for every Azure surface is in [azure-shape-audit.md](azure-shape-audit.md).
 
 ## Components
 

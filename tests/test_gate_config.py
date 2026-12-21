@@ -72,8 +72,10 @@ async def test_unset_budget_still_records_total_counter() -> None:
     ) -> ModelResponse:
         return ModelResponse(
             parts=[TextPart("ok")],
-            # $1.50/call at bundled sol rates.
-            usage=RequestUsage(input_tokens=500_000, output_tokens=50_000),
+            # $1.50/call at bundled sol short-context rates
+            # (250k in @ $2/M + 100k out @ $10/M; >272k input
+            # would bill the LoCo tier instead).
+            usage=RequestUsage(input_tokens=250_000, output_tokens=100_000),
             model_name="gpt-6.2-sol",
         )
 
@@ -203,7 +205,7 @@ async def test_no_deprecation_warning_and_warn_at_still_logs(
     ) -> ModelResponse:
         return ModelResponse(
             parts=[TextPart("ok")],
-            usage=RequestUsage(input_tokens=500_000, output_tokens=50_000),
+            usage=RequestUsage(input_tokens=250_000, output_tokens=100_000),
             model_name="gpt-6.2-sol",
         )
 

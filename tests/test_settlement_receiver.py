@@ -333,6 +333,7 @@ def _outcome(status: str = "merged") -> dict[str, Any]:
         "evidence_branch": None,
         "evidence_report": None,
         "evidence_test_output": None,
+        "evidence_error": None,
         "fence_state": "armed" if status == "armed" else None,
     }
 
@@ -1464,6 +1465,7 @@ def test_stall_evidence_comment() -> None:
     outcome["evidence_branch"] = "stall/7-adm1"
     outcome["evidence_report"] = "tried the thing ``` broke"
     outcome["evidence_test_output"] = "x" * 5000 + "FAILED test_x"
+    outcome["evidence_error"] = "build: OutputTokenLimitExceeded: cap ``` hit"
     body = render_outcome_comment(outcome, "marker")
     assert (
         "[`stall/7-adm1`]"
@@ -1473,6 +1475,8 @@ def test_stall_evidence_comment() -> None:
     assert "tried the thing" in body
     assert "FAILED test_x" in body
     assert "x" * 4001 not in body  # test tail truncated
+    assert "- Failure:" in body
+    assert "OutputTokenLimitExceeded" in body
 
 
 def test_estimated_spend_labeled_per_role_amounts_unchanged() -> None:

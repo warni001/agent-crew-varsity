@@ -342,10 +342,18 @@ jobs:
           echo "Last good revision: $PREVIOUS"
           cat previous-state.json
 
-      - name: Update the receiver
-        id: update-receiver
+      # Receiver and Jobs are independent updates; run them
+      # concurrently (serial measured 17s + 111s, Dec 21, 2026).
+      # Capture already recorded the whole pre-deploy set, and
+      # any failure here skips the watch and triggers the
+      # rollback-only step below, exactly as serial failure did.
+      # Each update logs to its own file, printed in order after
+      # all finish; every failure is named and fails the step.
+      - name: Update the receiver and Jobs
+        id: update-workloads
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
+          SANDBOX: ${{ steps.images.outputs.sandbox }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           # The suffix carries the run attempt: a re-run for the
@@ -353,16 +361,6 @@ jobs:
           # the first attempt's (possibly rolled-back) one
           # (agent-crew, Nov 27).
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
-          az containerapp update -g "$RG" -n ca-varsity-receiver \
-            --image "$IMAGE" \
-            --revision-suffix "$SUFFIX"
-
-      - name: Update the Jobs
-        id: update-jobs
-        env:
-          IMAGE: ${{ steps.images.outputs.runtime }}
-          SANDBOX: ${{ steps.images.outputs.sandbox }}
-        run: |
           # Update every Job here so a merge alone moves
           # everything; Jobs left on the deploy.sh image are how
           # agent-crew's smoke Job tested old code (Dec 2, 2026).
@@ -372,14 +370,6 @@ jobs:
           # builder runs stale. Smoke was missed here and sat on
           # ff49323 (pre-GPG-fix) until the Dec 15 canary failed
           # on the stale sandbox refusing GPG_KEY.
-          az containerapp job update -g "$RG" -n ca-varsity-task \
-            --image "$IMAGE" \
-            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          az containerapp job update -g "$RG" -n ca-varsity-reconcile \
-            --image "$IMAGE" \
-            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          az containerapp job update -g "$RG" -n ca-varsity-sandbox \
-            --image "$SANDBOX"
           # Optional workloads (smoke Job, scale-to-zero apps) are
           # created by deploy.sh (bicep); before the first
           # deploy.sh with them there is nothing to update — warn,
@@ -405,9 +395,41 @@ jobs:
               return 1
             fi
           }
-          update_optional job ca-varsity-smoke "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          update_optional "" ca-varsity-task-app "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          update_optional "" ca-varsity-sandbox-app "$SANDBOX" ""
+          names=(); pids=()
+          launch() {
+            local name="$1"; shift
+            "$@" >"/tmp/update-$name.log" 2>&1 &
+            names+=("$name"); pids+=("$!")
+          }
+          launch ca-varsity-receiver az containerapp update -g "$RG" \
+            -n ca-varsity-receiver --image "$IMAGE" \
+            --revision-suffix "$SUFFIX"
+          launch ca-varsity-task az containerapp job update -g "$RG" \
+            -n ca-varsity-task --image "$IMAGE" \
+            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          launch ca-varsity-reconcile az containerapp job update -g "$RG" \
+            -n ca-varsity-reconcile --image "$IMAGE" \
+            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          launch ca-varsity-sandbox az containerapp job update -g "$RG" \
+            -n ca-varsity-sandbox --image "$SANDBOX"
+          launch ca-varsity-smoke update_optional job ca-varsity-smoke \
+            "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          launch ca-varsity-task-app update_optional "" ca-varsity-task-app \
+            "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+          launch ca-varsity-sandbox-app update_optional "" \
+            ca-varsity-sandbox-app "$SANDBOX" ""
+          failed=()
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              failed+=("${names[$i]}")
+            fi
+            echo "--- ${names[$i]} ---"
+            cat "/tmp/update-${names[$i]}.log"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "error: updates failed: ${failed[*]}" >&2
+            exit 1
+          fi
 
       - name: Verify the new revision landed
         id: verify-revision

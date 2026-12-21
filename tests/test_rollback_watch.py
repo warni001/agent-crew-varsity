@@ -245,6 +245,11 @@ def test_images_workflow_captures_and_restores_all() -> None:
     ).read_text()
     assert "--capture-previous previous-state.json" in workflow
     assert "--previous-state previous-state.json" in workflow
+    # Deploy speed (Dec 21, 2026): workload updates run
+    # concurrently, every pid waited, failures named.
+    assert 'wait "${pids[$i]}"' in workflow
+    assert "updates failed:" in workflow
+    assert rollback_watch.DEFAULT_POLL_SECONDS == 10
 
 
 def test_capture_optional_auth_error_fails_loud() -> None:

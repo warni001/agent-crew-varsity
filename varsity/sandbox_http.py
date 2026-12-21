@@ -68,6 +68,9 @@ from varsity.sandbox_worker import (
 )
 
 _LOG = logging.getLogger("varsity.sandbox_http")
+# Hang/resource safety only, not spend enforcement: session TTL
+# bounds a squatted/wedged sandbox, shell-job count bounds threads.
+# Caller-chosen shell timeouts are hang safety; no ceiling on them.
 SESSION_TTL_SECONDS = 3600
 SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
@@ -366,8 +369,6 @@ def create_sandbox_app(
             raise HTTPException(400, "invalid shell request") from None
         if not isinstance(rpc_request, RunRequest):
             raise HTTPException(400, "shell endpoint takes run requests")
-        if rpc_request.timeout is not None and rpc_request.timeout > 1800:
-            raise HTTPException(400, "shell timeout exceeds 1800s cap")
         # Closing check, registration, and thread start under the
         # same lock close_session uses to set closing: a shell either
         # registers before close (and close joins it) or is refused.

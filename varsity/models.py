@@ -25,10 +25,13 @@ class Role(StrEnum):
     DIAGNOSIS = "diagnosis"
 
 
-# Caps reasoning+visible together; too tight wastes the input spend.
-# Lives here, not agents.py: the spend gate bounds missing-usage
-# estimates by the role's output cap and must not import agents.
-ROLE_MAX_TOKENS: dict[Role, int] = {
+# Missing-usage estimate sizing only -- NOT a cap, never sent as
+# max_tokens (owner removed all role output caps Dec 21, 2026:
+# reasoning tokens count against max_tokens, so a cap can burn the
+# whole input spend and generate nothing; the dollar gate governs).
+# Values unchanged from the former caps so estimate conservatism is
+# unchanged. Lives here: the gate must not import agents.
+MISSING_USAGE_OUTPUT_BOUND: dict[Role, int] = {
     Role.BUILDER: 32_768,
     Role.PLANNER: 16_384,
     Role.REVIEWER: 16_384,

@@ -86,7 +86,7 @@ re-admission. Cost by role in the comment is unrounded, but it
 is not always exact: a missing-usage response on a priced
 deployment (and the trajectory-judge charge) is accrued as a
 bounded **estimate** — request-sized input bound plus role
-output cap — with the ledger row labelled `estimated`, and the
+estimate output bound — with the ledger row labelled `estimated`, and the
 work is kept (owner decision, Dec 20, 2026; `varsity/gate.py`).
 An unknown deployment still fails loud and blocks. Where cost
 is genuinely unknown, the comment says so and labels any

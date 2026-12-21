@@ -82,7 +82,7 @@ of its statements no longer describe current code/infra:
    unknown deployment (no price row: fails loud and blocks).
    But missing usage on a deployment **with** a price row now
    charges a bounded estimate (request-sized input bound, role
-   output cap), labels the ledger row `estimated`, and keeps
+   estimate output bound), labels the ledger row `estimated`, and keeps
    the work (`varsity/gate.py` `_price_bounded`,
    `prices.estimate_usage`; owner decision Dec 20, 2026). The
    trajectory-judge charge uses the same estimate path. Cost

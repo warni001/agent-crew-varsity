@@ -70,6 +70,9 @@ class CostBucket(BaseModel):
     """Aggregated spend for one slice (total/role/model/admission)."""
 
     usd: Decimal = Decimal(0)
+    # True when any counted event was estimated (issue #126):
+    # a later actual event does not clear it.
+    estimated: bool = False
     requests: int = 0
     input_tokens: int = 0
     cache_read_tokens: int = 0
@@ -78,6 +81,7 @@ class CostBucket(BaseModel):
 
     def add(self, event: SpendEvent) -> None:
         self.usd += event.usd
+        self.estimated = self.estimated or event.estimated
         self.requests += 1
         self.input_tokens += event.input_tokens
         self.cache_read_tokens += event.cache_read_tokens

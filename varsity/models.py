@@ -271,6 +271,10 @@ class TaskOutcome(_Contract):
     # only when it matched the candidate tree fingerprint.
     tested_fingerprint: str | None = None
     cost_by_role: dict[str, Decimal] = Field(default_factory=dict)
+    # Per-role: True when that role's charge includes estimated
+    # spend (issue #126). Absent in old journaled outcomes, which
+    # render unmarked -- no compatibility machinery.
+    estimated_by_role: dict[str, bool] = Field(default_factory=dict)
     cost_unknown: bool = False
     total_cost_usd: Decimal = Decimal(0)
     findings: list[str] = Field(default_factory=list)

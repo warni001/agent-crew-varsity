@@ -1984,6 +1984,7 @@ class Pipeline:
         prescription: Prescription | None = None,
     ) -> TaskOutcome:
         cost_by_role: dict[str, Decimal] = {}
+        estimated_by_role: dict[str, bool] = {}
         total = Decimal(0)
         cost_unknown = False
         if self.config.queue_canary:
@@ -2018,6 +2019,10 @@ class Pipeline:
                 else:
                     cost_by_role = {
                         role: bucket.usd
+                        for role, bucket in sorted(admission_cost.by_role.items())
+                    }
+                    estimated_by_role = {
+                        role: bucket.estimated
                         for role, bucket in sorted(admission_cost.by_role.items())
                     }
                     total = admission_cost.usd
@@ -2079,6 +2084,7 @@ class Pipeline:
             tested_tree_sha=state.tested_tree_sha,
             tested_fingerprint=state.tested_fingerprint,
             cost_by_role=cost_by_role,
+            estimated_by_role=estimated_by_role,
             cost_unknown=cost_unknown,
             total_cost_usd=total,
             findings=state.findings,

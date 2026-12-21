@@ -39,7 +39,8 @@ from varsity.fence import (
     PullRequestState,
 )
 from varsity.gate import SpendGate
-from varsity.ledger import AdmissionCost, CostBucket, CostReport
+from varsity.ledger import AdmissionCost, CostBucket, CostReport, SpendEvent
+from varsity.models import Role
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
 from varsity.isolation import SandboxSpec
@@ -323,6 +324,7 @@ def _outcome(status: str = "merged") -> dict[str, Any]:
         "tested_tree_sha": "tree123",
         "tested_fingerprint": "f" * 64,
         "cost_by_role": {"planner": "0.4226", "builder": "0.5569"},
+        "estimated_by_role": {"planner": False, "builder": False},
         "cost_unknown": False,
         "total_cost_usd": "0.9795",
         "findings": ["one finding"],
@@ -1471,3 +1473,52 @@ def test_stall_evidence_comment() -> None:
     assert "tried the thing" in body
     assert "FAILED test_x" in body
     assert "x" * 4001 not in body  # test tail truncated
+
+
+def test_estimated_spend_labeled_per_role_amounts_unchanged() -> None:
+    """#126: estimated flag survives rollup -> outcome -> comment."""
+
+    def body(*, planner_estimated: bool) -> str:
+        def event(role: Role, usd: str, *, estimated: bool = False) -> SpendEvent:
+            return SpendEvent(
+                admission_id="adm-1",
+                role=role,
+                model="gpt-6.2-sol",
+                input_tokens=1,
+                output_tokens=1,
+                usd=Decimal(usd),
+                estimated=estimated,
+            )
+
+        report = CostReport.from_events(
+            [
+                event(Role.PLANNER, "0.4", estimated=planner_estimated),
+                # Later actual does not clear the planner marker.
+                event(Role.PLANNER, "0.0226"),
+                event(Role.BUILDER, "0.5569"),
+            ]
+        )
+        admission = report.by_admission["adm-1"]
+        outcome = _outcome()
+        outcome["cost_by_role"] = {
+            role: str(bucket.usd) for role, bucket in admission.by_role.items()
+        }
+        outcome["estimated_by_role"] = {
+            role: bucket.estimated for role, bucket in admission.by_role.items()
+        }
+        outcome["total_cost_usd"] = str(admission.usd)
+        return render_outcome_comment(outcome, "marker")
+
+    mixed = body(planner_estimated=True)
+    assert "- planner: $0.4226 (includes estimated spend)" in mixed
+    assert "- builder: $0.5569\n" in mixed
+    assert mixed.count("includes estimated spend") == 1
+    assert "- total: $0.9795" in mixed
+
+    actuals = body(planner_estimated=False)
+    assert "includes estimated spend" not in actuals
+    assert "- planner: $0.4226\n" in actuals
+    assert "- builder: $0.5569\n" in actuals
+    assert "- total: $0.9795" in actuals
+    # Toggling only the flag changes nothing but the marker.
+    assert mixed.replace(" (includes estimated spend)", "") == actuals

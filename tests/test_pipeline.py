@@ -47,6 +47,7 @@ from varsity.pipeline import (
     _format_issue_comments,
     is_protected_path,
     parse_verdict_prose,
+    stall_branch_name,
 )
 from varsity.prices import PriceTable
 from varsity.sandbox import RemoteSandboxBackend
@@ -140,6 +141,9 @@ class FakeWorkspace:
 
     async def push(self, branch: str) -> None:
         self.events.append("push")
+
+    async def push_stall_evidence(self, branch: str, message: str) -> None:
+        self.events.append(f"evidence:{branch}")
 
     async def diff(
         self, base_branch: str, *, max_chars: int
@@ -1315,3 +1319,11 @@ async def test_outcome_cost_unknown_while_own_request_unresolved(
     assert outcome.total_cost_usd == Decimal("0.4226")  # recorded subtotal
     assert outcome.cost_by_role == {"planner": Decimal("0.4226")}
     assert any("subtotal" in finding for finding in outcome.findings)
+
+
+def test_stall_branch_name() -> None:
+    assert stall_branch_name(126, "9f748e5f5d7441c39271313ffe8ba999") == (
+        "stall/126-9f748e5f"
+    )
+    assert stall_branch_name(7, "ADM-1_x") == "stall/7-adm1x"
+    assert stall_branch_name(7, "---") == "stall/7-unknown"

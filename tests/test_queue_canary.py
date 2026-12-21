@@ -201,6 +201,9 @@ class FakeWorkspace:
     async def push(self, branch: str) -> None:
         self.events.append("push")
 
+    async def push_stall_evidence(self, branch: str, message: str) -> None:
+        self.events.append(f"evidence:{branch}")
+
     async def diff(self, base_branch: str, *, max_chars: int) -> tuple[str, bool]:
         return f"diff --git a/{QUEUE_CANARY_PATH} b/{QUEUE_CANARY_PATH}\n", False
 

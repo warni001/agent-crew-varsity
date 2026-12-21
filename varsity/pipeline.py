@@ -133,6 +133,12 @@ def _bounded_redacted(text: str, limit: int = _STAGE_TEXT_MAX_CHARS) -> str:
     return redacted[:limit] + "\n[truncated]"
 
 
+def stall_branch_name(issue_number: int, admission_id: str) -> str:
+    """Evidence branch for a builder/test-gate stall. Never merged."""
+    short = re.sub(r"[^a-z0-9]", "", admission_id.lower())[:8] or "unknown"
+    return f"stall/{issue_number}-{short}"
+
+
 def _plan_text(plan: Plan) -> str:
     files = "\n".join(
         f"- {change.change_kind}: {change.path}"
@@ -257,6 +263,8 @@ class GitWorkspace(Protocol):
     async def sync_base(self, base_branch: str) -> str: ...
 
     async def push(self, branch: str) -> None: ...
+
+    async def push_stall_evidence(self, branch: str, message: str) -> None: ...
 
     async def diff(
         self, base_branch: str, *, max_chars: int
@@ -555,6 +563,17 @@ class LocalGitWorkspace:
             "push", "origin", f"HEAD:refs/heads/{branch}", network=True
         )
 
+    async def push_stall_evidence(self, branch: str, message: str) -> None:
+        """WIP-commit the whole tree (empty allowed) and push it.
+
+        Evidence only, never merged. --allow-empty so a builder
+        that changed nothing still leaves a branch whose empty
+        diff against base is itself the record.
+        """
+        await self._git("add", "-A")
+        await self._git("commit", "--allow-empty", "-m", message)
+        await self.push(branch)
+
     async def diff(
         self, base_branch: str, *, max_chars: int
     ) -> tuple[str, bool]:
@@ -817,6 +836,9 @@ class _State:
     findings: list[str] = field(default_factory=list)
     stage: str = "admission"
     build_summary: str = ""
+    test_output: str = ""
+    evidence_branch: str | None = None
+    evidence: bool = False
     fence_state: str | None = None
     started: float = field(default_factory=time.monotonic)
 
@@ -933,7 +955,12 @@ class Pipeline:
             if build_needed:
                 assert state.plan is not None
                 self._stage(state, "build", f"start cycle={cycle}")
-                await self._build(state, workspace, findings)
+                try:
+                    await self._build(state, workspace, findings)
+                except PipelineStall as exc:
+                    return await self._stall(
+                        state, str(exc), workspace=workspace
+                    )
                 self._stage(
                     state,
                     "build",
@@ -963,12 +990,15 @@ class Pipeline:
                 f"{_bounded_redacted(test.output[-_TEST_TAIL_MAX_CHARS:], _TEST_TAIL_MAX_CHARS)}",
             )
             if test.exit_code != 0:
+                state.test_output = test.output[-_TEST_TAIL_MAX_CHARS:]
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
                 state.findings = findings
                 await self._ensure_draft(state)
                 if cycle == MAX_CYCLES:
                     return await self._stall(
-                        state, "second stall: test gate failed after repair"
+                        state,
+                        "second stall: test gate failed after repair",
+                        workspace=workspace,
                     )
                 if state.plan is None:
                     plan_needed = True
@@ -1864,7 +1894,34 @@ class Pipeline:
             )
         return await self._watch_armed(state, head)
 
-    async def _stall(self, state: _State, reason: str) -> TaskOutcome:
+    async def _stall(
+        self,
+        state: _State,
+        reason: str,
+        *,
+        workspace: GitWorkspace | None = None,
+    ) -> TaskOutcome:
+        if workspace is not None:
+            # Builder/test-gate stall: preserve what the builder
+            # left before the workspace is wiped. A push failure
+            # is a finding, never a mask for the stall itself.
+            state.evidence = True
+            branch = stall_branch_name(
+                state.admission.issue_number, state.admission.admission_id
+            )
+            try:
+                await self._check_not_cancelled(state)
+                await workspace.push_stall_evidence(
+                    branch,
+                    f"WIP stall evidence #{state.admission.issue_number}: "
+                    f"{reason}"[:120],
+                )
+                state.evidence_branch = branch
+            except Exception as exc:
+                state.findings = [
+                    *state.findings,
+                    f"stall evidence push failed: {type(exc).__name__}: {exc}",
+                ]
         prescription = await self._audit(state, reason)
         return await self._outcome(
             state,
@@ -2011,6 +2068,17 @@ class Pipeline:
             findings=state.findings,
             stall_reason=stall_reason,
             prescription=prescription,
+            evidence_branch=state.evidence_branch,
+            evidence_report=(
+                _bounded_redacted(state.build_summary)
+                if state.evidence and state.build_summary
+                else None
+            ),
+            evidence_test_output=(
+                _bounded_redacted(state.test_output, _TEST_TAIL_MAX_CHARS)
+                if state.evidence and state.test_output
+                else None
+            ),
             fence_state=state.fence_state,
         )
 

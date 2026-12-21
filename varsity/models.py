@@ -100,7 +100,7 @@ class ChangeKind(StrEnum):
 
 
 class FileChange(_Contract):
-    """A path the pipeline may stage. This is a scope boundary."""
+    """A predicted path. Scope prediction, not a lock (Dec 21, 2026)."""
 
     path: str
     change_kind: ChangeKind
@@ -148,10 +148,42 @@ class Plan(_Contract):
         return self
 
 
+class ScopeExpansion(_Contract):
+    """One file outside the plan, with why implementation needed it."""
+
+    path: str
+    justification: str
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        return FileChange._relative_path(value)
+
+    @field_validator("justification")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("scope expansion justification must not be blank")
+        return value
+
+
 class BuildReport(_Contract):
-    """Builder prose. Actual changed paths come from git, never this."""
+    """Builder prose. Actual changed paths come from git, never this.
+
+    scope_expansions justifies each changed path outside the plan's
+    files_touched prediction; the pipeline stalls on unjustified
+    paths and the reviewer judges whether expansion was warranted.
+    """
 
     summary: str = ""
+    scope_expansions: list[ScopeExpansion] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_expansions(self) -> "BuildReport":
+        paths = [e.path for e in self.scope_expansions]
+        if len(paths) != len(set(paths)):
+            raise ValueError("scope_expansions paths must be unique")
+        return self
 
 
 class FaultTarget(StrEnum):

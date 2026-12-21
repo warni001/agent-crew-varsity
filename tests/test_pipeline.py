@@ -381,11 +381,15 @@ def make_pipeline(
     config: PipelineConfig | None = None,
     comments: list[Comment] | None = None,
     prompts: list[tuple[str, str]] | None = None,
+    builds: list[Any] | None = None,
+    changed: list[str] | None = None,
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
     gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
     workspace = FakeWorkspace(tmp_path, events)
+    if changed is not None:
+        workspace.changed = changed
     github = FakeGitHub(events, workspace, existing_pr=existing_pr)
     github.comments = comments or []
     results = deque(tests or [SuiteResult(exit_code=0, output="ok")])
@@ -393,7 +397,7 @@ def make_pipeline(
         planner=fake_agent(Plan, plans or [PLAN], calls, "planner", gate, prompts),
         builder=fake_agent(
             BuildReport,
-            [{"summary": "done. Skipped: nothing. Risk: low."}] * 4,
+            builds or [{"summary": "done. Skipped: nothing. Risk: low."}] * 4,
             calls,
             "builder",
             gate,
@@ -1327,3 +1331,53 @@ def test_stall_branch_name() -> None:
     )
     assert stall_branch_name(7, "ADM-1_x") == "stall/7-adm1x"
     assert stall_branch_name(7, "---") == "stall/7-unknown"
+
+
+async def test_justified_scope_expansion_ships(tmp_path: Path) -> None:
+    builds = [{
+        "summary": "done",
+        "scope_expansions": [{
+            "path": "varsity/y.py",
+            "justification": "flag dies at outcome contract in y",
+        }],
+    }] * 4
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path, builds=builds, changed=["varsity/x.py", "varsity/y.py"]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert "reviewer" in calls
+
+
+async def test_unjustified_scope_expansion_stalls(tmp_path: Path) -> None:
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path, changed=["varsity/x.py", "varsity/y.py"]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "without justification" in outcome.stall_reason
+    assert "reviewer" not in calls
+
+
+async def test_protected_expansion_stalls_even_justified(tmp_path: Path) -> None:
+    builds = [{
+        "summary": "done",
+        "scope_expansions": [{
+            "path": ".github/workflows/ci.yml",
+            "justification": "needed",
+        }],
+    }] * 4
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path,
+        builds=builds,
+        changed=["varsity/x.py", ".github/workflows/ci.yml"],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None and "protected" in outcome.stall_reason
+
+
+def test_scope_expansion_requires_justification() -> None:
+    with pytest.raises(ValidationError):
+        BuildReport(scope_expansions=[{"path": "a.py", "justification": "  "}])

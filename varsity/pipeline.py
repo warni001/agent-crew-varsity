@@ -53,6 +53,7 @@ from varsity.models import (
     Plan,
     Prescription,
     Role,
+    ScopeExpansion,
     TaskOutcome,
     TaskStatus,
     Verdict,
@@ -836,6 +837,7 @@ class _State:
     findings: list[str] = field(default_factory=list)
     stage: str = "admission"
     build_summary: str = ""
+    scope_expansions: list[ScopeExpansion] = field(default_factory=list)
     test_output: str = ""
     evidence_branch: str | None = None
     evidence: bool = False
@@ -1122,8 +1124,10 @@ class Pipeline:
             prompt = (
                 f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
                 f"Plan:\n{state.plan.model_dump_json(indent=2)}\n\n"
-                "Implement only files_touched. Follow ponytail.md exactly "
-                "as included in your instructions."
+                "Implement the plan. files_touched is a prediction: "
+                "expand beyond it only when necessary and justify each "
+                "added file in scope_expansions. Follow ponytail.md "
+                "exactly as included in your instructions."
             )
             if findings:
                 prompt += "\n\nRepair findings:\n" + "\n".join(findings)
@@ -1137,6 +1141,7 @@ class Pipeline:
                 usage_limits=BUILDER_USAGE_LIMITS,
             )
             state.build_summary = result.output.summary
+            state.scope_expansions = result.output.scope_expansions
             archive = await session.export_tree()
         finally:
             await session.close()
@@ -1147,8 +1152,13 @@ class Pipeline:
         if protected:
             raise PipelineStall(f"builder changed protected paths: {protected}")
         outside = sorted(set(changed) - planned)
-        if outside:
-            raise PipelineStall(f"builder changed paths outside plan: {outside}")
+        justified = {e.path for e in state.scope_expansions}
+        unjustified = [p for p in outside if p not in justified]
+        if unjustified:
+            raise PipelineStall(
+                f"builder changed paths outside plan without "
+                f"justification: {unjustified}"
+            )
         if not changed:
             raise PipelineStall("builder made no changes")
         await workspace.commit(
@@ -1339,7 +1349,13 @@ class Pipeline:
             f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
             f"Plan:\n{plan_text}\n\nHead: {state.head_sha}\nTree: {state.tree_sha}\n"
             f"Tested tree: {state.tested_tree_sha}\n"
-            f"Builder summary:\n{state.build_summary}\n\nDiff:\n{diff}\n\n"
+            f"Builder summary:\n{state.build_summary}\n\n"
+            f"Scope expansions (files outside plan, builder-justified):\n"
+            + ("\n".join(
+                f"- {e.path}: {e.justification}"
+                for e in state.scope_expansions
+            ) or "(none)")
+            + f"\n\nDiff:\n{diff}\n\n"
             "Review the diff as instructed; end with the Verdict line."
         )
         result = await self.agents.reviewer.run(

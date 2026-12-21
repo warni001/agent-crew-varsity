@@ -19,17 +19,46 @@ label alone, never its "substance" paraphrased.
 - mypy strict and the full pytest suite green before any merge.
 - No number that can spend, delete, kill, or shut anything down goes
   live without the owner's explicit word on that number. Owner
-  numbers: region westus3, model capacity 500 each, App Insights /
-  Log Analytics cap 0.1 GB/day, $190 stop line, $3 admission cap,
+  numbers: region westus3, model capacity 500 each (Sol, Astra,
+  and Luna), App Insights / Log Analytics cap 0.1 GB/day, $190
+  stop line, $3 admission cap,
   hard deadline 2026-12-26.
-- Merges need the owner's word. No admin bypass, ever. Branch sync
-  is merge-based: merge main into the task branch, run the suite,
-  verify CI green, then merge plain.
+- Hand PR merges need the owner's word. Crew ship is distinct: with
+  auto-merge arming on, the ship step arms after collaborator
+  approval at the reviewed head (approval poll, CI green, kill
+  fence); with arming off it stops at READY for manual merge. No
+  admin bypass, ever. Branch sync is merge-based: merge main into
+  the task branch, run the suite, verify CI green, then merge plain.
 - `infra/deploy.sh` is run by the owner from his Mac; the assistant
-  never runs it. Teardown is manual and enumerated, never automated;
-  no resource group auto-deletes.
+  never runs it. It is required for any bicep or env change, not just
+  bootstrap — the images workflow rolls images and does not apply
+  bicep. Teardown is manual and enumerated, never automated; no
+  resource group auto-deletes.
 - Secrets only in Key Vault / proper secret storage. Never in chat,
   files, argv, or logs. Secret-touching commands run with `-o none`.
 - Builder isolation is proven necessary (docs/spike-3-builder-isolation.md):
-  builder tools run in the sandbox job, never in-process; no GitHub
-  or Azure authority is brokered into the sandbox.
+  builder tools run in the sandbox app over HTTP (default
+  transport), never in-process;
+  the sandbox job + blob mailbox are the rollback transport. No
+  GitHub or Azure authority is brokered into the sandbox.
+- Limits principle: the dollar gate is the sole cost authority. Do
+  not reintroduce tooling cost limits — tool budgets, output bands,
+  and cost-sized compaction were removed Dec 19–20, 2026 because
+  they cause no-result runs that waste everything spent on them.
+  The builder 200k per-request input cap is an overflow backstop
+  only; revisit it when the Sol context window is verified.
+- Branch protection on `main` (verified live Dec 20, 2026): strict
+  required checks `test`, `build (runtime)`, `build (sandbox)`
+  (bicep compile runs but is not required), 1 approving review with
+  stale-dismissal, admins enforced, force-push and deletions off —
+  no direct-push path to main. Approval model: crew PRs are
+  App-authored (`agent-crew-varsity[bot]`); muse-code-agent reviews
+  atop the crew verdict and its approval is the merge gate. Hand
+  PRs are muse-code-agent-authored; the owner approves merges.
+  Tagging an issue `crew-task` is admission; an untagged issue is a
+  record only. Resume a stalled task by editing its body (the
+  receiver clears `stalled` itself); label removal alone does
+  nothing.
+- Test guards (`tests/conftest.py`): `ALLOW_MODEL_REQUESTS=False`
+  and `HarnessDeprecationWarning` as error — tests stay offline and
+  deprecated harness usage fails the suite.

@@ -1,9 +1,14 @@
-# Kill fence (Phase 2 spike #1)
+# Kill fence (spike #1, implemented)
 
 Verdict: **pass, with one irreducible race named below.** A hard job
 stop after auto-merge is armed ends in `DISARMED_VERIFIED` or
 `ALREADY_MERGED`, verified by reading PR state back from GitHub —
 never a silent merge, never "cancelled" reported while still armed.
+The spike design below is now the production wiring (Dec 20,
+2026): GraphQL arm/disarm in `varsity/github.py`, fence in
+`varsity/fence.py`, operator cancel/global-stop on the receiver,
+and the pipeline ship step arming through the fence only after
+the approval poll (below).
 
 ## Why the old disarm failed
 
@@ -60,15 +65,38 @@ cancel before arm; cancel of unknown admission; cancel mid-arm;
 late arm caught by audit; late arm that merged corrected, not silent;
 closed-unmerged; global stop; idempotent cancel; Table-store CAS.
 
-## Not done here
+## Implemented wiring (Dec 20, 2026)
 
-- Real GitHub client (GraphQL `enablePullRequestAutoMerge` with
-  `expectedHeadOid`, `disablePullRequestAutoMerge`, node-id lookup) —
-  protocol only; needs the varsity GitHub App identity (Phase 2).
-- Table store is fake-tested, not live-tested (same status as
-  `store.py`); row pruning after PR close + retention is production
-  wiring, noted in code.
+- Real GitHub client landed: `GitHubClient.arm_auto_merge` /
+  `disarm_auto_merge` run the GraphQL
+  `enablePullRequestAutoMerge` (with `expectedHeadOid` pinning
+  the reviewed head, merge method MERGE) and
+  `disablePullRequestAutoMerge` mutations against the PR node
+  id read back over REST, under the varsity GitHub App
+  installation token. The fence is constructed with that client
+  in `entrypoints._build_services`; terminal state still comes
+  from a fresh PR read, never the mutation response.
+- Ship arms only through the fence, and only with
+  `VARSITY_AUTO_MERGE_ARMING=on` (default off: ship stops at
+  READY for manual merge). With arming on, the ship step marks
+  the PR ready, then **polls for a write collaborator's
+  approval at the exact reviewed head** (30s cadence, bounded
+  by remaining task time; an outstanding changes-requested is
+  terminal and stops the poll at READY), watches CI green,
+  re-verifies approval/head, and only then calls
+  `fence.arm_auto_merge`. Pending approval/CI at the watch
+  bound settles READY, not armed.
+- Operator cancel/global-stop are wired: HMAC-signed
+  `POST /cancel` / `POST /global-stop` on the receiver persist
+  fence intent first, then drive disarm externally; in queue
+  mode the runner's 30s cancellation poll cancels the pipeline
+  coroutine (no execution to ARM-stop), in job mode the
+  receiver also stops the task execution. See
+  docs/settlement-receiver.md.
 - Reconciler scheduling is startup pass + signed `POST /reconcile`
   + 30-minute scheduled job (no in-process polling loop, PR #35);
   `reconcile()` itself is idempotent and tested.
-- No backoff/sleep between disarm attempts; caller schedules retries.
+- Still not done: fence row pruning after PR close + retention
+  (noted in `fence.py` `list_records`; rows accumulate and the
+  audit sweep scans the partition), and no backoff/sleep
+  between disarm attempts — caller schedules retries.

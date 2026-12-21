@@ -5,6 +5,19 @@ or model calls; no spend. Evidence is the pinned packages
 (`pydantic-ai==2.81.0`, `pydantic-ai-harness==0.81.0`) read as
 installed, plus `tests/test_spike3_isolation.py` run locally.
 
+**Outcome (Dec 20, 2026):** the verdict held and the boundary
+below is the production topology. Builder tools run in the
+separate sandbox — now the scale-to-zero sandbox Container App
+over HTTP by default (signed session-create, bearer RPC, async
+shell; docs/sandbox-backend.md), with the sandbox job + blob
+mailbox retained as the rollback transport. `Coder` attaches
+the remote workspace, never `LocalWorkspace`, in production;
+the sandbox holds no identity and no secrets, and no GitHub or
+Azure authority is brokered into it. The test gate also runs
+in a separate fresh sandbox session, so builder-written code
+executes sandbox-side, not in the task process. The spike body
+below stays as the Dec 14 record.
+
 ## Verdict: FAIL (in-process) — separate sandbox job stays
 
 The builder shell **cannot** be proven unable to access pipeline

@@ -173,6 +173,15 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         lines.append("")
         lines.append(f"Fence state: `{outcome['fence_state']}`.")
     cost_by_role = outcome.get("cost_by_role") or {}
+    # Absent in old journaled outcomes: renders unmarked (#126).
+    estimated_by_role = outcome.get("estimated_by_role") or {}
+
+    def _role_line(role: str) -> str:
+        marker = (
+            " (includes estimated spend)" if estimated_by_role.get(role) else ""
+        )
+        return f"- {role}: ${_money(cost_by_role[role])}{marker}"
+
     total = Decimal(str(outcome.get("total_cost_usd") or 0))
     lines.append("")
     if outcome.get("cost_unknown") and (cost_by_role or total):
@@ -181,7 +190,7 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         if cost_by_role:
             lines.append("Cost by role (recorded subtotal):")
             for role in sorted(cost_by_role):
-                lines.append(f"- {role}: ${_money(cost_by_role[role])}")
+                lines.append(_role_line(role))
         lines.append(
             f"Cost: unknown; recorded subtotal ${_money(total)} "
             "excludes any unresolved request that may have billed."
@@ -191,7 +200,7 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
     elif cost_by_role:
         lines.append("Cost by role:")
         for role in sorted(cost_by_role):
-            lines.append(f"- {role}: ${_money(cost_by_role[role])}")
+            lines.append(_role_line(role))
         lines.append(f"- total: ${_money(total)}")
     else:
         lines.append(f"Cost total: ${_money(total)} (no per-role report).")

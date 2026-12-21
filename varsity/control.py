@@ -167,6 +167,8 @@ def validate_outcome_payload(outcome: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("outcome issue_number must be a positive int")
     if not isinstance(outcome["cost_by_role"], Mapping):
         raise ValueError("outcome cost_by_role must be a mapping")
+    if not isinstance(outcome["estimated_by_role"], Mapping):
+        raise ValueError("outcome estimated_by_role must be a mapping")
     if not isinstance(outcome["findings"], list):
         raise ValueError("outcome findings must be a list")
     return dict(outcome)

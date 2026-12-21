@@ -145,11 +145,9 @@ class FakeWorkspace:
     async def push_stall_evidence(self, branch: str, message: str) -> None:
         self.events.append(f"evidence:{branch}")
 
-    async def diff(
-        self, base_branch: str, *, max_chars: int
-    ) -> tuple[str, bool]:
+    async def diff(self, base_branch: str) -> str:
         self.events.append("diff")
-        return "diff --git a/varsity/x.py b/varsity/x.py\n+small\n", False
+        return "diff --git a/varsity/x.py b/varsity/x.py\n+small\n"
 
     async def head_sha(self) -> str:
         return self.head
@@ -475,7 +473,7 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     assert calls == ["planner", "builder", "reviewer"]
 
 
-def test_format_issue_comments_caps_latest_and_marks_truncation() -> None:
+def test_format_issue_comments_uncapped() -> None:
     comments = [
         Comment.model_validate(
             {
@@ -487,11 +485,12 @@ def test_format_issue_comments_caps_latest_and_marks_truncation() -> None:
         for i in range(25)
     ]
     text = _format_issue_comments(comments)
-    assert "latest 20 of 25" in text
-    assert "[5 older comment(s) omitted]" in text
+    assert "Issue comments (25;" in text
+    assert "user0 @ 2026-12-15T10:00:00+00:00" in text
     assert "user24 @ 2026-12-15T10:00:00+00:00" in text
-    assert "note 4 " not in text
-    assert "[comment truncated]" in text
+    assert "note 4 " + "x" * 5000 in text
+    assert "omitted" not in text
+    assert "truncated" not in text
     assert _format_issue_comments([]) == ""
 
 
@@ -568,9 +567,9 @@ async def test_verdict_findings_logged_and_posted_to_pr(
         assert "sekrit" not in text
         assert "GITHUB_TOKEN=[redacted]" in text
     assert "detail " * 200 in caplog.text
-    # Stage visibility: plan, test tail, ship PR link in logs.
+    # Stage visibility: plan, test output, ship PR link in logs.
     assert "Approach: smallest change" in caplog.text
-    assert "output_tail=" in caplog.text
+    assert "output=" in caplog.text
     assert "pr=https://github.com/o/r/pull/7" in caplog.text
 
 

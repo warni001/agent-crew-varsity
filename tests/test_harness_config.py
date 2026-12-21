@@ -14,14 +14,14 @@ from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 
 from varsity.agents import (
     ROLE_DEFAULT_EFFORT,
-    ROLE_MAX_TOKENS,
-    BUILDER_USAGE_LIMITS,
     NO_USAGE_LIMITS,
     AgentConfig,
     _LogContextUsage,
     _read_file_key,
     build_builder_agent,
+    build_role_agents,
 )
+from varsity.gate import SpendGate
 from varsity.models import Role
 from varsity.prices import MissingUsageError, PriceTable
 
@@ -33,20 +33,45 @@ def test_suite_guards_block_model_requests_and_harness_deprecations() -> None:
         warnings.warn("test harness deprecation", HarnessDeprecationWarning)
 
 
-def test_builder_limits_per_request_backstop_only() -> None:
-    # Sole token limit: bounds the spend gate's crossing call and guards
-    # overflow while Sol's window is unverified. No request/tool/output
-    # or cumulative-input caps -- the dollar gate is cost authority.
-    assert BUILDER_USAGE_LIMITS.per_request_input_tokens_limit == 200_000
-    assert BUILDER_USAGE_LIMITS.request_limit is None
-    assert BUILDER_USAGE_LIMITS.tool_calls_limit is None
-    assert BUILDER_USAGE_LIMITS.input_tokens_limit is None
-    assert BUILDER_USAGE_LIMITS.output_tokens_limit is None
-    assert ROLE_MAX_TOKENS[Role.BUILDER] == 32_768
-    # Tool-free roles: no limits at all, explicit so the core default
-    # request_limit=50 does not silently return.
+def test_no_usage_limits_any_role() -> None:
+    # Tooling never enforces spending; the dollar gate alone does.
+    # Explicit request_limit=None so the core default 50 does not
+    # silently return.
     assert NO_USAGE_LIMITS.request_limit is None
     assert NO_USAGE_LIMITS.per_request_input_tokens_limit is None
+    assert NO_USAGE_LIMITS.tool_calls_limit is None
+    assert NO_USAGE_LIMITS.input_tokens_limit is None
+    assert NO_USAGE_LIMITS.output_tokens_limit is None
+
+
+def test_no_role_output_cap() -> None:
+    # Owner Dec 21, 2026: no max_tokens on any role -- reasoning
+    # tokens count against it, so a cap can waste the input spend
+    # generating nothing. The dollar gate governs.
+    from pydantic_ai.models import Model
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai_harness.spend_limits import InMemorySpendStore
+
+    models: dict[Role, Model] = {
+        role: TestModel(call_tools=[])
+        for role in Role
+        if role is not Role.DIAGNOSIS
+    }
+    agents = build_role_agents(
+        SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    for agent in (
+        agents.planner,
+        agents.builder,
+        agents.reviewer,
+        agents.fault_router,
+        agents.auditor,
+    ):
+        settings = agent.model_settings
+        assert isinstance(settings, dict)
+        assert "max_tokens" not in settings
 
 
 def test_default_efforts() -> None:

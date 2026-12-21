@@ -34,8 +34,8 @@ Session lifecycle, numbers from `varsity/sandbox_http.py`:
   ops; shell is async start/poll (`POST .../shell`, then
   `GET .../shell/{shell_id}` every 2s) so commands outlive the
   ingress request cap. Per-request HTTP timeout is 120s
-  (`RPC_TIMEOUT_SECONDS`); the server refuses shell timeouts
-  over 1800s and caps concurrent shell jobs at 64.
+  (`RPC_TIMEOUT_SECONDS`); concurrent shell jobs are bounded at
+  64 for resource safety, with no ceiling on caller shell timeouts.
 - Keepalive/TTL: the task POSTs `.../keepalive` every 60s
   (`KEEPALIVE_INTERVAL_SECONDS`), which holds the replica
   against the 300s scale-in cooldown; 3 consecutive keepalive

@@ -40,7 +40,7 @@ from typing import Protocol
 
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
-from varsity.agents import BUILDER_USAGE_LIMITS, NO_USAGE_LIMITS, RoleAgents
+from varsity.agents import NO_USAGE_LIMITS, RoleAgents
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
@@ -110,28 +110,14 @@ class SyncConflict(PipelineStall):
 
 
 # Owner bound, not config: initial attempt + one repair, no round 3.
+# The one cap kept (owner, Dec 21, 2026).
 MAX_CYCLES = 2
-# shortcut: reviewer judges diff-in-prompt capped at 120k chars and a
-# truncated diff stalls the task; upgrade to per-file review chunks
-# when a real task diff exceeds the cap.
-_DIFF_MAX_CHARS = 120_000
-# Planner sees latest issue comments (resume notes, auditor
-# prescriptions live there across runs); capped so a long thread
-# cannot crowd out the issue. Builder gets plan + findings only.
-_PLANNER_COMMENTS_MAX = 20
-_PLANNER_COMMENT_MAX_CHARS = 4_000
-# Stage visibility bounds: full plan/verdict/summary in logs and
-# PR/issue comments, test output as a tail. Bounded so one stage
-# cannot flood Log Analytics (0.1 GB/day owner cap).
-_STAGE_TEXT_MAX_CHARS = 12_000
-_TEST_TAIL_MAX_CHARS = 4_000
 
 
-def _bounded_redacted(text: str, limit: int = _STAGE_TEXT_MAX_CHARS) -> str:
-    redacted = redact(text, max_message=None)
-    if len(redacted) <= limit:
-        return redacted
-    return redacted[:limit] + "\n[truncated]"
+def _redacted(text: str) -> str:
+    # Redact secrets; never truncate. Truncation destroys evidence
+    # and strands runs; tooling does not enforce spending.
+    return redact(text, max_message=None)
 
 
 def stall_branch_name(issue_number: int, admission_id: str) -> str:
@@ -160,8 +146,11 @@ _AUTHOR_NAME = "agent-crew-varsity[bot]"
 _AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
 
 
+# Hang/liveness safety only, not spend enforcement: a wedged suite
+# or task must not hold the sandbox/queue forever. The dollar gate
+# alone enforces spending. Flagged for owner review Dec 21, 2026.
 _TEST_TIMEOUT_SECONDS = 1800.0
-_TASK_TIMEOUT_SECONDS = 59 * 60  # owner per-task limit
+_TASK_TIMEOUT_SECONDS = 59 * 60
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -267,9 +256,7 @@ class GitWorkspace(Protocol):
 
     async def push_stall_evidence(self, branch: str, message: str) -> None: ...
 
-    async def diff(
-        self, base_branch: str, *, max_chars: int
-    ) -> tuple[str, bool]: ...
+    async def diff(self, base_branch: str) -> str: ...
 
     async def head_sha(self) -> str: ...
 
@@ -575,16 +562,13 @@ class LocalGitWorkspace:
         await self._git("commit", "--allow-empty", "-m", message)
         await self.push(branch)
 
-    async def diff(
-        self, base_branch: str, *, max_chars: int
-    ) -> tuple[str, bool]:
+    async def diff(self, base_branch: str) -> str:
+        # Full diff, never truncated: reviewer judges the whole
+        # change or the provider refuses it; no tooling cap.
         result = await self._git(
             "diff", "--find-renames", f"origin/{base_branch}...HEAD"
         )
-        text = result.stdout
-        if len(text) > max_chars:
-            return text[:max_chars], True
-        return text, False
+        return result.stdout
 
     async def head_sha(self) -> str:
         return (await self._git("rev-parse", "HEAD")).stdout.strip()
@@ -804,23 +788,21 @@ def make_remote_sandbox_factory(
 
 
 def _format_issue_comments(comments: list[Comment]) -> str:
-    """Latest comments for the planner prompt, capped and marked."""
+    """All issue comments for the planner prompt, untruncated.
+
+    Resume notes and auditor prescriptions live there across runs;
+    dropping older ones destroys context the planner needs.
+    """
     if not comments:
         return ""
-    latest = comments[-_PLANNER_COMMENTS_MAX:]
     lines = [
-        f"Issue comments (latest {len(latest)} of {len(comments)}; "
+        f"Issue comments ({len(comments)}; "
         "context and prescriptions here shape the plan):"
     ]
-    if len(latest) < len(comments):
-        lines.append(f"[{len(comments) - len(latest)} older comment(s) omitted]")
-    for comment in latest:
+    for comment in comments:
         author = comment.user.login if comment.user else "unknown"
         when = comment.created_at.isoformat() if comment.created_at else "unknown date"
-        body = comment.body
-        if len(body) > _PLANNER_COMMENT_MAX_CHARS:
-            body = body[:_PLANNER_COMMENT_MAX_CHARS] + "\n[comment truncated]"
-        lines.append(f"--- {author} @ {when}\n{body}")
+        lines.append(f"--- {author} @ {when}\n{comment.body}")
     return "\n".join(lines)
 
 
@@ -944,7 +926,7 @@ class Pipeline:
                 self._stage(state, "plan", f"start cycle={cycle}")
                 state.plan = await self._plan(state, workspace, findings)
                 self._validate_plan(state.plan)
-                plan_text = _bounded_redacted(_plan_text(state.plan))
+                plan_text = _redacted(_plan_text(state.plan))
                 self._stage(
                     state,
                     "plan",
@@ -967,7 +949,7 @@ class Pipeline:
                     state,
                     "build",
                     f"finish cycle={cycle} "
-                    f"summary={_bounded_redacted(state.build_summary)}",
+                    f"summary={_redacted(state.build_summary)}",
                 )
                 build_needed = False
 
@@ -988,11 +970,11 @@ class Pipeline:
                 state,
                 "test_gate",
                 f"finish cycle={cycle} exit={test.exit_code} "
-                f"output_tail=\n"
-                f"{_bounded_redacted(test.output[-_TEST_TAIL_MAX_CHARS:], _TEST_TAIL_MAX_CHARS)}",
+                f"output=\n"
+                f"{_redacted(test.output)}",
             )
             if test.exit_code != 0:
-                state.test_output = test.output[-_TEST_TAIL_MAX_CHARS:]
+                state.test_output = test.output
                 findings = [f"test gate failed (exit {test.exit_code}):\n{test.output}"]
                 state.findings = findings
                 await self._ensure_draft(state)
@@ -1015,7 +997,7 @@ class Pipeline:
 
             self._stage(state, "review", f"start cycle={cycle} head={state.head_sha}")
             verdict = await self._review(state, workspace)
-            findings_text = _bounded_redacted(
+            findings_text = _redacted(
                 "\n".join(verdict.findings)
             )
             self._stage(
@@ -1040,7 +1022,7 @@ class Pipeline:
                     f"finish cycle={cycle} pr={pr_url} "
                     + (
                         f"blockers={len(shipped)}\n"
-                        f"{_bounded_redacted(chr(10).join(shipped))}"
+                        f"{_redacted(chr(10).join(shipped))}"
                         if isinstance(shipped, list)
                         else f"status={shipped.status}"
                     ),
@@ -1138,7 +1120,7 @@ class Pipeline:
                 ),
                 workspace=session.backend,
                 timeout=self._remaining(state),
-                usage_limits=BUILDER_USAGE_LIMITS,
+                usage_limits=NO_USAGE_LIMITS,
             )
             state.build_summary = result.output.summary
             state.scope_expansions = result.output.scope_expansions
@@ -1209,7 +1191,7 @@ class Pipeline:
         """
         assert state.pr is not None
         await self._check_not_cancelled(state)
-        findings = _bounded_redacted(
+        findings = _redacted(
             "\n".join(f"- {finding}" for finding in verdict.findings)
             or "- none"
         )
@@ -1333,13 +1315,7 @@ class Pipeline:
         await self._check_not_cancelled(state)
         await self.gate.check_admission()
         assert state.issue is not None
-        diff, truncated = await workspace.diff(
-            state.admission.base_branch, max_chars=_DIFF_MAX_CHARS
-        )
-        if truncated:
-            raise PipelineStall(
-                "diff exceeds reviewer cap; refusing approval on a partial diff"
-            )
+        diff = await workspace.diff(state.admission.base_branch)
         plan_text = (
             state.plan.model_dump_json(indent=2)
             if state.plan is not None
@@ -2092,12 +2068,12 @@ class Pipeline:
             prescription=prescription,
             evidence_branch=state.evidence_branch,
             evidence_report=(
-                _bounded_redacted(state.build_summary)
+                _redacted(state.build_summary)
                 if state.evidence and state.build_summary
                 else None
             ),
             evidence_test_output=(
-                _bounded_redacted(state.test_output, _TEST_TAIL_MAX_CHARS)
+                _redacted(state.test_output)
                 if state.evidence and state.test_output
                 else None
             ),
@@ -2113,9 +2089,9 @@ class Pipeline:
         return remaining
 
     def _check_deadline(self, state: _State) -> None:
-        # Both clocks: 59-minute task timeout and the absolute
-        # hard deadline. A run admitted before the cutoff must
-        # not test or ship after it (issue #19).
+        # Both clocks: hang-safety task timeout (above) and the
+        # absolute hard deadline. A run admitted before the cutoff
+        # must not test or ship after it (issue #19).
         self.gate.check_deadline()
         self._remaining(state)
 

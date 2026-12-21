@@ -38,7 +38,7 @@ WORKDIR /app
 
 FROM base AS runtime
 
-COPY --chown=varsity:varsity pyproject.toml uv.lock README.md ponytail.md ./
+COPY --chown=varsity:varsity pyproject.toml uv.lock README.md ponytail.md ponytail-review.md ./
 COPY --chown=varsity:varsity varsity ./varsity
 
 # /workspace must exist varsity-owned in the runtime image: the

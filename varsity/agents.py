@@ -43,7 +43,7 @@ from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
-from varsity.gate import SpendGate
+from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import (
     ROLE_MAX_TOKENS as ROLE_MAX_TOKENS,
     AdmissionDeps,
@@ -313,12 +313,19 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         prompt: str,
         usage_limits: UsageLimits | None,
     ) -> None:
-        await self.gate.charge_estimate(
-            ctx.deps,
-            self.deployment,
-            input_bound=JUDGE_INPUT_BOUND,
-            output_bound=JUDGE_OUTPUT_BOUND,
-        )
+        try:
+            await self.gate.charge_estimate(
+                ctx.deps,
+                self.deployment,
+                input_bound=JUDGE_INPUT_BOUND,
+                output_bound=JUDGE_OUTPUT_BOUND,
+            )
+        except AdmissionsBlockedError as exc:
+            # Past cutoff / stop line: skip the paid evaluation.
+            # The builder run itself is the gate's to stop on its
+            # next request; the judge never kills it.
+            _LOG.info("trajectory judge evaluation refused: %s", exc)
+            return
         await super()._evaluate(ctx, prompt, usage_limits)
 
 

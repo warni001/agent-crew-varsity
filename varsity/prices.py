@@ -156,9 +156,11 @@ class PriceTable(BaseModel):
     ) -> Decimal:
         """Conservative bound for a response exact pricing refused.
 
-        Missing/zero usage: input bound at the uncached input rate
-        plus output bound at the output rate, tier selected by the
-        bound. Usage present but unpriceable only for cache tokens
+        Missing/zero usage: input bound at the higher of the
+        uncached and cache-write input rates (unobserved input may
+        all be cache-write) plus output bound at the output rate,
+        tier selected by the bound. Usage present but unpriceable
+        only for cache tokens
         without a cached rate: those tokens price at the uncached
         input rate. Unmeasured usage with partial tokens: the
         larger of the known-token price and the bound, since the
@@ -171,8 +173,11 @@ class PriceTable(BaseModel):
                 f"no price row for deployment {model_name!r}"
             )
         tier = prices.tier_for(input_bound)
+        input_rate = max(
+            tier.input_per_million, tier.cache_write_per_million or Decimal(0)
+        )
         bound = (
-            Decimal(input_bound) * tier.input_per_million
+            Decimal(input_bound) * input_rate
             + Decimal(output_bound) * tier.output_per_million
         ) / _PER_MILLION
         if usage is None or (usage.input_tokens == 0 and usage.output_tokens == 0):

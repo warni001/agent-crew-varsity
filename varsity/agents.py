@@ -50,9 +50,9 @@ from varsity.models import (
     AdmissionDeps,
     BuildReport,
     Plan,
+    FaultRoute,
     Prescription,
     Role,
-    Verdict,
 )
 
 
@@ -62,6 +62,9 @@ _EFFORTS: frozenset[str] = frozenset(
 )
 
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
+PONYTAIL_REVIEW_PATH = (
+    Path(__file__).resolve().parents[1] / "ponytail-review.md"
+)
 _LOG = logging.getLogger(__name__)
 
 # The dollar gate is the sole cost authority: no token proxies, tool
@@ -116,6 +119,16 @@ def load_ponytail_text(path: Path = PONYTAIL_PATH) -> str:
     """
     return path.read_text(encoding="utf-8")
 
+
+def load_ponytail_review_text(path: Path = PONYTAIL_REVIEW_PATH) -> str:
+    """Upstream ponytail-review SKILL.md body, verbatim at runtime.
+
+    Frontmatter stripped at vendoring; the body is byte-identical to
+    DietrichGebert/ponytail skills/ponytail-review. A test pins its
+    sha256. Missing file fails loud at agent construction.
+    """
+    return path.read_text(encoding="utf-8")
+
 _PLANNER = """You are the planner. Turn the issue into a typed Plan.
 files_touched is a staging/scope boundary: name every path the builder
 may create, modify, or delete, including tests and lockfiles.
@@ -134,15 +147,26 @@ Enumerate tools before assuming one is absent: curl -s localhost:8080/tools list
 {ponytail}"""
 
 _REVIEWER = """You are the reviewer. Judge the diff against the issue,
-acceptance criteria, and scenarios. You have no tools and cannot edit.
-Approve only if the diff satisfies the criteria at the stated head.
-Route defects in scope/approach/files to fault_target=plan and defects
-in implementation/tests to fault_target=build. Findings must be
-specific enough to repair without guessing.
-Check the diff against ponytail.md explicitly, exactly as written
-below. A ponytail violation is a finding: route scope/approach
-violations to plan, implementation violations to build.
-{ponytail}"""
+acceptance criteria, and scenarios. You have no tools and cannot edit;
+the diff and plan in your prompt are the whole record -- where the
+instructions below say to read connected code, judge from what the
+prompt carries and name what you could not check. Approve only if the
+diff satisfies the criteria at the stated head.
+
+{ponytail_review}
+Output contract: return the prose review exactly in the format above.
+Always end with the Verdict line -- `Verdict: Ship.` when nothing must
+be fixed (including the nothing-found case), otherwise
+`Verdict: fix <numbers> first.` -- even when the format above would
+omit it. The pipeline parses that line deterministically; no other
+structure is wanted."""
+
+_FAULT_ROUTER = """You transcribe one routing judgment from a prose
+code review. Do not rewrite, soften, or re-judge the review. Answer
+only whether its must-fix findings are defects in scope/approach/files
+(fault_target=plan) or defects in implementation/tests
+(fault_target=build), and quote the finding text that justifies the
+route, word for word."""
 
 _AUDITOR = """You are the auditor. Given deterministic evidence about a stall,
 decide whether the test, the plan, or the implementation should change.
@@ -210,7 +234,8 @@ class AgentConfig:
 class RoleAgents:
     planner: Agent[AdmissionDeps, Plan]
     builder: Agent[AdmissionDeps, BuildReport]
-    reviewer: Agent[AdmissionDeps, Verdict]
+    reviewer: Agent[AdmissionDeps, str]
+    fault_router: Agent[AdmissionDeps, FaultRoute]
     auditor: Agent[AdmissionDeps, Prescription | None]
 
 
@@ -485,6 +510,7 @@ def build_role_agents(
     no spend capability and no provider model settings.
     """
     ponytail = load_ponytail_text()
+    ponytail_review = load_ponytail_review_text()
     if gate is None and models is None:
         raise ValueError(
             "gate=None requires explicit FunctionModels for every role"
@@ -543,8 +569,18 @@ def build_role_agents(
         reviewer=Agent(
             resolved[Role.REVIEWER],
             deps_type=AdmissionDeps,
-            output_type=Verdict,
-            instructions=_REVIEWER.format(ponytail=ponytail),
+            output_type=str,
+            instructions=_REVIEWER.format(ponytail_review=ponytail_review),
+            model_settings=settings(Role.REVIEWER),
+            retries={'tools': 1, 'output': 1},
+            end_strategy='early',
+            capabilities=list(capabilities),
+        ),
+        fault_router=Agent(
+            resolved[Role.REVIEWER],
+            deps_type=AdmissionDeps,
+            output_type=FaultRoute,
+            instructions=_FAULT_ROUTER,
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',

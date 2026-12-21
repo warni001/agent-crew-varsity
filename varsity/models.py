@@ -276,10 +276,12 @@ class TaskOutcome(_Contract):
     findings: list[str] = Field(default_factory=list)
     stall_reason: str | None = None
     prescription: Prescription | None = None
-    # Stall evidence (builder/test-gate stalls only): WIP branch
-    # pushed for inspection, never merged; builder report and
-    # test-gate tail as bounded/redacted at capture time.
+    # Stall evidence (any stall with a workspace): WIP branch
+    # pushed for inspection, never merged; builder report,
+    # test-gate tail, and the failing exception (stage + type +
+    # message) as bounded/redacted at capture time.
     evidence_branch: str | None = None
     evidence_report: str | None = None
     evidence_test_output: str | None = None
+    evidence_error: str | None = None
     fence_state: str | None = None

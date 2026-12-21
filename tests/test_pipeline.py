@@ -78,6 +78,8 @@ def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str
             )
             prompts.append((role, text))
         args = queue.popleft()
+        if isinstance(args, BaseException):
+            raise args
         if isinstance(args, str):
             return ModelResponse(
                 parts=[TextPart(args)],
@@ -171,6 +173,7 @@ class FakeSandbox:
         self.results = results
         self.root = root
         self._backend = RemoteSandboxBackend(FakeTransport(), execution_id="fake")
+        self.export_error: Exception | None = None
 
     @property
     def backend(self) -> RemoteSandboxBackend:
@@ -178,6 +181,8 @@ class FakeSandbox:
 
     async def export_tree(self) -> bytes:
         self.events.append("export")
+        if self.export_error is not None:
+            raise self.export_error
         return b"archive"
 
     async def run_tests(self, command: Sequence[str], *, timeout: float) -> SuiteResult:
@@ -383,6 +388,8 @@ def make_pipeline(
     prompts: list[tuple[str, str]] | None = None,
     builds: list[Any] | None = None,
     changed: list[str] | None = None,
+    audits: list[Any] | None = None,
+    export_error: Exception | None = None,
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
@@ -413,7 +420,8 @@ def make_pipeline(
         ),
         auditor=fake_agent(
             Prescription | None,
-            [
+            audits
+            or [
                 {
                     "target": "implementation",
                     "rationale": "evidence",
@@ -431,7 +439,9 @@ def make_pipeline(
 
     async def sandbox_factory(root: Path, admission: Admission) -> FakeSandbox:
         events.append("sandbox")
-        return FakeSandbox(events, results, root)
+        sandbox = FakeSandbox(events, results, root)
+        sandbox.export_error = export_error
+        return sandbox
 
     pipeline = Pipeline(
         github=github,
@@ -1381,3 +1391,106 @@ async def test_protected_expansion_stalls_even_justified(tmp_path: Path) -> None
 def test_scope_expansion_requires_justification() -> None:
     with pytest.raises(ValidationError):
         BuildReport(scope_expansions=[{"path": "a.py", "justification": "  "}])
+
+
+async def test_builder_exception_preserves_sandbox_tree_as_evidence(
+    tmp_path: Path,
+) -> None:
+    # OutputTokenLimitExceeded class: builder dies with no report;
+    # the tree it left must be exported before session close and
+    # pushed as stall evidence, original failure unmasked.
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path, builds=[RuntimeError("model token limit exceeded")]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason == (
+        "RuntimeError: model token limit exceeded"
+    )
+    assert outcome.evidence_branch == "stall/1-adm1"
+    assert outcome.evidence_error == (
+        "build: RuntimeError: model token limit exceeded"
+    )
+    assert events.index("export") < events.index("apply")
+    assert events.index("apply") < events.index("sandbox-close")
+    assert events.index("sandbox-close") < events.index(
+        "evidence:stall/1-adm1"
+    )
+    # The dead builder request leaves the unresolved flag, so the
+    # auditor is gate-blocked; that is recorded, not silent.
+    assert "auditor" not in calls
+    assert any(
+        "auditor failed, no prescription" in f and "unresolved" in f
+        for f in outcome.findings
+    )
+
+
+async def test_builder_exception_capture_failure_never_masks(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, _ = make_pipeline(
+        tmp_path,
+        builds=[RuntimeError("builder died")],
+        export_error=RuntimeError("sandbox unreachable"),
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason == "RuntimeError: builder died"
+    assert any(
+        "stall evidence capture failed" in f
+        and "sandbox unreachable" in f
+        for f in outcome.findings
+    )
+    # Workspace tree still pushed as the remaining evidence.
+    assert outcome.evidence_branch == "stall/1-adm1"
+    assert "evidence:stall/1-adm1" in events
+
+
+async def test_planner_exception_still_pushes_evidence(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path, plans=[RuntimeError("planner died")]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.evidence_branch == "stall/1-adm1"
+    assert outcome.evidence_error == "plan: RuntimeError: planner died"
+    assert "builder" not in calls
+    assert "evidence:stall/1-adm1" in events
+
+
+async def test_reviewer_exception_preserves_report_and_evidence(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, _ = make_pipeline(
+        tmp_path, verdicts=[RuntimeError("reviewer died")]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.evidence_branch == "stall/1-adm1"
+    assert outcome.evidence_error == (
+        "review: RuntimeError: reviewer died"
+    )
+    assert outcome.evidence_report is not None
+    assert "done" in outcome.evidence_report
+    assert "evidence:stall/1-adm1" in events
+
+
+async def test_auditor_exception_is_a_finding_not_silence(
+    tmp_path: Path,
+) -> None:
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path,
+        changed=[],
+        audits=[RuntimeError("auditor died")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason == "builder made no changes"
+    assert outcome.prescription is None
+    assert any(
+        "auditor failed, no prescription" in f and "auditor died" in f
+        for f in outcome.findings
+    )
+    assert outcome.evidence_branch == "stall/1-adm1"

@@ -131,7 +131,7 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         lines.append("")
         lines.append("Findings:")
         lines.extend(f"- {finding}" for finding in outcome["findings"])
-    if outcome.get("evidence_branch") or outcome.get("evidence_report") or outcome.get("evidence_test_output"):
+    if outcome.get("evidence_branch") or outcome.get("evidence_report") or outcome.get("evidence_test_output") or outcome.get("evidence_error"):
         lines.append("")
         lines.append("Stall evidence:")
         branch = outcome.get("evidence_branch")
@@ -142,6 +142,12 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
                 "-- inspection only, never merge; "
                 "delete when the issue closes."
             )
+        if outcome.get("evidence_error"):
+            error = str(outcome["evidence_error"])[:4000].replace("```", "``\u200b`")
+            lines.append("- Failure:")
+            lines.append("```")
+            lines.append(error)
+            lines.append("```")
         if outcome.get("evidence_report"):
             report = str(outcome["evidence_report"])[:12000].replace("```", "``\u200b`")
             lines.append("- Builder report:")

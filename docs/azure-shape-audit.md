@@ -70,3 +70,55 @@ run after merge is still the first end-to-end mailbox proof; the
 offset fix removes the known blocker, and terminal-status
 fail-fast bounds the cost of the next surprise to ~10s of pinging
 instead of 5 minutes.
+
+## Addendum (Dec 20, 2026)
+
+The audit above is a Dec 15 snapshot and stays as written; three
+of its statements no longer describe current code/infra:
+
+1. **Missing usage no longer fails closed.** The "Usage pricing
+   fields" row says `prices.price_usage` "fails closed on
+   missing rates" — still true for exact pricing and for an
+   unknown deployment (no price row: fails loud and blocks).
+   But missing usage on a deployment **with** a price row now
+   charges a bounded estimate (request-sized input bound, role
+   output cap), labels the ledger row `estimated`, and keeps
+   the work (`varsity/gate.py` `_price_bounded`,
+   `prices.estimate_usage`; owner decision Dec 20, 2026). The
+   trajectory-judge charge uses the same estimate path. Cost
+   figures downstream are therefore not always exact.
+2. **Sandbox sizing is 2 vCPU / 4 GiB**, not the "cpu 0.5 /
+   memory 1Gi" in the ARM start/stop row. Strict mypy peaks
+   ~1.25 GiB RSS (measured Dec 16) and 1 GiB OOM-killed it;
+   both the sandbox app and the rollback sandbox job carry
+   2/4 in `infra/main.bicep` (ACA ties 2 GiB per vCPU), kept in
+   sync with `varsity/admission.py` `start_sandbox`.
+3. **The blob mailbox is rollback, not the transport.** Default
+   is queue + HTTP (`VARSITY_TASK_TRANSPORT=queue`,
+   `VARSITY_TRANSPORT=http` in `infra/main.bicepparam` /
+   `infra/deploy.sh`): admissions arrive via the
+   `varsity-admissions` queue to the scale-to-zero task app,
+   and builder/test-gate tool RPC goes over HTTP to the
+   scale-to-zero sandbox app (signed session-create, bearer
+   RPC, async shell, keepalive; docs/sandbox-backend.md). The
+   mailbox still carries the checkout archive SAS in HTTP mode,
+   and the full mailbox + sandbox-job path remains deployed as
+   the rollback transport. Watch-list item 5 (mailbox worker
+   end-to-end) is therefore no longer the first-proof gate for
+   the default path.
+
+Unchanged since the audit: the App Insights connection string
+is still wired into workload env (`appinsights` secretRef in
+bicep) and still consumed by nothing in code — dead env, not a
+shape risk. Current Azure inventory per `infra/main.bicep`
+(westus3): Foundry `gpt-6.2-sol` / `gpt-6.3-astra` /
+`gpt-6-luna` at capacity 500 each; scale-to-zero receiver /
+task / sandbox apps (min 0 / max 1); reconcile (30-minute) and
+smoke jobs plus rollback task/sandbox jobs; storage table
+`VarsitySpend`, queue `varsity-admissions`, blob container
+`sandbox-mailbox`; Log Analytics daily cap 0.1 GB/day; Key
+Vault holding the App PEM, webhook secret, and
+session-signing key. Bicep/env changes land only via
+owner-run `infra/deploy.sh`; merging to `main` rolls images
+only (images workflow publish + smoke-gated deploy), and the
+`ci.yml` bicep job is compile-only.

@@ -1,11 +1,26 @@
 # Scale-to-zero Container Apps for task + sandbox — design
 
-Status: **design only. Nothing in this document is built, deployed, or
-approved.** Every number in §11 needs the owner's explicit word on that
-number before it goes live, including numbers carried over unchanged
-from the current jobs. Written Dec 15, 2026, against `main` at
-`4b7c2be`, after the owner chose to design both apps (not sandbox-only)
-so Muse can `az containerapp exec` in and be the roles for testing.
+Status (Dec 20, 2026): **design written Dec 15, 2026; implemented
+and cut over.** The body below is the design as written (against
+`main` at `4b7c2be`, after the owner chose to design both apps,
+not sandbox-only, so Muse can `az containerapp exec` in and be
+the roles for testing) and stays as history — where it says
+"design only / proposed / today", read the outcome table here
+for current reality. Current-state docs:
+docs/sandbox-backend.md, docs/settlement-receiver.md.
+
+## Implemented outcome (Dec 20, 2026)
+
+| Design item | Outcome in code/infra |
+|---|---|
+| Task wake/handoff (§3.1, §4, §5.1) | Implemented: receiver enqueues `{admission_id, generation}` to `varsity-admissions`; KEDA `azure-queue` rule (pollingInterval 30s, queueLength 1) wakes the internal-ingress task app (min 0 / max 1, cooldown 300s, 0.5 CPU / 1 GiB); message held (visibility 600s, renewed every 240s) for the whole run, deleted after settlement is journaled. Admission stays `STARTING` until the consumer CAS-claims it. |
+| Task HTTP scale rule (§11 #6) | **Not implemented, deliberately:** no HTTP rule on the task app, so unauthenticated `/healthz`/`/wake` cannot hold the privileged task awake; the queue message is the sole wake/scale-in signal. |
+| Sandbox HTTP session/RPC (§3.2, §5.1, §6) | Implemented: internal-ingress FastAPI sandbox app (min 0 / max 1, cooldown 300s, HTTP `concurrentRequests 1`), Ed25519-signed session-create (300s signature expiry, 180s client timeout), bearer RPC (120s timeout), async shell start/poll (2s poll, 1800s shell cap), keepalive every 60s (3 failures latch unavailable), absolute session TTL 3600s, checkout still via single-blob SAS. No identity, no secrets, public key only. |
+| Sandbox sizing (§11 #14) | **Changed:** 2 vCPU / 4 GiB, not the proposed carried 0.5 / 1 GiB — strict mypy peaks ~1.25 GiB RSS (measured Dec 16) and 1 GiB OOM-killed it. Task app stayed 0.5 / 1 GiB. |
+| Isolation (§6) | Implemented: one session/admission at a time, wipe-and-verify before claim/session reuse, refuse on doubt; test gate runs in a separate fresh sandbox session. |
+| Migration (§12) | Phases 1–3 done: both apps landed alongside the jobs behind flags, and the flags now default to the apps (`VARSITY_TASK_TRANSPORT=queue`, `VARSITY_TRANSPORT=http` in `infra/main.bicepparam`/`infra/deploy.sh`). Phase 4 not done: task/sandbox jobs and blob-mailbox RPC remain deployed in code/infra as the rollback transport; retiring them still needs its own owner word per resource. |
+| Termination grace (§11 #20) | Still not set in bicep (platform default unverified); the queue consumer's SIGTERM path journals a claim-conditional stall within a 20s stop grace in code. |
+| Money/deadline numbers (§11 #33–34) | Unchanged: $3 admission cap, $190 stop, 2026-12-26 cutoff, capacity 500 each, westus3, 0.1 GB/day log cap. |
 
 Current shape this replaces, per `infra/main.bicep` and
 `docs/architecture.md`: receiver is already a scale-to-zero Container
@@ -64,6 +79,20 @@ the app FQDN is reachable only from other apps in the same environment
 [ingress]; neither app is exposed to the public internet, and neither
 may be added as a target in an environment HTTP route configuration,
 which would re-expose it [rule-based-routing].
+
+> **Diagram status (Dec 20, 2026): superseded in detail, shape
+> implemented.** Node corrections vs `infra/main.bicep`: the apps
+> are `ca-varsity-task-app` / `ca-varsity-sandbox-app` (the
+> `ca-varsity-task` / `ca-varsity-sandbox` names are the rollback
+> jobs, still deployed and not shown); Foundry also carries
+> `gpt-6-luna` (reviewer) alongside Sol/Astra, capacity 500
+> each; the queue and session-signing key are no longer NEW;
+> the blob mailbox carries the checkout archive in HTTP mode
+> but full tool RPC on the mailbox/job rollback; sandbox is
+> 2 vCPU / 4 GiB; App Insights connection string is wired into
+> env but consumed by nothing (Log Analytics 0.1 GB/day cap is
+> the ingestion bound). Current-state diagrams live in the
+> living docs; this one stays as design history.
 
 ```mermaid
 flowchart TB
@@ -138,6 +167,14 @@ container pools (dedicated plan, same filter).
 ## 3. Wake and handoff
 
 ### 3.1 Task
+
+> **Diagram status (Dec 20, 2026): implemented as drawn, with
+> two additions** — before enqueue the receiver drive also
+> re-checks hold labels, the kill fence, and the spend gate,
+> and claims the crew-wide single-runner slot; the admission
+> stays `STARTING` between enqueue and the consumer's CAS
+> claim (enqueue is not a claim), and a stale `STARTING` row is
+> re-enqueued by reconcile. See docs/settlement-receiver.md.
 
 ```mermaid
 sequenceDiagram

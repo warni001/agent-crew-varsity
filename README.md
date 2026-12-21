@@ -1,14 +1,14 @@
 # agent-crew-varsity
 
-Restart of [agent-crew](https://github.com/warni001/agent-crew) on Pydantic AI + Pydantic AI Harness: deterministic pipeline, typed planner/builder/reviewer agents, ported cost discipline. An issue tagged `crew-task` is admitted, worked in Azure Container Apps, and settled as a PR — or an honest stall with exact cost.
+Restart of [agent-crew](https://github.com/warni001/agent-crew) on Pydantic AI + Pydantic AI Harness: deterministic pipeline, typed planner/builder/reviewer/auditor agents, ported cost discipline. An issue tagged `crew-task` is admitted, worked in Azure Container Apps, and settled as a PR — or an honest stall with its recorded cost (including any labeled estimates, below).
 
 Design history: [FEATURE-MAP.md](FEATURE-MAP.md). Current architecture, diagrams, and runbook: [docs/architecture.md](docs/architecture.md). Azure surfaces proven live vs mocked-only: [docs/azure-shape-audit.md](docs/azure-shape-audit.md).
 
-## Status (Dec 16, 2026)
+## Status (Dec 20, 2026)
 
 Built, deployed, not yet trusted to run unattended. Infra live in `rg-agent-crew-varsity` (westus3), receiver answering, repo webhook active (issues only). Current transport (Dec 15–16 cutover, defaults in `.env.example` / bicepparam): receiver enqueues admissions to the `varsity-admissions` queue, KEDA wakes the scale-to-zero task app (`ca-varsity-task-app`, min 0 / max 1, queue-only scale rule), and builder tools run over HTTP RPC in the scale-to-zero sandbox app (`ca-varsity-sandbox-app`, internal ingress, signed session-create, no identity/secrets). The old ARM jobs + blob mailbox remain only as the rollback path (`VARSITY_TASK_TRANSPORT=job`, `VARSITY_TRANSPORT=mailbox`). HTTP canary and queue-path proof green Dec 16; exec proven into sandbox/receiver. The task app has no HTTP wake: `/wake` answers only on an already-running replica, so operator exec happens during a queue-held run or after a manual scale-up.
 
-First organic task, [issue #33](https://github.com/warni001/agent-crew-varsity/issues/33), ran seven attempts Dec 15 and settled stalled (reviewer rejected both cycles; exact cost $1.2924502); its PR was hand-merged and the issue closed, no crew resume. A win is one tag, one run, one merge, no human touches; that has not happened yet.
+First organic task, [issue #33](https://github.com/warni001/agent-crew-varsity/issues/33), ran seven attempts Dec 15 and settled stalled (reviewer rejected both cycles; recorded cost $1.2924502); its PR was hand-merged and the issue closed, no crew resume. A win is one tag, one run, one merge, no human touches; the first clean win landed Dec 16: [issue #99](https://github.com/warni001/agent-crew-varsity/issues/99) → crew [PR #100](https://github.com/warni001/agent-crew-varsity/pull/100), merged. Dec 20 brought [issue #115](https://github.com/warni001/agent-crew-varsity/issues/115) → crew [PR #116](https://github.com/warni001/agent-crew-varsity/pull/116), merged (the `tests/conftest.py` guards: `ALLOW_MODEL_REQUESTS=False`, `HarnessDeprecationWarning` as error), with the Luna reviewer and Luna trajectory judge live in the deployed wiring. The approval-poll ship step merged the same day in hand [PR #117](https://github.com/warni001/agent-crew-varsity/pull/117); arming itself is a deploy-time env flip (below), and the repo default is still off.
 
 ## Architecture
 
@@ -16,18 +16,30 @@ First organic task, [issue #33](https://github.com/warni001/agent-crew-varsity/i
 flowchart LR
     GH["GitHub issue<br/>crew-task label"] -->|"webhook, issues events"| RX["ca-varsity-receiver<br/>admission, dedup, kill routes"]
     RX -->|"enqueue admission"| Q[("Queue varsity-admissions")]
-    Q -->|"KEDA wakes, message held"| TASK["ca-varsity-task-app<br/>scale-to-zero, planner / builder / reviewer"]
+    Q -->|"KEDA wakes, message held"| TASK["ca-varsity-task-app<br/>scale-to-zero, planner / builder / reviewer / auditor"]
     TASK -->|"tool RPC via HTTP, signed session"| SBX["ca-varsity-sandbox-app<br/>scale-to-zero, builder tools, no GH/Azure authority"]
-    TASK -->|"model calls"| FND["Azure Foundry<br/>gpt-6.2-sol / gpt-6.3-astra"]
+    TASK -->|"model calls"| FND["Azure Foundry<br/>gpt-6.2-sol / gpt-6-luna / gpt-6.3-astra"]
     TASK --> TBL[("Azure Table VarsitySpend<br/>spend, journal, fence, ledger")]
     RX --> TBL
-    REC["ca-varsity-reconcile<br/>every 30 min, garbage collection"] --> TBL
+    REC["ca-varsity-reconcile<br/>every 30 min, fence / settlement / admission sweep"] --> TBL
+    REC --> GH
     TASK -->|"PR"| GH
     SMK["ca-varsity-smoke<br/>deploy proof"] --> FND
     SMK --> TBL
 ```
 
 The receiver wakes on webhook and runs one reconcile pass at startup. There is no in-process polling loop; the 30-minute scheduled reconcile job is garbage collection for the no-wake case (lost delivery, receiver scaled to zero, pending disarm).
+
+Azure inventory as declared in `infra/main.bicep` with `infra/main.bicepparam` defaults (template, not a live read-back; detail in [docs/architecture.md](docs/architecture.md)). Resource group `rg-agent-crew-varsity`, region westus3; names below use the default `varsity` base name, with a unique suffix where global uniqueness is required.
+
+| Component | Declared shape |
+|---|---|
+| Foundry | AIServices account + `varsity` project; deployments `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6-luna`, GlobalStandard, capacity 500 each (per-model toggles; bicepparam defaults) |
+| Container Apps | Environment `cae-varsity`. `ca-varsity-receiver`: external ingress, scale-to-zero (min 0 / max 1, HTTP scale). `ca-varsity-task-app`: internal ingress, min 0 / max 1, queue-only KEDA scale rule. `ca-varsity-sandbox-app`: internal ingress, min 0 / max 1, 2 vCPU / 4 GiB, no identity, no secrets |
+| Jobs | `ca-varsity-reconcile` (schedule `*/30 * * * *`), `ca-varsity-smoke` (manual, deploy proof); `ca-varsity-task` and `ca-varsity-sandbox` (manual) remain declared as the ARM-job rollback transport |
+| Storage | Spend account (Standard_LRS): Table `VarsitySpend` (spend counters, journal, fence, ledger, unresolved flag) and Queue `varsity-admissions`. Separate mailbox account (Standard_LRS): private blob container `sandbox-mailbox` for checkout archives / rollback mailbox |
+| Observability | Log Analytics `log-varsity`, daily ingestion cap 0.1 GB/day, 30-day retention; Container Apps environment logs land here. App Insights `appi-varsity` (workspace-based) has its connection string wired into the receiver/task env, but nothing in `varsity/` consumes it — no OpenTelemetry or Azure Monitor code reads it |
+| Key Vault + identities | `kv-varsity-<suffix>`, RBAC, purge protection; the template declares the vault and `deploy.sh` stores the secret values: `github-app-private-key`, `github-webhook-secret`, and `session-signing-key` (Ed25519 private key, task-only; the public key is sandbox config). User-assigned identities `id-varsity-receiver` and `id-varsity-task`; the sandbox gets none |
 
 ## How a task flows
 
@@ -44,23 +56,42 @@ sequenceDiagram
     RX->>RX: admission checks (caps, deadline, unresolved flag)
     RX->>Q: enqueue admission id
     Q->>T: KEDA wakes replica, message held whole run
-    T->>T: planner (typed Plan)
-    T->>S: builder tools via HTTP RPC (signed session)
-    S-->>T: tool results
-    T->>T: sync main, test gate, reviewer verdict
-    T->>GH: open PR, settle issue with exact cost
-    Note over GH: manual merge, arming default-off
+    loop max 2 cycles, initial attempt plus one repair
+        T->>T: plan as needed (typed Plan), then builder
+        T->>S: builder tools via HTTP RPC (signed session)
+        S-->>T: tool results
+        T->>T: commit, sync main
+        T->>S: independent test gate in a fresh sandbox
+        S-->>T: test result for the exact tree
+        alt test gate passes
+            T->>GH: push, open or update draft PR
+            T->>T: reviewer verdict pinned to head
+        end
+        Note over T,GH: test, review, or repairable ship failure returns to the loop
+    end
+    alt arming on
+        T->>GH: mark ready, poll collaborator approval at head
+        T->>GH: watch CI to green, re-verify approval
+        T->>GH: fence arm auto-merge, or direct merge if already eligible
+        T->>T: watch to merged or armed pending
+    else arming off (default)
+        T->>GH: mark ready, READY handoff for approval and manual merge
+    end
+    T->>GH: settlement with recorded cost including labeled estimates
+    Note over T: on a stall, the auditor prescription rides settlement
 ```
 
-Resume after a stall takes both steps: remove the `stalled` label **and** edit the issue body (the edit is what re-queues; label removal alone does not).
+Resume after a stall is one step: edit the issue body. The `edited` event on a stalled `crew-task` issue mints a fresh admission, and the receiver clears the `stalled` label itself (and re-reads the issue to verify) before starting. Removing the `stalled` label alone does nothing — it mints no admission and resumes nothing.
 
 ## Money and safety
 
-- $3 admission cap across all roles under one admission identity; $190 stop line against the $200 trial credit; hard deadline 2026-12-26 (credits expire ~15:30 EST). Spend is bounded with money, not a `max_tokens` cap. Missing usage fails closed.
-- Every model request is journaled in Table storage. An unresolved request (outcome unknown) blocks later admissions until an operator reconciles it — see the operator clear below. Nothing silently prices at $0.
-- Models: Foundry deployments `gpt-6.2-sol` / `gpt-6.3-astra` (deployment names match model names since Dec 20, 2026; hyphenated deployment names broke framework profile detection and prompt caching). Calls derive the classic endpoint (`*.cognitiveservices.azure.com` to `*.openai.azure.com`), `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0` — the wiring agent-crew proved live, proven again here Dec 15.
+- $3 admission cap across all roles under one admission identity; $190 stop line against the $200 trial credit; hard deadline 2026-12-26 (credits expire ~15:30 EST). The $190 is an absolute cap on the durable total counter — it includes carryover charges already recorded against that counter, is not a remaining-spend allowance, and has no baseline offset. Per-role output caps (`max_tokens`) exist alongside the money bounds: builder 32,768, planner and reviewer 16,384, auditor 24,576.
+- Missing usage on a priced deployment does not kill the run: the gate charges a labeled worst-case estimate (request-sized input bound, role output cap), marks the ledger row `estimated`, and keeps the work. An unknown deployment — no price row to bound with — still fails closed. Recorded cost therefore includes labeled estimates (the trajectory judge's pre-charged estimate and any missing-usage estimates, each flagged `estimated` in the ledger); it is not exact provider usage for those rows. Nothing silently prices at $0.
+- Every model request is journaled in Table storage, and the unresolved-request flag stands during every healthy in-flight request: an admission arriving then is deferred (`pending_unresolved_request`, re-driven by reconcile), not refused. A flag left stuck — process death, a failed accrual or ledger write, outcome unknown — keeps blocking later admissions until an operator reconciles it; see the operator clear below.
+- Models: Foundry deployments `gpt-6.2-sol`, `gpt-6-luna`, and `gpt-6.3-astra` (deployment names match model names since Dec 20, 2026; hyphenated deployment names broke framework profile detection and prompt caching). In the deployed wiring the planner, builder, and auditor default to Sol, the reviewer runs Luna (`VARSITY_REVIEWER_MODEL=gpt-6-luna` in bicep, on both the task job and task app), and the trajectory judge uses the reviewer model, so it is Luna too. Astra is deployed, but no role defaults to it. Calls derive the classic endpoint (`*.cognitiveservices.azure.com` to `*.openai.azure.com`), `base_url` `…/openai/v1/`, `api_version="preview"`, `max_retries=0` — the wiring agent-crew proved live, proven again here Dec 15.
+- Limits rethink (Dec 19–20, 2026): the dollar gate is the sole cost authority — no tool budgets, no output bands, and no cost-sized compaction that could strand a legitimate run. Overflow protection remains, and it is not "no compaction": Coder's bundled spill/compaction is the backstop, read dedupe runs at a 60,000-token `CompactionThreshold` (`DeduplicateFileReads`), and the builder keeps a 200,000-token per-request input ceiling as a crossing-call/overflow bound (`request_limit=None`; the tool-free roles carry no token limits beyond their output caps). The deterministic three run at no model cost: `RequireVerification` and `ReportStaleFiles` are added explicitly, and `RepairToolArguments` comes composed by Coder (not added twice). The Luna `TrajectoryJudge` evaluates every 10 steps over a 20,000-token window (`every=10`, `window=20000`); each evaluation pre-charges a $0.002712 estimate (22,000-token input bound, 1,024-token output bound at Luna rates) as an `estimated` ledger row before it runs, so judge spend is inside the $3/$190 totals. The auditor is the fourth role: tool-free, shares the $3 admission cap, and on a stall writes the prescription that rides settlement — it never masks the original stall.
 - Builder tools run only in the sandbox app; no GitHub or Azure authority is brokered into it. Session-create is Ed25519-signed (private key task-only in Key Vault, public key sandbox config); checkout archive still travels by scoped SAS blob URL. Blob mailbox + ARM jobs are the rollback path only.
-- Arming is default-off (`VARSITY_AUTO_MERGE_ARMING=on` at deploy time to change it); merges are manual. No admin bypass, ever; branch sync is merge-based. Crew PRs are reviewed on top of the crew reviewer verdict and approved by muse-code-agent; hand PRs are authored by muse-code-agent and approved by the owner.
+- Ship flow depends on arming, which is default-off in the repo (`.env.example`, bicepparam) and flips only with the exact value `VARSITY_AUTO_MERGE_ARMING=on` at deploy time. Off: ship marks the PR ready and hands off as READY, awaiting collaborator approval and manual merge. On: ship marks ready, polls for a write collaborator's approval at the exact reviewed head (a changes-requested review stops the poll; expiry returns READY, unarmed), watches CI to green, re-verifies approval and PR shape, arms through the kill fence (direct-merge fallback when GitHub already considers the PR eligible), and watches to a verified merged/closed/armed-pending outcome. The crew reviewer's LLM verdict is never the collaborator approval. No admin bypass, ever; branch sync is merge-based.
 - Owner numbers, unchanged without the owner's word: westus3, model capacity 500 each, App Insights / Log Analytics cap 0.1 GB/day, $190 stop, $3 cap, 2026-12-26 deadline. Teardown is manual and enumerated; no resource group auto-deletes.
 
 ## Deploy
@@ -70,27 +101,38 @@ flowchart LR
     PUSH["push to main"] --> CI["ci workflow"]
     PUSH --> PUB["images publish<br/>digest-pinned runtime + sandbox"]
     PUB --> DEP["deploy job<br/>azure/login, CI-gated"]
-    DEP --> UPD["update receiver + task/sandbox apps<br/>+ reconcile / smoke jobs"]
+    DEP --> UPD["update receiver, task/sandbox apps,<br/>task / reconcile / sandbox / smoke jobs"]
     UPD --> WATCH["rollback watch<br/>starts ca-varsity-smoke"]
     WATCH -->|"smoke ok"| DONE["deployed"]
-    WATCH -->|"smoke fail or timeout"| RB["roll back, deactivate<br/>new revision"]
+    WATCH -->|"smoke fail or timeout"| RB["roll back captured set,<br/>deactivate new revision"]
     WATCH -->|"unverifiable"| X2["exit 2, no rollback"]
 ```
 
-A push to `main` deploys itself: CI-gated, serialized, digest-pinned. The deploy job logs in as the `github-varsity-deploy` service principal (Contributor on `rg-agent-crew-varsity` only, `AZURE_DEPLOY_CREDENTIALS` repo secret), updates the receiver, task/sandbox apps, and jobs including the `VARSITY_SANDBOX_IMAGE` env, then the rollback watch starts `ca-varsity-smoke`: Table probe write/read/delete, a $0 spend accrual written and read back through live Table shapes, and one model call through the real wiring (200 or 429 is healthy). Smoke failure or timeout rolls back and deactivates the new revision; an unverifiable result exits 2 without rolling back. Smoke runs outside task budgets and writes no issue/PR state.
+CI is two workflows. `ci.yml` (push to `main` and pull requests): `test` runs `uv run mypy` and `uv run pytest -q`; `bicep` compile-checks `infra/main.bicep` and `infra/main.bicepparam` and deploys nothing. `images.yml`: on pull requests, `build (runtime)` and `build (sandbox)` build both images and smoke them from inside (runtime role entrypoints refuse honestly without env and the receiver binds; the sandbox image runs the suite and mypy as the `varsity` user); on push to `main`, `publish` pushes both images to GHCR tagged by commit SHA, then the `deploy` job rolls them out. Branch protection on `main` (read live Dec 20, 2026) requires, strict (branch up to date): `test`, `build (runtime)`, and `build (sandbox)`. The `bicep` compile job runs on every PR but is **not** a required check.
 
-Bootstrap is the one manual step: the owner runs `./infra/deploy.sh` once from his Mac (the assistant never runs it) to create the deploy SP, set the repo secret, and create the smoke job. Before that run, the deploy job fails loud at `azure/login` and rolls nothing back. `deploy.sh` auto-fetches digest-pinned images from the latest main `images.yml` run whose publish jobs both succeeded.
+What a merge does vs what `deploy.sh` does: a merge to `main` is an image rollout only. The deploy job waits for the `ci.yml` run on that commit to conclude success, logs in as the `github-varsity-deploy` service principal (Contributor on `rg-agent-crew-varsity` only, `AZURE_DEPLOY_CREDENTIALS` repo secret), captures the pre-deploy set, and updates the images on the existing receiver, task/sandbox apps, and task/reconcile/sandbox/smoke jobs, including the `VARSITY_SANDBOX_IMAGE` env — digest-pinned, serialized. It does not apply bicep, create resources, or change any other env or secret. The rollback watch then starts `ca-varsity-smoke`: Table probe write/read/delete, a $0 spend accrual written and read back through live Table shapes, and one model call through the real wiring (200 or 429 is healthy). Smoke failure or timeout rolls back the whole captured set and deactivates the new revision; an unverifiable result exits 2 without rolling back; a deploy step failing partway before the watch rolls the captured set back directly. Smoke runs outside task budgets and writes no issue/PR state.
+
+`./infra/deploy.sh` is the owner-run manual step (from his Mac; the assistant never runs it), and it is required for bootstrap **and** for every infra/env/secrets change — the images workflow does not apply bicep, so an arming flip, a budget/cutoff change, a model or capacity change, or any other bicep/env change lands only when the owner runs it. It ensures the deploy SP and repo secret, ensures the Key Vault secrets, registers/updates the webhook, and runs `az deployment group create` with `infra/main.bicep` + `infra/main.bicepparam`. Before the first bootstrap run, the deploy job fails loud at `azure/login` and rolls nothing back. `deploy.sh` auto-fetches digest-pinned images from the latest main `images.yml` run whose publish jobs both succeeded.
 
 Two bootstrap defects bit Dec 15 and are fixed in `deploy.sh`: (1) the script git-pulls itself, and bash reading it incrementally skipped the SP/secret block while new bicep landed — it now re-execs the pulled script once when HEAD moves (`VARSITY_DEPLOY_REEXEC` guard); (2) image auto-fetch selected the latest *successful* `images.yml` run, so a bootstrap run whose deploy job failed at `azure/login` hid its published images and the previous `ff49323` set landed — fetch now selects the latest main run whose publish jobs both succeeded. Bootstrap sequence: merge, images publish (deploy job fails loud, expected), owner runs `./infra/deploy.sh` once (SP + secret + smoke job + current images), next merge auto-deploys and smoke proves it.
 
+## Repo rules
+
+Rules source: [AGENTS.md](AGENTS.md) for repo operation and [ponytail.md](ponytail.md) for coding rules — read and followed as written, never paraphrased from memory; briefs to coding subagents carry ponytail verbatim from the file.
+
+- Branch protection on `main` (read live from the GitHub API, Dec 20, 2026): strict required status checks `test`, `build (runtime)`, `build (sandbox)` (branch must be up to date; the `bicep` compile job is not required), one approving review with stale approvals dismissed on new pushes, admins enforced, force-pushes and branch deletions disabled. With PR review and checks required and admins enforced, there is no direct-push path to `main` around them.
+- No admin bypass, ever — not as an option, not as the faster path. When a PR is behind `main` (strict protection blocks the merge, and stale approvals are dismissed), merge `main` into the branch, run the suite, verify CI green and a fresh approval on the new head, then merge plain. Branch sync is merge-based, never rebase.
+- Approval model and attribution: crew PRs are App-authored (commits as `agent-crew-varsity[bot]`); muse-code-agent reviews on top of the crew reviewer verdict and approves — that approval is the merge gate, and with arming on the ship step polls for exactly that write-collaborator approval at the reviewed head. Hand PRs are muse-code-agent-authored and the owner approves hand merges; hand merges need the owner's word.
+- Tagging an issue `crew-task` is admission. An untagged issue is a record only — no admission, no work, nothing to watch. Resume after a stall is a body edit (above); removing the `stalled` label alone does nothing.
+
 ## Operator runbook
 
-Kill path: the receiver exposes HMAC-signed operator routes (same signing as the GitHub webhook: `X-Hub-Signature-256` is `sha256=` + HMAC-SHA256 of the exact body, keyed with the webhook secret from Key Vault). Disarm is driven synchronously and verified by reading the PR back; the task execution is then stopped.
+Kill path: the receiver exposes HMAC-signed operator routes (same signing as the GitHub webhook: `X-Hub-Signature-256` is `sha256=` + HMAC-SHA256 of the exact body, keyed with the webhook secret from Key Vault). Order is fence first, spend second: disarm is driven synchronously and verified by reading the PR back, then the task is refused or stopped. Honesty in queue mode (the current transport): there is no ARM execution to stop. A running queue admission is killed by the fence — its runner polls the fence (30s) and cancels the pipeline coroutine — and the cancel call itself cannot verify that termination, so it reports unverified (`202`, `termination_verified: false`) until the outcome lands; a repeat cancel after that reports terminal. Only in the ARM-job rollback transport does the receiver stop a task execution directly.
 
-- `POST /cancel` with `{"admission_id": "..."}` — cancel one admission: disarm its PR, refuse it if not started, stop its task execution if running.
-- `POST /global-stop` with `{}` — write the global stop (no new admissions or arms), disarm every ARMING/ARMED PR, refuse pending admissions, stop running task executions. There is no un-stop route; clearing a global stop is a deliberate manual table edit.
+- `POST /cancel` with `{"admission_id": "..."}` — cancel one admission: disarm its PR, refuse it if not started, and if running, stop its ARM execution (job transport) or fence-cancel its runner with termination unverified by this call (queue transport).
+- `POST /global-stop` with `{}` — write the global stop (no new admissions or arms), disarm every ARMING/ARMED PR, refuse pending admissions, and stop/fence-cancel running admissions the same way. There is no un-stop route; clearing a global stop is a deliberate manual table edit.
 
-Response `200` means terminal (`disarmed_verified`, `already_merged`, or `closed_unmerged` per admission). `202` means kill intent is durable but not yet terminal — the PR may still be armed and reconcile (startup pass, signed `POST /reconcile`, or the 30-minute reconcile job) is still driving it; do not report it as cancelled. `already_merged` is reported as itself, never folded into "cancelled".
+Response `200` means terminal: the fence state is terminal (`disarmed_verified`, `already_merged`, or `closed_unmerged` per admission) **and** task termination is verified (refused pre-start, ARM execution stopped, or outcome already recorded). `202` means kill intent is durable but not yet terminal — the PR may still be armed, or a queue runner's termination is still unverified — and reconcile (startup pass, signed `POST /reconcile`, or the 30-minute reconcile job) is still driving it; do not report it as cancelled. `already_merged` is reported as itself, never folded into "cancelled".
 
 ```bash
 BODY='{"admission_id":"<admission-id>"}'   # or '{}' for /global-stop
@@ -101,7 +143,7 @@ curl -sS -X POST "$RECEIVER_URL/cancel" \
   --data-binary "$BODY"
 ```
 
-Unresolved-request clear: when admissions are blocked by a stuck `spend-unresolved/current` flag, reconcile the request first (was anything billed?), then clear it with a recorded note. The CLI prints the flag, refuses without `--yes` and `--note`, is etag-guarded to the printed request, and writes an audit row.
+Unresolved-request clear: a flag standing during a healthy in-flight request only defers admissions — do not clear that. When admissions are blocked by a stuck `spend-unresolved/current` flag, reconcile the request first (was anything billed?), then clear it with a recorded note. The CLI prints the flag, refuses without `--yes` and `--note`, is etag-guarded to the printed request, and writes an audit row.
 
 ```bash
 python -m varsity.operator clear-unresolved \

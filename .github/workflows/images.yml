@@ -86,9 +86,12 @@ jobs:
             test "$(id -un)" = varsity
             test "$(stat -c %U /workspace)" = varsity
             test -w /workspace && cd /workspace && cp -r /probe/. /workspace/ && cd /workspace
-            uv sync --frozen
-            uv run pytest -q -n auto
-            uv run mypy --strict varsity
+            # Use the image-baked venv (/app/.venv, first on PATH):
+            # uv sync here would download into a fresh /workspace
+            # venv and prove nothing about the shipped env. A dep
+            # missing from the image fails import/collection below.
+            UV_OFFLINE=1 uv run --no-sync --project /app pytest -q -n auto
+            UV_OFFLINE=1 uv run --no-sync --project /app mypy --strict varsity
             echo smoke >> README.md && git add README.md \
               && git -c user.name=smoke -c user.email=smoke@example.invalid \
                    commit -qm smoke

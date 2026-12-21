@@ -82,3 +82,17 @@ def test_runtime_image_copies_runtime_loaded_repo_files() -> None:
     ]
     for path in (PONYTAIL_PATH, PONYTAIL_REVIEW_PATH):
         assert any(path.name in line for line in copy_lines), path.name
+
+
+def test_sandbox_smoke_uses_baked_venv_no_download() -> None:
+    images = (ROOT / ".github" / "workflows" / "images.yml").read_text()
+    smoke = images.split("Sandbox image builder smoke", 1)[1].split(
+        "Runtime image role smoke", 1
+    )[0]
+    # uv sync in /workspace downloads into a fresh venv and proves
+    # nothing about the shipped /app/.venv; --no-sync --project
+    # /app runs the baked env, so a dep missing from the image
+    # fails import/collection instead of being fetched.
+    assert "uv sync" not in smoke.replace("# uv sync here", "")
+    assert smoke.count("uv run --no-sync --project /app") == 2
+    assert "UV_OFFLINE=1" in smoke

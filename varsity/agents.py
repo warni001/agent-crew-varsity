@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
@@ -38,7 +39,7 @@ from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
+from pydantic_ai_harness.trajectory_judge import AllGood, Steer, TrajectoryJudge
 from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
@@ -296,13 +297,12 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
 
 
 # Trajectory judge cadence/window: Harness defaults, owner-approved
-# for merge review (Dec 20, 2026). The estimate bound covers the
-# 20k-token trajectory window plus judge instructions/framing, and
-# the judge agent's own max_tokens cap below.
+# for merge review (Dec 20, 2026). No output cap (owner, Dec 21):
+# Luna is near-free and reasoning tokens count against max_tokens;
+# a 1,024 cap killed a builder run. Actual usage is charged after
+# each evaluation at real Luna rates.
 JUDGE_EVERY = 10
 JUDGE_WINDOW = 20_000
-JUDGE_INPUT_BOUND = 22_000
-JUDGE_OUTPUT_BOUND = 1_024
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
 You are shown the most recent slice of its trajectory as JSON entries.
 Deliver exactly one verdict: all-good when the run is on track, or
@@ -315,18 +315,12 @@ work drifting off the plan; claiming verification without running it."""
 
 @dataclass(kw_only=True)
 class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
-    """TrajectoryJudge whose evaluations are charged to the spend gate.
+    """TrajectoryJudge charged to the gate at actual usage.
 
-    The judge runs its own agent concurrently with the builder, with
-    no gate capability and no admission deps, and the gate's single
-    unresolved-request flag would collide with the builder's
-    in-flight request -- so judge calls cannot route through the
-    normal gate path. Instead each evaluation first charges a
-    bounded worst-case estimate through SpendGate.charge_estimate
-    (task/total/role counters + estimated ledger row), so judge
-    spend is inside the $3/$190 totals, never silent undercount.
-    shortcut: estimate, not exact usage; upgrade if the judge ever
-    exposes per-evaluation usage to charge exactly.
+    Judge runs concurrently with builder; unresolved-flag request
+    path would collide, so: preflight cutoff/stop before, charge
+    actual provider usage after via SpendGate.charge_actual.
+    Failures log and skip, never kill the builder run.
     """
 
     gate: SpendGate
@@ -339,19 +333,37 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         usage_limits: UsageLimits | None,
     ) -> None:
         try:
-            await self.gate.charge_estimate(
-                ctx.deps,
-                self.deployment,
-                input_bound=JUDGE_INPUT_BOUND,
-                output_bound=JUDGE_OUTPUT_BOUND,
-            )
+            await self.gate.preflight_charge()
         except AdmissionsBlockedError as exc:
-            # Past cutoff / stop line: skip the paid evaluation.
-            # The builder run itself is the gate's to stop on its
-            # next request; the judge never kills it.
             _LOG.info("trajectory judge evaluation refused: %s", exc)
             return
-        await super()._evaluate(ctx, prompt, usage_limits)
+        try:
+            await TrajectoryJudge._evaluate(self, ctx, prompt, usage_limits)
+        except Exception as exc:
+            _LOG.warning("trajectory judge evaluation failed: %s", exc)
+            return
+
+    async def _judge_verdict(
+        self,
+        ctx: RunContext[AdmissionDeps],
+        prompt: str,
+        usage_limits: UsageLimits | None,
+    ) -> tuple[Any, str]:
+        # Fresh usage so judge tokens are exact, uncontaminated by
+        # concurrent builder requests on ctx.usage.
+        usage = RunUsage()
+        try:
+            result: Any = await self._judge.run(
+                prompt,
+                output_type=[AllGood, Steer],
+                conversation_id=ctx.conversation_id,
+                usage=usage,
+                usage_limits=None,
+            )
+        finally:
+            if usage.input_tokens or usage.output_tokens:
+                await self.gate.charge_actual(ctx.deps, self.deployment, usage)
+        return result.output, secrets.token_hex(8)
 
 
 def _log_judge_verdict(verdict: Any) -> None:
@@ -390,9 +402,6 @@ def build_builder_agent(
                     agent=Agent(
                         judge_model,
                         instructions=JUDGE_INSTRUCTIONS,
-                        model_settings=ModelSettings(max_tokens=JUDGE_OUTPUT_BOUND),
-                        # One evaluation, one billed call: output
-                        # retries would spend past the charged bound.
                         retries=0,
                     ),
                     every=JUDGE_EVERY,

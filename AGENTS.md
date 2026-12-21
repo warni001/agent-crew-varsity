@@ -41,12 +41,10 @@ label alone, never its "substance" paraphrased.
   transport), never in-process;
   the sandbox job + blob mailbox are the rollback transport. No
   GitHub or Azure authority is brokered into the sandbox.
-- Limits principle: the dollar gate is the sole cost authority. Do
-  not reintroduce tooling cost limits — tool budgets, output bands,
-  output-token caps, and cost-sized compaction were removed
-  Dec 19–21, 2026 because they cause no-result runs that waste everything spent on them.
-  The builder 200k per-request input cap is an overflow backstop
-  only; revisit it when the Sol context window is verified.
+- Tooling never enforces spending; the dollar gate alone does.
+  A no-result run wastes everything spent on it. Hang/resource
+  safety bounds are not spend enforcement and must say so where
+  they live.
 - Branch protection on `main` (verified live Dec 20, 2026): strict
   required checks `test`, `build (runtime)`, `build (sandbox)`
   (bicep compile runs but is not required), 1 approving review with

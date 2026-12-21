@@ -87,6 +87,7 @@ _LOG = logging.getLogger("varsity.sandbox.shell")
 
 WORKER_COMMAND: tuple[str, ...] = ("python", "-m", "varsity.sandbox_worker")
 
+# Hang/liveness safety only, not spend enforcement (see pipeline).
 TASK_LIMIT = timedelta(minutes=59)
 READY_LIMIT = timedelta(minutes=5)
 MAILBOX_MARGIN = timedelta(minutes=11)

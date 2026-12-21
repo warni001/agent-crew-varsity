@@ -17,6 +17,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 VIRTUAL_ROOT = "/workspace"
+# Resource safety only, not spend enforcement: bounded memory per
+# message/stream/listing so a spewing process cannot OOM the sandbox.
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_LIST_ENTRIES = 10_000

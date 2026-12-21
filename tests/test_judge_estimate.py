@@ -19,8 +19,6 @@ from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 
 from varsity.agents import (
     JUDGE_EVERY,
-    JUDGE_INPUT_BOUND,
-    JUDGE_OUTPUT_BOUND,
     JUDGE_WINDOW,
     build_builder_agent,
 )
@@ -68,59 +66,28 @@ def test_gated_builder_has_charged_judge() -> None:
     assert JUDGE_WINDOW == 20_000
 
 
-async def test_judge_evaluation_charges_estimate_to_gate_and_ledger(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
     store = InMemorySpendStore()
     gate = SpendGate(store, PriceTable.load_default())
-    agent = build_builder_agent(
-        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
-    )
-    root: Any = agent.root_capability
-    judge = next(
-        capability
-        for capability in root.capabilities
-        if type(capability).__name__ == "_ChargedTrajectoryJudge"
-    )
-
-    evaluated: list[bool] = []
-
-    async def fake_evaluate(
-        self: TrajectoryJudge[AdmissionDeps],
-        ctx: Any,
-        prompt: str,
-        usage_limits: Any,
-    ) -> None:
-        evaluated.append(True)
-
-    monkeypatch.setattr(TrajectoryJudge, "_evaluate", fake_evaluate)
-
-    class Ctx:
-        deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
-
-    await judge._evaluate(Ctx(), "prompt", None)
-    assert evaluated == [True]
-    # Luna bound: 22k input @ $0.125/M cache-write (higher than
-    # $0.1/M uncached) + 1024 output @ $0.5/M.
-    expected = Decimal("0.003262")
-    assert JUDGE_INPUT_BOUND == 22_000
-    assert JUDGE_OUTPUT_BOUND == 1_024
+    deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
+    usage = RequestUsage(input_tokens=20_000, output_tokens=500)
+    charged = await gate.charge_actual(deps, "gpt-6-luna", usage)
+    # Luna actuals: 20k @ $0.1/M + 500 @ $0.5/M.
+    expected = Decimal("0.00225")
+    assert charged == expected
     totals = await store.get_many(
-        [
-            "task|total|issue-9|total",
-            "total|total|*|total",
-            "role|total|builder|total",
-        ]
+        ["task|total|issue-9|total", "total|total|*|total", "role|total|builder|total"]
     )
     for key in totals:
         assert totals[key].usd == expected
         assert totals[key].requests == 1
     events = await gate.ledger.events()
     assert len(events) == 1
-    assert events[0].estimated is True
+    assert events[0].estimated is False
     assert events[0].usd == expected
     assert events[0].model == "gpt-6-luna"
-    assert gate.blocked_reason is None
+    assert events[0].input_tokens == 20_000
+    assert events[0].output_tokens == 500
 
 
 async def test_charge_estimate_unknown_deployment_charges_nothing() -> None:
@@ -182,8 +149,8 @@ async def test_charge_estimate_past_deadline_refuses_and_charges_nothing() -> No
         await gate.charge_estimate(
             AdmissionDeps(admission_id="issue-9", role=Role.BUILDER),
             "gpt-6-luna",
-            input_bound=JUDGE_INPUT_BOUND,
-            output_bound=JUDGE_OUTPUT_BOUND,
+            input_bound=22_000,
+            output_bound=1_024,
         )
     totals = await store.get_many(["total|total|*|total"])
     assert totals["total|total|*|total"].usd == Decimal(0)
@@ -201,16 +168,16 @@ async def test_charge_estimate_at_stop_line_refuses_and_charges_nothing() -> Non
     charged = await gate.charge_estimate(
         deps,
         "gpt-6-luna",
-        input_bound=JUDGE_INPUT_BOUND,
-        output_bound=JUDGE_OUTPUT_BOUND,
+        input_bound=22_000,
+        output_bound=1_024,
     )
     assert charged == Decimal("0.003262")
     with pytest.raises(AdmissionsBlockedError, match="stop line"):
         await gate.charge_estimate(
             deps,
             "gpt-6-luna",
-            input_bound=JUDGE_INPUT_BOUND,
-            output_bound=JUDGE_OUTPUT_BOUND,
+            input_bound=22_000,
+            output_bound=1_024,
         )
     totals = await store.get_many(["total|total|*|total"])
     assert totals["total|total|*|total"].usd == Decimal("0.003262")
@@ -255,3 +222,34 @@ async def test_judge_refusal_skips_evaluation_without_raising(
     await judge._evaluate(Ctx(), "prompt", None)  # must not raise
     assert evaluated == []
     assert await gate.ledger.events() == []
+
+
+async def test_judge_failure_never_propagates_to_builder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = InMemorySpendStore()
+    gate = SpendGate(store, PriceTable.load_default())
+    agent = build_builder_agent(
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
+    )
+    root: Any = agent.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+
+    async def exploding_evaluate(
+        self: TrajectoryJudge[AdmissionDeps],
+        ctx: Any,
+        prompt: str,
+        usage_limits: Any,
+    ) -> None:
+        raise RuntimeError("OutputTokenLimitExceeded: simulated")
+
+    monkeypatch.setattr(TrajectoryJudge, "_evaluate", exploding_evaluate)
+
+    class Ctx:
+        deps = AdmissionDeps(admission_id="issue-122", role=Role.BUILDER)
+
+    await judge._evaluate(Ctx(), "prompt", None)  # must not raise

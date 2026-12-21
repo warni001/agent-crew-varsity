@@ -48,7 +48,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.compaction import estimate_context_tokens
 from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
@@ -476,6 +476,80 @@ class SpendGate:
         except Exception as exc:
             self.block(f"unpriceable response: {exc}")
             raise
+
+    async def preflight_charge(self) -> None:
+        """Refuse paid work when blocked/past cutoff/at stop line.
+
+        Unresolved flag deliberately not checked: it stands during
+        the builder request concurrent work (judge) runs alongside.
+        """
+        if self._blocked_reason is not None:
+            raise AdmissionsBlockedError(
+                f"admissions blocked: {self._blocked_reason}"
+            )
+        self.check_deadline()
+        if self._total_stop is not None:
+            totals = await self._store.get_many([self._total_key()])
+            spent = totals.get(self._total_key(), Spent())
+            if spent.usd >= self._total_stop:
+                raise AdmissionsBlockedError(
+                    f"total spend ${spent.usd} at/over stop line "
+                    f"${self._total_stop}"
+                )
+
+    async def charge_actual(
+        self, deps: AdmissionDeps, model_name: str, usage: RequestUsage | RunUsage
+    ) -> Decimal:
+        """Charge actual provider usage outside the request path.
+
+        Same counters/ledger as charge_estimate, exact price at
+        real rates, estimated=False. For the trajectory judge,
+        whose concurrent call cannot use the unresolved-flag path.
+        """
+        if "|" in deps.admission_id:
+            raise ValueError(
+                f"admission_id {deps.admission_id!r} contains the store-key separator"
+            )
+        usd = self._prices.price_usage(
+            model_name,
+            usage
+            if isinstance(usage, RequestUsage)
+            else RequestUsage(
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+            ),
+        )
+        tokens = usage.input_tokens + usage.output_tokens
+        entries = [
+            SpendEntry(key=f"task|total|{deps.admission_id}|total", usd=usd, tokens=tokens, requests=1),
+            SpendEntry(key=self._total_key(), usd=usd, tokens=tokens, requests=1),
+            SpendEntry(key=f"role|total|{deps.role.value}|total", usd=usd, tokens=tokens, requests=1),
+        ]
+        await self._store.add_many(entries)
+        spend = SpendEvent(
+            admission_id=deps.admission_id,
+            role=deps.role,
+            model=self._prices.resolve(model_name),
+            input_tokens=usage.input_tokens,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            output_tokens=usage.output_tokens,
+            usd=usd,
+            estimated=False,
+        )
+        try:
+            await self.ledger.append(spend)
+        except Exception as exc:
+            self.block(f"spend ledger write failed: {exc!r}")
+            raise
+        _LOG.info(
+            "actual charge role=%s admission=%s model=%s cost_usd=%s input=%d output=%d",
+            deps.role.value, deps.admission_id, spend.model, usd,
+            usage.input_tokens, usage.output_tokens,
+        )
+        return usd
 
     async def charge_estimate(
         self,

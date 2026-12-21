@@ -55,7 +55,10 @@ class SpendEvent(BaseModel):
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(ge=0)
-    usd: Decimal = Field(ge=0)
+    # Signed: bookkeeping corrections (true-ups to billed actuals)
+    # can be negative. Priced requests stay non-negative by
+    # construction -- price math over gt=0 rates and ge=0 tokens.
+    usd: Decimal
     failed_attempt: bool = False
     # True when usd is a conservative bound, not provider usage:
     # missing-usage estimate or trajectory-judge charge. Old Table

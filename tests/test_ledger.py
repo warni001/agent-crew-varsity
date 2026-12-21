@@ -219,3 +219,22 @@ async def test_ledger_write_failure_blocks_admissions() -> None:
     assert "ledger" in gate.blocked_reason
     with pytest.raises(AdmissionsBlockedError):
         await gate.check_admission()
+
+
+async def test_negative_correction_event_sums_in_rollup() -> None:
+    ledger = InMemorySpendLedger()
+    await ledger.append(event("issue-1", Role.BUILDER, "gpt-6.2-sol", "5"))
+    await ledger.append(
+        SpendEvent(
+            admission_id="trueup-azure-actuals-final-2026-12-20",
+            role=Role.DIAGNOSIS,
+            model="gpt-6-2-sol",
+            input_tokens=0,
+            output_tokens=0,
+            usd=Decimal("-3.467433775"),
+            estimated=True,
+        )
+    )
+    report = await ledger.report()
+    assert report.total.usd == Decimal("1.532566225")
+    assert report.by_role["diagnosis"].usd == Decimal("-3.467433775")

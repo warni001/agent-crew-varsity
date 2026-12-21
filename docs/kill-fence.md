@@ -53,7 +53,7 @@ GitHub, GitHub merges. No client fence retracts that.
 cancelled. The fence shrinks the window to exactly that race: kill
 intent is durable when recorded, disarm doesn't depend on the job,
 outcome is always verified and classified. If even that window is
-unacceptable, unattended auto-merge stays disabled (FEATURE-MAP §2.3);
+unacceptable, unattended auto-merge stays disabled;
 branch protection alone is not the fallback.
 
 ## Proof

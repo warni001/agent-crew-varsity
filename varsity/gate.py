@@ -7,7 +7,7 @@ section 3). A store write that ultimately fails blocks later
 admissions until reconciled -- never silent undercount. Missing
 usage on a deployment with a price row does not: the spend already
 happened and the rates are known, so the gate charges a conservative
-estimate (request-sized input bound, role output cap), labels the
+estimate (request-sized input bound, estimate output bound), labels the
 ledger row estimated, and keeps the work (owner decision, Dec 20,
 2026). Unknown deployment still fails loud and blocks.
 
@@ -62,7 +62,7 @@ from pydantic_ai_harness.spend_limits import (
 
 from varsity.failures import redact
 from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
-from varsity.models import ROLE_MAX_TOKENS, AdmissionDeps
+from varsity.models import MISSING_USAGE_OUTPUT_BOUND, AdmissionDeps
 from varsity.prices import MissingUsageError, PriceTable
 from varsity.store import (
     InMemoryUnresolvedRequestStore,
@@ -323,7 +323,8 @@ def _pricing_bounds(
     Input: twice the Harness context estimate (messages + tool
     definitions), so the bound covers estimator error without a
     200k-token flat charge that would blow the task cap by itself
-    on an Astra call. Output: the role's max_tokens cap.
+    on an Astra call. Output: the role's missing-usage estimate
+    bound (sizing only; no max_tokens cap is sent, owner Dec 21).
     """
     try:
         estimate = estimate_context_tokens(
@@ -336,8 +337,8 @@ def _pricing_bounds(
         estimate = sum(len(str(message)) for message in request_context.messages) // 2
     return _PricingBounds(
         input_bound=max(estimate * 2, estimate + 1024),
-        output_bound=ROLE_MAX_TOKENS.get(
-            ctx.deps.role, max(ROLE_MAX_TOKENS.values())
+        output_bound=MISSING_USAGE_OUTPUT_BOUND.get(
+            ctx.deps.role, max(MISSING_USAGE_OUTPUT_BOUND.values())
         ),
     )
 

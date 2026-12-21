@@ -139,7 +139,8 @@ async def test_gate_records_attributed_events() -> None:
     gate = SpendGate(
         InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("1000")
     )
-    # Sol: 400k uncached @2 + 600k cache-read @0.1 + 100k out @10 = $1.86
+    # Sol LoCo (>272k input): 400k uncached @4 + 600k cache-read
+    # @0.2 + 100k out @15 = $3.22
     sol_usage = RequestUsage(
         input_tokens=1_000_000, cache_read_tokens=600_000, output_tokens=100_000
     )
@@ -153,8 +154,8 @@ async def test_gate_records_attributed_events() -> None:
     )
 
     report = await gate.cost_report()
-    assert report.total.usd == Decimal("2.66")
-    assert report.by_role["planner"].usd == Decimal("1.86")
+    assert report.total.usd == Decimal("4.02")
+    assert report.by_role["planner"].usd == Decimal("3.22")
     assert report.by_role["planner"].cache_read_tokens == 600_000
     assert report.by_model["gpt-6.3-astra"].usd == Decimal("0.8")
     assert report.by_admission["issue-1"].requests == 2

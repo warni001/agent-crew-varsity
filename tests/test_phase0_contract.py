@@ -24,8 +24,10 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import DeploymentPrices, MissingUsageError, PriceTable, PriceTier
 
-# $1.50 per call: 500k input @ $2/M + 50k output @ $10/M.
-USAGE = RequestUsage(input_tokens=500_000, output_tokens=50_000)
+# $1.50 per call at sol short-context rates: 250k input @ $2/M
+# + 100k output @ $10/M. Input stays under the 272k LoCo threshold
+# so the intended $1.50/call thresholds below are unchanged.
+USAGE = RequestUsage(input_tokens=250_000, output_tokens=100_000)
 
 
 def make_agent(gate: SpendGate, calls: list[int], usage: RequestUsage = USAGE,

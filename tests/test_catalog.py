@@ -54,10 +54,14 @@ def tiered_items() -> list[CatalogItem]:
 
 def sol_items() -> list[CatalogItem]:
     rows = [
-        ("gpt-6-2-sol Inp Gl 1M Tokens", "2"),
-        ("gpt-6-2-sol Cache Inp Gl 1M Tokens", "0.1"),
-        ("gpt-6-2-sol Cd Wr Gl 1M Tokens", "2.5"),
-        ("gpt-6-2-sol Outp Gl 1M Tokens", "10"),
+        ("gpt-6.2-sol ShortCo Inp Std Gl 1M Tokens", "2"),
+        ("gpt-6.2-sol ShortCo Ch Inp Std Gl 1M Tokens", "0.1"),
+        ("gpt-6.2-sol ShortCo Cd Wr Std Gl 1M Tokens", "2.5"),
+        ("gpt-6.2-sol ShortCo Outp Std Gl 1M Tokens", "10"),
+        ("gpt-6.2-sol LongCo Inp Std Gl 1M Tokens", "4"),
+        ("gpt-6.2-sol LongCo Ch Inp Std Gl 1M Tokens", "0.2"),
+        ("gpt-6.2-sol LongCo Cd Wr Std Gl 1M Tokens", "5"),
+        ("gpt-6.2-sol LongCo Outp Std Gl 1M Tokens", "15"),
     ]
     return [item(meter, price) for meter, price in rows]
 
@@ -70,6 +74,12 @@ def test_refresh_updates_rates_including_cached() -> None:
     assert sol.input_per_million == Decimal("2")
     assert sol.cached_input_per_million == Decimal("0.1")
     assert sol.cache_write_per_million == Decimal("2.5")
+    sol_tiers = refreshed.deployments["gpt-6.2-sol"].tiers
+    assert [t.min_input_tokens for t in sol_tiers] == [0, 272_001]
+    assert sol_tiers[1].input_per_million == Decimal("4")
+    assert sol_tiers[1].output_per_million == Decimal("15")
+    assert sol_tiers[1].cached_input_per_million == Decimal("0.2")
+    assert sol_tiers[1].cache_write_per_million == Decimal("5")
     astra = refreshed.deployments["gpt-6.3-astra"].tiers
     assert [t.min_input_tokens for t in astra] == [0, 272_001]
     assert astra[0].cached_input_per_million == Decimal("0.4")
@@ -125,6 +135,32 @@ def test_spend_gate_prices_luna_at_context_boundary(input_tokens: int, expected_
     assert gate.blocked_reason is None
 
 
+@pytest.mark.parametrize(
+    ("input_tokens", "expected_usd"), [(272_000, "0.864"), (272_001, "1.478004")]
+)
+def test_spend_gate_prices_sol_at_context_boundary(input_tokens: int, expected_usd: str) -> None:
+    # Independently calculated, cache tokens carved out of input:
+    # ShCo 272,000: 152k uncached @2 + 100k cached @0.1 + 20k write
+    # @2.5 + 50k out @10 = 0.304+0.01+0.05+0.5 = $0.864.
+    # LoCo 272,001: 152,001 uncached @4 + 100k cached @0.2 + 20k
+    # write @5 + 50k out @15 = 0.608004+0.02+0.1+0.75 = $1.478004.
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    price = gate.capability().price
+    assert price is not None
+    response = ModelResponse(
+        parts=[],
+        model_name="gpt-6.2-sol",
+        usage=RequestUsage(
+            input_tokens=input_tokens,
+            output_tokens=50_000,
+            cache_read_tokens=100_000,
+            cache_write_tokens=20_000,
+        ),
+    )
+    assert price(response) == Decimal(expected_usd)
+    assert gate.blocked_reason is None
+
+
 def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:
     table_path = tmp_path / "model_prices.json"
     table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
@@ -136,7 +172,7 @@ def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:
 
 
 def test_refresh_without_cache_meters_leaves_rate_none() -> None:
-    items = [i for i in sol_items() if "Cache" not in i.meter_name and "Cd Wr" not in i.meter_name]
+    items = [i for i in sol_items() if "Ch Inp" not in i.meter_name and "Cd Wr" not in i.meter_name]
     refreshed = refresh_table(
         PriceTable.load_default(), items + tiered_items()
     )

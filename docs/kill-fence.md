@@ -77,8 +77,9 @@ closed-unmerged; global stop; idempotent cancel; Table-store CAS.
   in `entrypoints._build_services`; terminal state still comes
   from a fresh PR read, never the mutation response.
 - Ship arms only through the fence, and only with
-  `VARSITY_AUTO_MERGE_ARMING=on` (default off: ship stops at
-  READY for manual merge). With arming on, the ship step marks
+  `VARSITY_AUTO_MERGE_ARMING=on` (template default off: ship stops
+  at READY for manual merge; deployed on Dec 20, 2026, verified
+  live on the receiver, task app, and jobs). With arming on, the ship step marks
   the PR ready, then **polls for a write collaborator's
   approval at the exact reviewed head** (30s cadence, bounded
   by remaining task time; an outstanding changes-requested is

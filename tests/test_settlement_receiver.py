@@ -328,6 +328,9 @@ def _outcome(status: str = "merged") -> dict[str, Any]:
         "findings": ["one finding"],
         "stall_reason": "reviewer fault" if status == "stalled" else None,
         "prescription": None,
+        "evidence_branch": None,
+        "evidence_report": None,
+        "evidence_test_output": None,
         "fence_state": "armed" if status == "armed" else None,
     }
 
@@ -1452,3 +1455,19 @@ async def test_cancel_and_crash_outcomes_carry_recorded_subtotal() -> None:
         ), mode
         assert "recorded subtotal $0.1234" in rig.github.comments[0].body, mode
         assert "no cost report" not in rig.github.comments[0].body, mode
+
+
+def test_stall_evidence_comment() -> None:
+    outcome = _outcome("stalled")
+    outcome["evidence_branch"] = "stall/7-adm1"
+    outcome["evidence_report"] = "tried the thing ``` broke"
+    outcome["evidence_test_output"] = "x" * 5000 + "FAILED test_x"
+    body = render_outcome_comment(outcome, "marker")
+    assert (
+        "[`stall/7-adm1`]"
+        "(https://github.com/warni001/agent-crew-varsity/tree/stall/7-adm1)"
+    ) in body
+    assert "never merge; delete when the issue closes" in body
+    assert "tried the thing" in body
+    assert "FAILED test_x" in body
+    assert "x" * 4001 not in body  # test tail truncated

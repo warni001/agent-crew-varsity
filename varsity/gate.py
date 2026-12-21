@@ -497,7 +497,25 @@ class SpendGate:
         before the work runs; an evaluation that then fails or is
         cancelled overcounts by the bound, the safe direction.
         Unknown deployment raises before anything is charged.
+        Preflight refuses (AdmissionsBlockedError, nothing charged)
+        when blocked, past the deadline, or at/over the total stop
+        line, so no paid work starts past the hard cutoff. The
+        unresolved flag is not checked: it stands during the
+        builder request this work runs concurrently with.
         """
+        if self._blocked_reason is not None:
+            raise AdmissionsBlockedError(
+                f"admissions blocked: {self._blocked_reason}"
+            )
+        self.check_deadline()
+        if self._total_stop is not None:
+            totals = await self._store.get_many([self._total_key()])
+            spent = totals.get(self._total_key(), Spent())
+            if spent.usd >= self._total_stop:
+                raise AdmissionsBlockedError(
+                    f"total spend ${spent.usd} at/over stop line "
+                    f"${self._total_stop}"
+                )
         if "|" in deps.admission_id:
             raise ValueError(
                 f"admission_id {deps.admission_id!r} contains the store-key separator"

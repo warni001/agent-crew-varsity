@@ -100,8 +100,9 @@ async def test_judge_evaluation_charges_estimate_to_gate_and_ledger(
 
     await judge._evaluate(Ctx(), "prompt", None)
     assert evaluated == [True]
-    # Luna bound: 22k input @ $0.1/M + 1024 output @ $0.5/M.
-    expected = Decimal("0.002712")
+    # Luna bound: 22k input @ $0.125/M cache-write (higher than
+    # $0.1/M uncached) + 1024 output @ $0.5/M.
+    expected = Decimal("0.003262")
     assert JUDGE_INPUT_BOUND == 22_000
     assert JUDGE_OUTPUT_BOUND == 1_024
     totals = await store.get_many(
@@ -153,12 +154,104 @@ def test_old_ledger_row_without_estimated_reads_false() -> None:
 
 def test_estimate_formula_worked_examples() -> None:
     table = PriceTable.load_default()
-    # Sol builder, 100k input bound: 100k @ $2/M + 32768 @ $10/M.
+    # Sol builder, 100k input bound: 100k @ $2.5/M cache-write
+    # (higher than $2/M uncached) + 32768 @ $10/M.
     assert table.estimate_usage(
         "gpt-6.2-sol", None, input_bound=100_000, output_bound=32_768
-    ) == Decimal("0.52768")
-    # Astra planner, 20k input bound: 20k @ $8/M + 16384 @ $40/M.
+    ) == Decimal("0.57768")
+    # Astra planner, 20k input bound: 20k @ $10/M cache-write
+    # (higher than $8/M uncached) + 16384 @ $40/M.
     # Well under the $3 task cap a flat 200k bound would blow.
     assert table.estimate_usage(
         "gpt-6.3-astra", None, input_bound=20_000, output_bound=16_384
-    ) == Decimal("0.81536")
+    ) == Decimal("0.85536")
+
+
+async def test_charge_estimate_past_deadline_refuses_and_charges_nothing() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from varsity.gate import AdmissionsBlockedError
+
+    store = InMemorySpendStore()
+    gate = SpendGate(
+        store,
+        PriceTable.load_default(),
+        deadline=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    with pytest.raises(AdmissionsBlockedError, match="past deadline"):
+        await gate.charge_estimate(
+            AdmissionDeps(admission_id="issue-9", role=Role.BUILDER),
+            "gpt-6-luna",
+            input_bound=JUDGE_INPUT_BOUND,
+            output_bound=JUDGE_OUTPUT_BOUND,
+        )
+    totals = await store.get_many(["total|total|*|total"])
+    assert totals["total|total|*|total"].usd == Decimal(0)
+    assert await gate.ledger.events() == []
+
+
+async def test_charge_estimate_at_stop_line_refuses_and_charges_nothing() -> None:
+    from varsity.gate import AdmissionsBlockedError
+
+    store = InMemorySpendStore()
+    gate = SpendGate(
+        store, PriceTable.load_default(), total_stop_usd=Decimal("0.003262")
+    )
+    deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
+    charged = await gate.charge_estimate(
+        deps,
+        "gpt-6-luna",
+        input_bound=JUDGE_INPUT_BOUND,
+        output_bound=JUDGE_OUTPUT_BOUND,
+    )
+    assert charged == Decimal("0.003262")
+    with pytest.raises(AdmissionsBlockedError, match="stop line"):
+        await gate.charge_estimate(
+            deps,
+            "gpt-6-luna",
+            input_bound=JUDGE_INPUT_BOUND,
+            output_bound=JUDGE_OUTPUT_BOUND,
+        )
+    totals = await store.get_many(["total|total|*|total"])
+    assert totals["total|total|*|total"].usd == Decimal("0.003262")
+    assert len(await gate.ledger.events()) == 1
+
+
+async def test_judge_refusal_skips_evaluation_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    store = InMemorySpendStore()
+    gate = SpendGate(
+        store,
+        PriceTable.load_default(),
+        deadline=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    agent = build_builder_agent(
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
+    )
+    root: Any = agent.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+    evaluated: list[bool] = []
+
+    async def fake_evaluate(
+        self: TrajectoryJudge[AdmissionDeps],
+        ctx: Any,
+        prompt: str,
+        usage_limits: Any,
+    ) -> None:
+        evaluated.append(True)
+
+    monkeypatch.setattr(TrajectoryJudge, "_evaluate", fake_evaluate)
+
+    class Ctx:
+        deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
+
+    await judge._evaluate(Ctx(), "prompt", None)  # must not raise
+    assert evaluated == []
+    assert await gate.ledger.events() == []

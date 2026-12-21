@@ -42,6 +42,7 @@ intervene.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import sys
@@ -56,7 +57,7 @@ DEFAULT_RESOURCE_GROUP = "rg-agent-crew-varsity"
 DEFAULT_APP = "ca-varsity-receiver"
 DEFAULT_JOB = "ca-varsity-smoke"
 DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
-DEFAULT_POLL_SECONDS = 30
+DEFAULT_POLL_SECONDS = 10
 
 # Every workload the images.yml deploy updates besides the receiver
 # revision itself: (kind, name, required). Required workloads are
@@ -120,53 +121,70 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
     null at scale-to-zero; sort active revisions by createdTime).
     Each other workload: image + VARSITY_SANDBOX_IMAGE env.
     """
-    previous_revision = runner(
-        ["az", "containerapp", "revision", "list",
-         "-g", resource_group, "-n", app,
-         "--query",
-         "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name",
-         "-o", "tsv"]
-    ).strip()
-    if not previous_revision:
-        # No active revision to roll back to: fail capture, before
-        # the deploy moves anything, instead of deploying into a
-        # state the watch can only report unverifiable (exit 2,
-        # no rollback) after the whole set has moved.
-        raise RuntimeError("capture: receiver has no active revision")
-    workloads = []
-    for kind, name, required in WORKLOADS:
-        try:
-            image = _show(runner, resource_group, kind, name, _IMAGE_QUERY)
-            sandbox_image = _show(
-                runner, resource_group, kind, name, _SANDBOX_ENV_QUERY
-            )
-        except RuntimeError as exc:
-            # Only an explicit not-found means absent (issue #93):
-            # an auth/transient CLI failure must fail capture before
-            # anything moves, or rollback silently skips a workload
-            # the deploy then updates.
-            if required or "(ResourceNotFound)" not in str(exc):
-                raise
-            print(
-                f"warning: {name} absent at capture; rollback will skip it",
-                file=sys.stderr,
-            )
-            continue
-        if not image:
-            # The workload exists (show succeeded) but its image is
-            # unreadable: deploy will still update it, so skipping
-            # it here would leave it out of the rollback set.
-            raise RuntimeError(f"capture: {name} reported no image")
-        workloads.append(
-            {
-                "kind": kind,
-                "name": name,
-                "image": image,
-                # az tsv prints an empty line for a missing env var;
-                # the sandbox workloads carry no sandbox env.
-                "sandbox_image": sandbox_image,
-            }
+    # Independent reads, run concurrently: 13 serial az calls
+    # measured 22s of deploy time (Dec 21, 2026). Results and
+    # error precedence stay in the original order.
+    def read_revision() -> str:
+        return runner(
+            ["az", "containerapp", "revision", "list",
+             "-g", resource_group, "-n", app,
+             "--query",
+             "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name",
+             "-o", "tsv"]
+        ).strip()
+
+    def read_workload(kind: str, name: str) -> tuple[str, str]:
+        return (
+            _show(runner, resource_group, kind, name, _IMAGE_QUERY),
+            _show(runner, resource_group, kind, name, _SANDBOX_ENV_QUERY),
         )
+
+    with ThreadPoolExecutor(max_workers=1 + len(WORKLOADS)) as pool:
+        revision_future = pool.submit(read_revision)
+        workload_futures = [
+            pool.submit(read_workload, kind, name)
+            for kind, name, _required in WORKLOADS
+        ]
+        previous_revision = revision_future.result()
+        if not previous_revision:
+            # No active revision to roll back to: fail capture, before
+            # the deploy moves anything, instead of deploying into a
+            # state the watch can only report unverifiable (exit 2,
+            # no rollback) after the whole set has moved.
+            raise RuntimeError("capture: receiver has no active revision")
+        workloads = []
+        for (kind, name, required), future in zip(
+            WORKLOADS, workload_futures, strict=True
+        ):
+            try:
+                image, sandbox_image = future.result()
+            except RuntimeError as exc:
+                # Only an explicit not-found means absent (issue #93):
+                # an auth/transient CLI failure must fail capture before
+                # anything moves, or rollback silently skips a workload
+                # the deploy then updates.
+                if required or "(ResourceNotFound)" not in str(exc):
+                    raise
+                print(
+                    f"warning: {name} absent at capture; rollback will skip it",
+                    file=sys.stderr,
+                )
+                continue
+            if not image:
+                # The workload exists (show succeeded) but its image is
+                # unreadable: deploy will still update it, so skipping
+                # it here would leave it out of the rollback set.
+                raise RuntimeError(f"capture: {name} reported no image")
+            workloads.append(
+                {
+                    "kind": kind,
+                    "name": name,
+                    "image": image,
+                    # az tsv prints an empty line for a missing env var;
+                    # the sandbox workloads carry no sandbox env.
+                    "sandbox_image": sandbox_image,
+                }
+            )
     return {"receiver_revision": previous_revision, "workloads": workloads}
 
 

@@ -130,16 +130,20 @@ def load_ponytail_review_text(path: Path = PONYTAIL_REVIEW_PATH) -> str:
     return path.read_text(encoding="utf-8")
 
 _PLANNER = """You are the planner. Turn the issue into a typed Plan.
-files_touched is a staging/scope boundary: name every path the builder
-may create, modify, or delete, including tests and lockfiles.
+files_touched is a scope prediction, not a lock: name every path you
+expect the builder to create, modify, or delete, including tests and
+lockfiles. The builder may expand beyond it with justification.
 acceptance_criteria are observable outcomes the reviewer will judge.
 Scenarios are structured text, not a gate. Approach is prose.
 Do not plan protected paths (.git, .env, secrets, workflow files).
 {ponytail}"""
 
 _BUILDER = """You are the builder. Implement the plan in the sandbox workspace.
-Stay inside files_touched; if the plan is wrong, say so in the summary
-instead of silently expanding scope. Run relevant checks, but the
+files_touched is the planner's prediction, not a lock. Stay inside it
+where you can; when implementation proves another file necessary, touch
+it and justify that file in scope_expansions -- one entry per added
+file, concrete reason. Unjustified files outside the plan stall the
+run; protected paths always stall. Run relevant checks, but the
 pipeline reruns the suite itself: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
 Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
@@ -151,7 +155,10 @@ acceptance criteria, and scenarios. You have no tools and cannot edit;
 the diff and plan in your prompt are the whole record -- where the
 instructions below say to read connected code, judge from what the
 prompt carries and name what you could not check. Approve only if the
-diff satisfies the criteria at the stated head.
+diff satisfies the criteria at the stated head. Files changed outside
+the plan's files_touched are scope expansions: judge each justification
+in the builder summary record -- warranted expansion ships, unwarranted
+expansion is a must-fix finding faulting the build.
 
 {ponytail_review}
 Output contract: return the prose review exactly in the format above.

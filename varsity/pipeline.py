@@ -822,6 +822,7 @@ class _State:
     scope_expansions: list[ScopeExpansion] = field(default_factory=list)
     test_output: str = ""
     evidence_branch: str | None = None
+    evidence_error: str | None = None
     evidence: bool = False
     fence_state: str | None = None
     started: float = field(default_factory=time.monotonic)
@@ -900,13 +901,23 @@ class Pipeline:
             )
         except SpendLimitExceeded as exc:
             log_failure(state.stage, exc, admission_id=admission.admission_id)
-            return await self._stall(state, f"budget cap refused: {exc}")
+            return await self._stall(
+                state,
+                f"budget cap refused: {exc}",
+                workspace=workspace,
+                error=exc,
+            )
         except PipelineStall as exc:
             log_failure(state.stage, exc, admission_id=admission.admission_id)
-            return await self._stall(state, str(exc))
+            return await self._stall(state, str(exc), workspace=workspace)
         except Exception as exc:  # settlement needs an outcome, not a crash
             log_failure(state.stage, exc, admission_id=admission.admission_id)
-            return await self._stall(state, f"{type(exc).__name__}: {exc}")
+            return await self._stall(
+                state,
+                f"{type(exc).__name__}: {exc}",
+                workspace=workspace,
+                error=exc,
+            )
         finally:
             if workspace is not None:
                 await workspace.close()
@@ -941,9 +952,34 @@ class Pipeline:
                 self._stage(state, "build", f"start cycle={cycle}")
                 try:
                     await self._build(state, workspace, findings)
+                except AdmissionRefusedError:
+                    raise  # cancelled: fence owns it, no evidence push
+                except SpendLimitExceeded as exc:
+                    return await self._stall(
+                        state,
+                        f"budget cap refused: {exc}",
+                        workspace=workspace,
+                        error=exc,
+                    )
                 except PipelineStall as exc:
                     return await self._stall(
                         state, str(exc), workspace=workspace
+                    )
+                except Exception as exc:
+                    # Builder-stage exception (e.g. output cap):
+                    # _build already exported the sandbox tree
+                    # into the workspace; preserve it as evidence
+                    # instead of letting the wipe destroy it.
+                    log_failure(
+                        state.stage,
+                        exc,
+                        admission_id=admission.admission_id,
+                    )
+                    return await self._stall(
+                        state,
+                        f"{type(exc).__name__}: {exc}",
+                        workspace=workspace,
+                        error=exc,
                     )
                 self._stage(
                     state,
@@ -1038,7 +1074,9 @@ class Pipeline:
                 await self._ensure_draft(state)
                 if cycle == MAX_CYCLES:
                     return await self._stall(
-                        state, "second stall: ship blockers after repair"
+                        state,
+                        "second stall: ship blockers after repair",
+                        workspace=workspace,
                     )
                 if state.plan is None:
                     plan_needed = True
@@ -1049,13 +1087,17 @@ class Pipeline:
             await self._ensure_draft(state)
             if cycle == MAX_CYCLES:
                 return await self._stall(
-                    state, "second stall: reviewer rejected after repair"
+                    state,
+                    "second stall: reviewer rejected after repair",
+                    workspace=workspace,
                 )
             if verdict.fault_target is FaultTarget.PLAN or state.plan is None:
                 plan_needed = True
             build_needed = True
 
-        return await self._stall(state, "repair bound exhausted")
+        return await self._stall(
+            state, "repair bound exhausted", workspace=workspace
+        )
 
     async def _plan(
         self, state: _State, workspace: GitWorkspace, findings: list[str]
@@ -1113,18 +1155,41 @@ class Pipeline:
             )
             if findings:
                 prompt += "\n\nRepair findings:\n" + "\n".join(findings)
-            result = await self.agents.builder.run(
-                prompt,
-                deps=AdmissionDeps(
-                    admission_id=state.admission.admission_id, role=Role.BUILDER
-                ),
-                workspace=session.backend,
-                timeout=self._remaining(state),
-                usage_limits=NO_USAGE_LIMITS,
-            )
-            state.build_summary = result.output.summary
-            state.scope_expansions = result.output.scope_expansions
-            archive = await session.export_tree()
+            try:
+                result = await self.agents.builder.run(
+                    prompt,
+                    deps=AdmissionDeps(
+                        admission_id=state.admission.admission_id,
+                        role=Role.BUILDER,
+                    ),
+                    workspace=session.backend,
+                    timeout=self._remaining(state),
+                    usage_limits=NO_USAGE_LIMITS,
+                )
+                state.build_summary = result.output.summary
+                state.scope_expansions = result.output.scope_expansions
+                archive = await session.export_tree()
+            except Exception as exc:
+                # Evidence before session close wipes the sandbox:
+                # export whatever tree the builder left into the
+                # workspace so the stall push can preserve it. A
+                # capture failure (dead sandbox, protected-path
+                # refusal) is a finding naming what was lost; the
+                # original exception always re-raises unmasked.
+                state.evidence_error = (
+                    f"build: {type(exc).__name__}: {exc}"
+                )
+                try:
+                    await workspace.apply_export(
+                        await session.export_tree()
+                    )
+                except Exception as capture_exc:
+                    state.findings = [
+                        *state.findings,
+                        "stall evidence capture failed: "
+                        f"{type(capture_exc).__name__}: {capture_exc}",
+                    ]
+                raise
         finally:
             await session.close()
 
@@ -1347,6 +1412,7 @@ class Pipeline:
         if approved:
             return Verdict(approved=True, findings=[prose])
         fault_target = FaultTarget.BUILD
+        route_note: str | None = None
         try:
             route = await self.agents.fault_router.run(
                 prose,
@@ -1361,12 +1427,19 @@ class Pipeline:
             # defaults to build; the quote must be verbatim.
             if route.output.quote and route.output.quote in prose:
                 fault_target = route.output.fault_target
-        except Exception:
+        except Exception as exc:
             # Extraction failure defaults to build; never mask the
-            # rejection, never guess a replan.
+            # rejection, never guess a replan. Recorded as a
+            # finding so the default is inspectable, not log-only.
             _LOG.warning("fault-route extraction failed; defaulting build")
+            route_note = (
+                "fault-route extraction failed, defaulted to build: "
+                f"{type(exc).__name__}: {exc}"
+            )
         return Verdict(
-            approved=False, findings=[prose], fault_target=fault_target
+            approved=False,
+            findings=[prose, *([route_note] if route_note else [])],
+            fault_target=fault_target,
         )
 
     async def _read_pr(self, state: _State) -> PullRequest:
@@ -1892,11 +1965,16 @@ class Pipeline:
         reason: str,
         *,
         workspace: GitWorkspace | None = None,
+        error: Exception | None = None,
     ) -> TaskOutcome:
+        if error is not None and state.evidence_error is None:
+            state.evidence_error = (
+                f"{state.stage}: {type(error).__name__}: {error}"
+            )
         if workspace is not None:
-            # Builder/test-gate stall: preserve what the builder
-            # left before the workspace is wiped. A push failure
-            # is a finding, never a mask for the stall itself.
+            # Any stall with a workspace: preserve what was left
+            # before the wipe, whatever stage failed. A push
+            # failure is a finding, never a mask for the stall.
             state.evidence = True
             branch = stall_branch_name(
                 state.admission.issue_number, state.admission.admission_id
@@ -1948,8 +2026,22 @@ class Pipeline:
                 usage_limits=NO_USAGE_LIMITS,
             )
             return result.output
-        except Exception:
-            return None  # original stall stands; auditor never masks it
+        except Exception as exc:
+            # Original stall stands; auditor never masks it. The
+            # failure itself is evidence: record why there is no
+            # prescription instead of silently returning null.
+            _LOG.warning(
+                "auditor failed admission=%s: %s: %s",
+                state.admission.admission_id,
+                type(exc).__name__,
+                exc,
+            )
+            state.findings = [
+                *state.findings,
+                f"auditor failed, no prescription: "
+                f"{type(exc).__name__}: {exc}",
+            ]
+            return None
 
     async def _outcome(
         self,
@@ -2069,6 +2161,11 @@ class Pipeline:
             evidence_test_output=(
                 _redacted(state.test_output)
                 if state.evidence and state.test_output
+                else None
+            ),
+            evidence_error=(
+                _redacted(state.evidence_error)
+                if state.evidence and state.evidence_error
                 else None
             ),
             fence_state=state.fence_state,

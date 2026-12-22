@@ -3,16 +3,20 @@
 import asyncio
 import logging
 import warnings
+from typing import Any
 
 import pytest
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
+    JUDGE_DEFAULT_DEPLOYMENT,
     ROLE_DEFAULT_EFFORT,
     NO_USAGE_LIMITS,
     AgentConfig,
@@ -81,12 +85,58 @@ def test_default_efforts() -> None:
     assert config.builder.reasoning_effort == "max"
     assert config.reviewer.reasoning_effort == "max"
     assert ROLE_DEFAULT_EFFORT[Role.REVIEWER] == "max"
-    # Builder defaults to Luna; planner/auditor Sol (reviewer pinned
-    # Luna in bicep, Sol in code default).
+    # Builder and reviewer default to Luna; planner/auditor stay Sol.
     assert config.builder.deployment == "gpt-6-luna"
+    assert config.reviewer.deployment == "gpt-6-luna"
     assert config.planner.deployment == "gpt-6.2-sol"
     assert config.auditor.deployment == "gpt-6.2-sol"
     assert AgentConfig(foundry_endpoint="https://x").builder.deployment == "gpt-6-luna"
+
+
+def test_judge_deployment_is_independent_of_reviewer() -> None:
+    env = {
+        "FOUNDRY_ENDPOINT": "https://x.openai.azure.com",
+        "VARSITY_REVIEWER_MODEL": "gpt-6-luna",
+    }
+    default = AgentConfig.from_env(env)
+    assert default.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.2-sol"
+
+    override = AgentConfig.from_env(
+        {**env, "VARSITY_JUDGE_MODEL": "gpt-6.3-astra"}
+    )
+    assert override.judge.deployment == "gpt-6.3-astra"
+    assert override.reviewer.deployment == default.reviewer.deployment == "gpt-6-luna"
+
+    reviewer_override = AgentConfig.from_env(
+        {**env, "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"}
+    )
+    assert reviewer_override.judge.deployment == default.judge.deployment
+    assert reviewer_override.reviewer.deployment == "gpt-6.2-sol"
+    assert reviewer_override.builder.deployment == "gpt-6-luna"
+    assert reviewer_override.planner.deployment == reviewer_override.auditor.deployment == "gpt-6.2-sol"
+    with pytest.raises(ValueError, match="VARSITY_JUDGE_MODEL must not be blank"):
+        AgentConfig.from_env({**env, "VARSITY_JUDGE_MODEL": " "})
+
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    for config, deployment, reviewer_deployment in (
+        (default, JUDGE_DEFAULT_DEPLOYMENT, "gpt-6-luna"),
+        (override, "gpt-6.3-astra", "gpt-6-luna"),
+        (reviewer_override, JUDGE_DEFAULT_DEPLOYMENT, "gpt-6.2-sol"),
+    ):
+        agents = build_role_agents(gate, config)
+        root: Any = agents.builder.root_capability
+        judge = next(
+            capability
+            for capability in root.capabilities
+            if type(capability).__name__ == "_ChargedTrajectoryJudge"
+        )
+        judge_model = judge._judge.model
+        reviewer_model = agents.reviewer.model
+        assert judge.deployment == deployment
+        assert isinstance(judge_model, OpenAIResponsesModel)
+        assert judge_model.model_name == deployment
+        assert isinstance(reviewer_model, OpenAIResponsesModel)
+        assert reviewer_model.model_name == reviewer_deployment
 
 
 def test_read_file_key_includes_range() -> None:

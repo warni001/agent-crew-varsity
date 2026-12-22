@@ -19,6 +19,7 @@ from varsity.agents import (
     JUDGE_DEFAULT_DEPLOYMENT,
     JUDGE_DEFAULT_EFFORT,
     ROLE_DEFAULT_EFFORT,
+    ROLE_DEFAULT_DEPLOYMENT,
     NO_USAGE_LIMITS,
     AgentConfig,
     _LogContextUsage,
@@ -80,20 +81,39 @@ def test_no_role_output_cap() -> None:
 
 
 def test_default_efforts() -> None:
-    config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://x.openai.azure.com"})
+    env = {"FOUNDRY_ENDPOINT": "https://x.openai.azure.com"}
+    config = AgentConfig.from_env(env)
+    direct = AgentConfig(foundry_endpoint="https://x")
     assert config.planner.reasoning_effort == "max"
     assert config.auditor.reasoning_effort == "max"
     assert config.builder.reasoning_effort == "max"
     assert config.reviewer.reasoning_effort == "max"
     assert ROLE_DEFAULT_EFFORT[Role.REVIEWER] == "max"
     assert ROLE_DEFAULT_EFFORT[Role.AUDITOR] == "max"
-    # Planner stays on Sol; builder, reviewer, and auditor use Luna.
+    assert ROLE_DEFAULT_DEPLOYMENT[Role.PLANNER] == "gpt-6-luna"
+    assert set(ROLE_DEFAULT_DEPLOYMENT.values()) == {"gpt-6-luna"}
+    assert config.planner.deployment == "gpt-6-luna"
     assert config.builder.deployment == "gpt-6-luna"
     assert config.reviewer.deployment == "gpt-6-luna"
-    assert config.planner.deployment == "gpt-6.2-sol"
     assert config.auditor.deployment == "gpt-6-luna"
-    assert AgentConfig(foundry_endpoint="https://x").builder.deployment == "gpt-6-luna"
-    assert AgentConfig(foundry_endpoint="https://x").auditor.deployment == "gpt-6-luna"
+    assert direct.planner.deployment == "gpt-6-luna"
+    assert direct.planner.reasoning_effort == "max"
+    assert direct.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.3-astra"
+    assert direct.judge.reasoning_effort == JUDGE_DEFAULT_EFFORT == "medium"
+
+    planner_override = AgentConfig.from_env(
+        {
+            **env,
+            "VARSITY_PLANNER_MODEL": "gpt-6.3-astra",
+            "VARSITY_PLANNER_REASONING_EFFORT": "HIGH",
+        }
+    )
+    assert planner_override.planner.deployment == "gpt-6.3-astra"
+    assert planner_override.planner.reasoning_effort == "high"
+    with pytest.raises(ValueError, match="VARSITY_PLANNER_MODEL must not be blank"):
+        AgentConfig.from_env({**env, "VARSITY_PLANNER_MODEL": " "})
+    with pytest.raises(ValueError, match="VARSITY_PLANNER_REASONING_EFFORT"):
+        AgentConfig.from_env({**env, "VARSITY_PLANNER_REASONING_EFFORT": "invalid"})
 
     auditor_override = AgentConfig.from_env(
         {
@@ -133,7 +153,7 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
     assert reviewer_override.judge.reasoning_effort == default.judge.reasoning_effort
     assert reviewer_override.reviewer.deployment == "gpt-6.2-sol"
     assert reviewer_override.builder.deployment == "gpt-6-luna"
-    assert reviewer_override.planner.deployment == "gpt-6.2-sol"
+    assert reviewer_override.planner.deployment == "gpt-6-luna"
     assert reviewer_override.auditor.deployment == "gpt-6-luna"
     with pytest.raises(ValueError, match="VARSITY_JUDGE_MODEL must not be blank"):
         AgentConfig.from_env({**env, "VARSITY_JUDGE_MODEL": " "})

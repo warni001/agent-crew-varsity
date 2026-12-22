@@ -220,7 +220,9 @@ def test_luna_deployment_is_serialized_after_astra() -> None:
 
 
 @pytest.mark.parametrize("task", ["taskApp", "taskJob"])
-def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
+def test_deployed_task_inherits_planner_default_and_uses_luna_for_builder_and_reviewer(
+    task: str,
+) -> None:
     bicep = _BICEP.read_text()
     block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
     depends_on = re.search(r"^  dependsOn: \[([^\]]+)\]", block, re.MULTILINE)
@@ -229,6 +231,8 @@ def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
     shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
+    # These per-workload env declarations intentionally omit planner
+    # overrides, so the image's Python default applies on image-only deploy.
     assert re.findall(
         r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
         declared_env,
@@ -258,7 +262,7 @@ def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
     literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
-        Role.PLANNER: "gpt-6.2-sol",
+        Role.PLANNER: "gpt-6-luna",
         Role.BUILDER: "gpt-6-luna",
         Role.REVIEWER: "gpt-6-luna",
         Role.AUDITOR: "gpt-6-luna",

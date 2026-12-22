@@ -193,6 +193,140 @@ async def test_services_close_revokes_token() -> None:
     assert closed == [True]
 
 
+async def test_services_close_finishes_after_scale_in_cancellation() -> None:
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed: list[str] = []
+
+    class FakeGitHub:
+        async def revoke_token(self) -> None:
+            return None
+
+    class FakeTable:
+        async def close(self) -> None:
+            started.set()
+            await release.wait()
+            closed.append("table")
+
+    class FakeCredential:
+        async def close(self) -> None:
+            closed.append("credential")
+
+    class FakeQueue:
+        async def close(self) -> None:
+            closed.append("queue")
+
+    services = _Services(
+        journal=None,  # type: ignore[arg-type]
+        fence=None,  # type: ignore[arg-type]
+        github=FakeGitHub(),  # type: ignore[arg-type]
+        arm=None,  # type: ignore[arg-type]
+        settlement=None,  # type: ignore[arg-type]
+        gate=None,  # type: ignore[arg-type]
+        receiver=None,  # type: ignore[arg-type]
+        reconciler=None,  # type: ignore[arg-type]
+        table_client=FakeTable(),
+        table_credential=FakeCredential(),
+        queue=FakeQueue(),  # type: ignore[arg-type]
+    )
+    close_task = asyncio.create_task(services.close())
+    await started.wait()
+    close_task.cancel()
+    await asyncio.sleep(0)
+    assert not close_task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert closed == ["table", "credential", "queue"]
+
+
+async def test_entrypoint_services_close_azure_clients_without_session_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+    import gc
+    import logging
+    from typing import Any
+
+    from azure.data.tables.aio import TableClient
+    from azure.identity.aio import DefaultAzureCredential
+    from azure.storage.queue.aio import QueueClient
+
+    import varsity.entrypoints as entrypoints
+
+    monkeypatch.setenv("IDENTITY_ENDPOINT", "http://localhost:42/msi/token")
+    monkeypatch.setenv("IDENTITY_HEADER", "dummy")
+    env = _configured(RECEIVER_REQUIRED_ENV)
+    env.update(
+        {
+            "VARSITY_SPEND_TABLE_URL": "https://dummy.table.core.windows.net/spend",
+            "VARSITY_TASK_TRANSPORT": "queue",
+            "VARSITY_ADMISSION_QUEUE_URL": (
+                "https://dummy.queue.core.windows.net/varsity-admissions"
+            ),
+        }
+    )
+
+    closed: list[str] = []
+    original_table_close = TableClient.close
+    original_queue_close = QueueClient.close
+    original_credential_close = DefaultAzureCredential.close
+
+    async def close_table(client: Any) -> None:
+        closed.append("table")
+        await original_table_close(client)
+
+    async def close_queue(client: Any) -> None:
+        closed.append("queue")
+        await original_queue_close(client)
+
+    async def close_credential(credential: Any) -> None:
+        closed.append("credential")
+        await original_credential_close(credential)
+
+    monkeypatch.setattr(TableClient, "close", close_table)
+    monkeypatch.setattr(QueueClient, "close", close_queue)
+    monkeypatch.setattr(DefaultAzureCredential, "close", close_credential)
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+
+    def capture_loop_error(
+        event_loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+    ) -> None:
+        loop_errors.append(context)
+        event_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(capture_loop_error)
+    try:
+        with caplog.at_level(logging.ERROR, logger="asyncio"):
+            services = entrypoints._build_services(env)
+            assert services.table_credential is services.table_client.credential
+            assert services.queue is not None
+            await services.close()
+            del services
+            gc.collect()
+            await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    assert closed.count("table") == 1
+    assert closed.count("queue") == 1
+    # The TableClient and QueueClient each leave their async
+    # DefaultAzureCredential under caller ownership.
+    assert closed.count("credential") == 2
+    logs = caplog.text + "\n" + "\n".join(
+        str(context.get("message", "")) for context in loop_errors
+    )
+    assert "Unclosed client session" not in logs
+    assert "Unclosed connector" not in logs
+
+
 def test_task_refuses_tag_form_sandbox_image_before_running(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

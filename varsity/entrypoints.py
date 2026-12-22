@@ -246,9 +246,27 @@ class _Services:
     receiver: ReceiverService
     reconciler: Reconciler
     table_client: Any
+    table_credential: Any | None = None
     queue: AzureAdmissionQueue | None = None
 
     async def close(self) -> None:
+        # A queue consumer can cancel an admission while it is
+        # finishing. Shield service cleanup so cancellation cannot
+        # close its event loop before the owned SDK resources do.
+        cleanup = asyncio.create_task(self._close_resources())
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(cleanup)
+                break
+            except asyncio.CancelledError:
+                if cleanup.cancelled():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _close_resources(self) -> None:
         # Services are built per request/pass; the installation
         # token this process minted is revoked here, never left to
         # live out its hour.
@@ -256,17 +274,36 @@ class _Services:
             await self.github.revoke_token()
         except Exception:
             _LOG.exception("could not revoke installation token on close")
-        close = getattr(self.table_client, "close", None)
-        if close is not None:
-            await close()
+
+        # The four Table stores borrow one shared TableClient. Its
+        # close() closes the transport, not its separately-owned
+        # async credential.
+        closers: list[tuple[str, Callable[[], Coroutine[Any, Any, None]]]] = [
+            ("Table client", self.table_client.close),
+        ]
+        if self.table_credential is not None:
+            closers.append(("Table credential", self.table_credential.close))
         if self.queue is not None:
-            await self.queue.close()
+            closers.append(("admission queue", self.queue.close))
+
+        errors: list[Exception] = []
+        for name, close in closers:
+            try:
+                await close()
+            except Exception as exc:
+                errors.append(exc)
+                _LOG.exception("could not close %s on service teardown", name)
+        if errors:
+            raise errors[0]
 
 
 
 
 def _build_services(env: Mapping[str, str]) -> _Services:
     table_client = _table_client(env["VARSITY_SPEND_TABLE_URL"])
+    # Azure TableClient.close() only closes its pipeline transport;
+    # keep the async identity credential under Services ownership too.
+    table_credential = getattr(table_client, "credential", None)
     journal = ControlJournal(AzureTableControlStore(table_client))
     github = GitHubClient.from_env(env)
     fence = KillFence(AzureTableFenceStore(table_client), github)
@@ -329,6 +366,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         receiver=receiver,
         reconciler=reconciler,
         table_client=table_client,
+        table_credential=table_credential,
         queue=queue,
     )
 
@@ -742,9 +780,16 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
     if env.get("VARSITY_TASK_MODE") == "smoke":
         from varsity.smoke import run_smoke
 
-        return await run_smoke(
-            env, table_client=_table_client(env["VARSITY_SPEND_TABLE_URL"])
-        )
+        table_client = _table_client(env["VARSITY_SPEND_TABLE_URL"])
+        table_credential = getattr(table_client, "credential", None)
+        try:
+            return await run_smoke(env, table_client=table_client)
+        finally:
+            try:
+                await table_client.close()
+            finally:
+                if table_credential is not None:
+                    await table_credential.close()
     services = _build_services(env)
     try:
         if env.get("VARSITY_TASK_MODE") == "canary":

@@ -2,10 +2,10 @@
 
 The old crew's standout was real-time per-role/per-model attribution
 (``by_role`` / ``by_model`` in every spend ledger row). Varsity keeps
-that as an append-only event log distinct from the budget counters
-(FEATURE-MAP.md section 2.2: counters + append-only outcome rows,
-nothing inferred). Counters answer "may we spend?"; events answer
-"where did it go?" -- per admission, per role, per model.
+that as an append-only event log distinct from the budget counters,
+with attribution recorded explicitly rather than inferred. Counters
+answer "may we spend?"; events answer "where did it go?" -- per
+admission, per role, per model.
 
 Events are recorded by the gate's ``SpendLimits`` subclass after
 each response is accrued, so attribution covers exactly what the
@@ -13,7 +13,7 @@ gate counted, including failed-attempt responses a fallback
 rejected (billed, so recorded). Recording hooks
 ``wrap_model_request``, not the ``SpendRecordedEvent`` stream:
 an event listener forces streamed model requests, and streaming
-under budgets is exactly what the map says not to do silently.
+under budgets must not happen silently.
 
 shortcut: no dedup key on events -- the harness event carries no
 unique id, so durable-execution replay could double-record an

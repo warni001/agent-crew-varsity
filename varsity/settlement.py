@@ -1,9 +1,9 @@
 """Recoverable settlement: outcome row in, verified GitHub effects out.
 
-The invariant (FEATURE-MAP.md section 2.3): *attempt returned* is not
-*issue settled*. The outcome is journaled first, separately from
-settlement completion; each GitHub side effect (done-note comment,
-stall tag, close) is its own journal row, applied and then verified
+The invariant: *attempt returned* is not *issue settled*.
+The outcome is journaled first, separately from settlement
+completion; each GitHub side effect (done-note comment, stall tag,
+close) has its own journal row and is applied, then verified
 by reading live GitHub state. A crash after the outcome but before
 the close stays retryable; a lost response after posting does not
 duplicate the comment, because every effect checks live state --

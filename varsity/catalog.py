@@ -1,11 +1,11 @@
 """Price refresh from the Azure Retail Prices catalog (port).
 
-Ported from agent-crew ``crew/prices.py`` +
-``scripts/refresh-model-prices.py`` (FEATURE-MAP.md section 2.2:
-PORT unchanged; feeds the same JSON). Typed and Decimal here, and
-one deliberate hardening over the old script: a deployment in the
-table (or explicitly requested) with no catalog rate row fails
-loudly and nothing is written -- never silently keep a stale row.
+Ported from agent-crew's ``crew/prices.py`` and
+``scripts/refresh-model-prices.py``. The port feeds the same JSON,
+uses types and Decimal, and adds one deliberate hardening: if a
+deployment in the table (or explicitly requested) has no catalog
+rate row, the refresh fails loudly and writes nothing rather than
+silently keeping a stale row.
 The old script left Azure-OpenAI-service deployments (gpt-6-2-sol)
 untouched because this catalog filter is service 'Foundry Models';
 until that service's meter naming is verified live, a real refresh

@@ -1,6 +1,6 @@
 """GitHub App identity + typed GitHub client (Phase 2, wave 1).
 
-Attribution model unchanged from the old crew (FEATURE-MAP.md §2.4):
+Attribution model unchanged from the old crew:
 the crew acts as a GitHub App installation, not as a person and not
 with a PAT. The App private key (PEM) mints a short-lived RS256 JWT;
 the JWT mints an installation token (repo-scoped by the installation,
@@ -875,7 +875,7 @@ class GitHubClient:
 
         On GitHubTransientError the comment may already exist;
         settlement reconciles by reading comments, never by reposting
-        blind (FEATURE-MAP.md §2.3).
+        blind.
         """
         _split_repo(repo)
         response = await self._request(

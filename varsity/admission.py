@@ -630,11 +630,10 @@ class ReceiverService:
                     return admission.status.value
                 if self._starting_is_fresh(admission):
                     return "starting"
-        # Spend/deadline gate before ARM start (issue #8,
-        # FEATURE-MAP diagram: deadline, $190 total, one task at
-        # a time). Deadline/total-stop blocked is terminal for
-        # this admission, same as a fence refusal. A temporary
-        # accounting block (unresolved flag standing during a
+        # Spend/deadline gate before ARM start (issue #8): deadline,
+        # $190 total, one task at a time. A deadline or total-stop
+        # block is terminal for this admission, same as a fence refusal.
+        # A temporary accounting block (unresolved flag standing during a
         # healthy model request, issue #78) is NOT a refusal:
         # leave the admission pending for reconcile, never start
         # unchecked and never terminally refuse unrelated work.

@@ -1,4 +1,4 @@
-"""Spike #3 evidence (FEATURE-MAP.md section 5): builder isolation.
+"""Spike #3 evidence: builder isolation.
 
 The first three tests assert that the leak EXISTS under
 Coder/LocalWorkspace in-process execution. They are the spike's

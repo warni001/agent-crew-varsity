@@ -2,14 +2,14 @@
 
 $3.00 per admission (shared across roles), total stop line,
 count-only per-role counters, cutoff. Stop lines, not hard
-maxima: the crossing call completes (owner decision, FEATURE-MAP.md
-section 3). A store write that ultimately fails blocks later
-admissions until reconciled -- never silent undercount. Missing
-usage on a deployment with a price row does not: the spend already
-happened and the rates are known, so the gate charges a conservative
-estimate (request-sized input bound, estimate output bound), labels the
-ledger row estimated, and keeps the work (owner decision, Dec 20,
-2026). Unknown deployment still fails loud and blocks.
+maxima: the crossing call completes (owner decision). A store write
+that ultimately fails blocks later admissions until reconciled --
+never silent undercount. Missing usage on a deployment with a price
+row does not: the spend already happened and the rates are known,
+so the gate charges a conservative estimate (request-sized input
+bound, estimate output bound), labels the ledger row estimated,
+and keeps the work (owner decision, Dec 20, 2026). Unknown
+deployment still fails loud and blocks.
 
 The block is durable (issue #4): before a billable model request
 is issued, the gate creates the unresolved-request flag in the
@@ -224,9 +224,8 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
 
     Hooks wrap_model_request rather than the SpendRecordedEvent
     stream: an event listener forces streamed model requests, and
-    streaming under budgets must not happen silently (FEATURE-MAP
-    section 2.2). Records the committed response and any billed
-    failed attempts it carries.
+    streaming under budgets must not happen silently. Records the
+    committed response and any billed failed attempts it carries.
     """
 
     record: Callable[

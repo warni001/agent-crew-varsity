@@ -1463,11 +1463,10 @@ class Pipeline:
 
         The reviewer LLM's verdict is not this approval (issue
         #10): crew PRs are App-authored and approved by a write
-        collaborator (muse-code-agent, FEATURE-MAP.md approval
-        model). Latest decisive review per account decides;
-        COMMENTED/PENDING reviews decide nothing. An approval on
-        another head, by the PR author, or by an account without
-        write permission at ship time does not count, and a write
+        collaborator (muse-code-agent). Only the latest decisive review
+        per account counts; COMMENTED/PENDING reviews do not. An approval
+        on another head, by the PR author, or by an account without write
+        permission at ship time does not count, and a write
         collaborator's outstanding changes-requested blocks even
         alongside someone else's approval.
         """

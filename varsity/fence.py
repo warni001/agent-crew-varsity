@@ -40,9 +40,9 @@ the honest terminal state for it, reported loudly, never folded into
 "cancelled". What the fence guarantees is that the window is only
 that race -- kill intent is durable the moment it is recorded,
 disarm does not depend on the dying job, and the outcome is always
-verified and classified. If that residual race is unacceptable, the
-consequence per FEATURE-MAP.md is that unattended auto-merge stays
-disabled; branch protection alone is not the fallback.
+verified and classified. If that residual race is unacceptable,
+unattended auto-merge stays disabled; branch protection alone is
+not the fallback.
 
 Persistence shape: one row per admission in Azure Table storage
 (PartitionKey ``fence``, RowKey = admission id), ETag compare-and-swap

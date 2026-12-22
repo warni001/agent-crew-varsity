@@ -2,8 +2,8 @@
 
 $3.00 per admission (shared across roles), total stop line,
 count-only per-role counters, cutoff. Stop lines, not hard
-maxima: the crossing call completes (owner decision, FEATURE-MAP.md
-section 3). A store write that ultimately fails blocks later
+maxima: the crossing call completes (owner decision). A store write
+that ultimately fails blocks later
 admissions until reconciled -- never silent undercount. Missing
 usage on a deployment with a price row does not: the spend already
 happened and the rates are known, so the gate charges a conservative
@@ -224,8 +224,8 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
 
     Hooks wrap_model_request rather than the SpendRecordedEvent
     stream: an event listener forces streamed model requests, and
-    streaming under budgets must not happen silently (FEATURE-MAP
-    section 2.2). Records the committed response and any billed
+    streaming under budgets must not happen silently. Records the committed
+    response and any billed
     failed attempts it carries.
     """
 

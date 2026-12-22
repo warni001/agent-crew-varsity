@@ -3,7 +3,7 @@
 Phase 0 uses the harness in-memory store. Phase 1's Azure Table store
 is written here but not deployed or live-tested; owner runs deploy.sh.
 
-Table design (FEATURE-MAP.md section 3): one table, one PartitionKey
+Table design: one table, one PartitionKey
 for counters + dedup markers, so one Entity Group Transaction applies
 a response atomically. Counters are integer billionths of a dollar.
 No native TTL: expires_at + opportunistic sweep; total-window

@@ -1,4 +1,4 @@
-"""Phase 0 offline contract tests (FEATURE-MAP.md section 5).
+"""Phase 0 offline contract tests.
 
 Fake model + fake/in-memory spend store. Zero live calls, zero spend.
 """

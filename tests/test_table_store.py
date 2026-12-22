@@ -1,6 +1,6 @@
 """Azure Table spend store against a faithful fake client (no Azure calls).
 
-Spike #4 (FEATURE-MAP.md section 5): ETag retry behavior with
+Spike #4: ETag retry behavior with
 admission/role/total counters in one partition, replay dedup,
 concurrent admissions, ambiguous write failure.
 

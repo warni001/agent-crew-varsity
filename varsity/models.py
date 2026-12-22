@@ -1,7 +1,7 @@
 """Typed identities and pipeline contracts.
 
-Only data later code acts on is typed (FEATURE-MAP.md section
-2.1.1).  Judgement stays prose: a plan's approach, a builder's
+Only data later code acts on is typed. Judgement stays prose: a
+plan's approach, a builder's
 summary, and review findings are read by humans/models, not parsed
 for control flow.  The exceptions are deliberate and narrow:
 planned paths (staging/protected-path boundary), acceptance

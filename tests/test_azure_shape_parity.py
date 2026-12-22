@@ -230,27 +230,42 @@ def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
     shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
     assert re.findall(
-        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE_MODEL)'",
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
         declared_env,
-    ) == ["VARSITY_BUILDER_MODEL", "VARSITY_REVIEWER_MODEL", "VARSITY_JUDGE_MODEL"]
+    ) == [
+        "VARSITY_BUILDER_MODEL",
+        "VARSITY_REVIEWER_MODEL",
+        "VARSITY_JUDGE_MODEL",
+        "VARSITY_JUDGE_REASONING_EFFORT",
+    ]
     assert re.search(
         r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeModel", task_env
+    ) is not None
+    assert re.search(
+        r"name: 'VARSITY_JUDGE_REASONING_EFFORT',?\s+value: judgeReasoningEffort",
+        task_env,
     ) is not None
     judge_setting = re.search(
         r"^param judgeModel string = '([^']+)'$", bicep, re.MULTILINE
     )
     assert judge_setting is not None
+    judge_effort_setting = re.search(
+        r"^param judgeReasoningEffort string = '([^']+)'$", bicep, re.MULTILINE
+    )
+    assert judge_effort_setting is not None
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
     literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
+    literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
         Role.PLANNER: "gpt-6.2-sol",
         Role.BUILDER: "gpt-6-luna",
         Role.REVIEWER: "gpt-6-luna",
-        Role.AUDITOR: "gpt-6.2-sol",
+        Role.AUDITOR: "gpt-6-luna",
     }
-    # Effort defaults: max every role; the dollar gate bounds cost.
-    assert config.judge.deployment == "gpt-6.2-sol"
+    # Effort defaults: max pipeline roles, medium trajectory judge.
+    assert config.judge.deployment == "gpt-6.3-astra"
+    assert config.judge.reasoning_effort == "medium"
     expected_effort = {
         Role.PLANNER: "max",
         Role.BUILDER: "max",

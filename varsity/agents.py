@@ -59,7 +59,8 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 _EFFORTS: frozenset[str] = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
-JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.2-sol"
+JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.3-astra"
+JUDGE_DEFAULT_EFFORT: ReasoningEffort = "medium"
 
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 PONYTAIL_REVIEW_PATH = (
@@ -72,22 +73,22 @@ _LOG = logging.getLogger(__name__)
 # omitting usage_limits would silently restore the core default
 # request_limit=50.
 NO_USAGE_LIMITS = UsageLimits(request_limit=None)
-# Max effort every role: the dollar gate bounds the cost of thinking
-# harder, and a weaker plan or prescription wastes the builder spend
-# downstream of it.
+# Max effort every pipeline role: the dollar gate bounds the cost of
+# thinking harder, and a weaker plan or prescription wastes builder
+# spend downstream of it. The trajectory judge has its own effort.
 ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.BUILDER: "max",
     Role.PLANNER: "max",
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
-# Builder on Luna (owner, Dec 22, 2026): Sol builder spend dominated
-# crew cost; planner/auditor stay Sol, reviewer remains Luna.
+# Builder/reviewer use Luna; issue #143 moves the auditor to Luna too.
+# Planner remains on Sol.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
     Role.BUILDER: "gpt-6-luna",
     Role.PLANNER: "gpt-6.2-sol",
     Role.REVIEWER: "gpt-6-luna",
-    Role.AUDITOR: "gpt-6.2-sol",
+    Role.AUDITOR: "gpt-6-luna",
 }
 
 HEADLESS_TEXT = (
@@ -190,8 +191,11 @@ class AgentConfig:
     planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
     builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
-    judge: RoleModelConfig = RoleModelConfig(deployment=JUDGE_DEFAULT_DEPLOYMENT)
+    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
+    judge: RoleModelConfig = RoleModelConfig(
+        deployment=JUDGE_DEFAULT_DEPLOYMENT,
+        reasoning_effort=JUDGE_DEFAULT_EFFORT,
+    )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentConfig":
@@ -224,6 +228,14 @@ class AgentConfig:
         ).strip()
         if not judge_deployment:
             raise ValueError("VARSITY_JUDGE_MODEL must not be blank")
+        judge_effort = values.get(
+            "VARSITY_JUDGE_REASONING_EFFORT", JUDGE_DEFAULT_EFFORT
+        ).strip().lower()
+        if judge_effort not in _EFFORTS:
+            raise ValueError(
+                "VARSITY_JUDGE_REASONING_EFFORT must be one of "
+                f"{sorted(_EFFORTS)}"
+            )
 
         return cls(
             foundry_endpoint=endpoint,
@@ -231,7 +243,10 @@ class AgentConfig:
             builder=role_config(Role.BUILDER),
             reviewer=role_config(Role.REVIEWER),
             auditor=role_config(Role.AUDITOR),
-            judge=RoleModelConfig(deployment=judge_deployment),
+            judge=RoleModelConfig(
+                deployment=judge_deployment,
+                reasoning_effort=cast(ReasoningEffort, judge_effort),
+            ),
         )
 
     def for_role(self, role: Role) -> RoleModelConfig:
@@ -312,8 +327,8 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
 # Trajectory judge cadence/window: Harness defaults, owner-approved
 # for merge review (Dec 20, 2026). No output cap (owner, Dec 21):
 # reasoning tokens count against max_tokens; a 1,024 cap killed a
-# builder run. The judge defaults to Sol and actual usage is charged
-# after each evaluation at the configured deployment's rates.
+# builder run. The judge defaults to Astra at medium effort; actual
+# usage is charged at its configured deployment's rates.
 JUDGE_EVERY = 10
 JUDGE_WINDOW = 20_000
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
@@ -390,6 +405,7 @@ def build_builder_agent(
     settings: OpenAIResponsesModelSettings | None = None,
     judge_model: Model | None = None,
     judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
+    judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
@@ -415,6 +431,9 @@ def build_builder_agent(
                     agent=Agent(
                         judge_model,
                         instructions=JUDGE_INSTRUCTIONS,
+                        model_settings=OpenAIResponsesModelSettings(
+                            openai_reasoning_effort=judge_reasoning_effort
+                        ),
                         retries=0,
                     ),
                     every=JUDGE_EVERY,
@@ -592,6 +611,7 @@ def build_role_agents(
             settings=settings(Role.BUILDER),
             judge_model=judge_model,
             judge_deployment=config.judge.deployment,
+            judge_reasoning_effort=config.judge.reasoning_effort,
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

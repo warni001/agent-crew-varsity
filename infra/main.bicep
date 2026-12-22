@@ -116,7 +116,10 @@ param deployAstra bool = true
 param deployLuna bool = true
 
 @description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
-param judgeModel string = 'gpt-6.2-sol'
+param judgeModel string = 'gpt-6.3-astra'
+
+@description('Reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job.')
+param judgeReasoningEffort string = 'medium'
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6.2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
 param solCapacity int = 500
@@ -756,6 +759,10 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               value: judgeModel
             }
             {
+              name: 'VARSITY_JUDGE_REASONING_EFFORT'
+              value: judgeReasoningEffort
+            }
+            {
               name: 'AZURE_CLIENT_ID'
               value: taskIdentity.properties.clientId
             }
@@ -1076,6 +1083,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_BUILDER_MODEL', value: 'gpt-6-luna' }
             { name: 'VARSITY_REVIEWER_MODEL', value: 'gpt-6-luna' }
             { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
+            { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
             { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }

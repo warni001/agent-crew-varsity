@@ -17,6 +17,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
     JUDGE_DEFAULT_DEPLOYMENT,
+    JUDGE_DEFAULT_EFFORT,
     ROLE_DEFAULT_EFFORT,
     NO_USAGE_LIMITS,
     AgentConfig,
@@ -85,12 +86,24 @@ def test_default_efforts() -> None:
     assert config.builder.reasoning_effort == "max"
     assert config.reviewer.reasoning_effort == "max"
     assert ROLE_DEFAULT_EFFORT[Role.REVIEWER] == "max"
-    # Builder and reviewer default to Luna; planner/auditor stay Sol.
+    assert ROLE_DEFAULT_EFFORT[Role.AUDITOR] == "max"
+    # Planner stays on Sol; builder, reviewer, and auditor use Luna.
     assert config.builder.deployment == "gpt-6-luna"
     assert config.reviewer.deployment == "gpt-6-luna"
     assert config.planner.deployment == "gpt-6.2-sol"
-    assert config.auditor.deployment == "gpt-6.2-sol"
+    assert config.auditor.deployment == "gpt-6-luna"
     assert AgentConfig(foundry_endpoint="https://x").builder.deployment == "gpt-6-luna"
+    assert AgentConfig(foundry_endpoint="https://x").auditor.deployment == "gpt-6-luna"
+
+    auditor_override = AgentConfig.from_env(
+        {
+            "FOUNDRY_ENDPOINT": "https://x.openai.azure.com",
+            "VARSITY_AUDITOR_MODEL": "gpt-6.3-astra",
+            "VARSITY_AUDITOR_REASONING_EFFORT": "high",
+        }
+    )
+    assert auditor_override.auditor.deployment == "gpt-6.3-astra"
+    assert auditor_override.auditor.reasoning_effort == "high"
 
 
 def test_judge_deployment_is_independent_of_reviewer() -> None:
@@ -99,29 +112,39 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
         "VARSITY_REVIEWER_MODEL": "gpt-6-luna",
     }
     default = AgentConfig.from_env(env)
-    assert default.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.2-sol"
+    assert default.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.3-astra"
+    assert default.judge.reasoning_effort == JUDGE_DEFAULT_EFFORT == "medium"
 
     override = AgentConfig.from_env(
-        {**env, "VARSITY_JUDGE_MODEL": "gpt-6.3-astra"}
+        {
+            **env,
+            "VARSITY_JUDGE_MODEL": "gpt-6.2-sol",
+            "VARSITY_JUDGE_REASONING_EFFORT": "HIGH",
+        }
     )
-    assert override.judge.deployment == "gpt-6.3-astra"
+    assert override.judge.deployment == "gpt-6.2-sol"
+    assert override.judge.reasoning_effort == "high"
     assert override.reviewer.deployment == default.reviewer.deployment == "gpt-6-luna"
 
     reviewer_override = AgentConfig.from_env(
         {**env, "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"}
     )
     assert reviewer_override.judge.deployment == default.judge.deployment
+    assert reviewer_override.judge.reasoning_effort == default.judge.reasoning_effort
     assert reviewer_override.reviewer.deployment == "gpt-6.2-sol"
     assert reviewer_override.builder.deployment == "gpt-6-luna"
-    assert reviewer_override.planner.deployment == reviewer_override.auditor.deployment == "gpt-6.2-sol"
+    assert reviewer_override.planner.deployment == "gpt-6.2-sol"
+    assert reviewer_override.auditor.deployment == "gpt-6-luna"
     with pytest.raises(ValueError, match="VARSITY_JUDGE_MODEL must not be blank"):
         AgentConfig.from_env({**env, "VARSITY_JUDGE_MODEL": " "})
+    with pytest.raises(ValueError, match="VARSITY_JUDGE_REASONING_EFFORT"):
+        AgentConfig.from_env({**env, "VARSITY_JUDGE_REASONING_EFFORT": " "})
 
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
-    for config, deployment, reviewer_deployment in (
-        (default, JUDGE_DEFAULT_DEPLOYMENT, "gpt-6-luna"),
-        (override, "gpt-6.3-astra", "gpt-6-luna"),
-        (reviewer_override, JUDGE_DEFAULT_DEPLOYMENT, "gpt-6.2-sol"),
+    for config, deployment, effort, reviewer_deployment in (
+        (default, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6-luna"),
+        (override, "gpt-6.2-sol", "high", "gpt-6-luna"),
+        (reviewer_override, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6.2-sol"),
     ):
         agents = build_role_agents(gate, config)
         root: Any = agents.builder.root_capability
@@ -133,6 +156,8 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
         judge_model = judge._judge.model
         reviewer_model = agents.reviewer.model
         assert judge.deployment == deployment
+        judge_settings: Any = judge._judge.model_settings
+        assert judge_settings["openai_reasoning_effort"] == effort
         assert isinstance(judge_model, OpenAIResponsesModel)
         assert judge_model.model_name == deployment
         assert isinstance(reviewer_model, OpenAIResponsesModel)

@@ -1,7 +1,7 @@
 """Price table port: deployment rates from model_prices.json.
 
 Exact pricing fails closed: unknown deployment or missing usage
-raises, never $0 (FEATURE-MAP.md section 3). The gate's escape for
+raises, never $0. The gate's escape for
 missing usage on a deployment WITH a price row is estimate_usage:
 the spend already happened and the rates are known, so charge a
 conservative bound and keep the work (owner decision, Dec 20, 2026)

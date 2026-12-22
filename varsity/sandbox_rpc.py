@@ -3,8 +3,8 @@
 Transport is a blob mailbox (see varsity/sandbox.py for why): the
 pipeline overwrites a request blob, the worker overwrites a response
 blob, ids correlate. Every payload crossing that boundary is one of
-these models -- external payloads parsed into models at the boundary
-(FEATURE-MAP.md section 2.6), never ad-hoc dicts either side trusts.
+these models -- external payloads parsed into models at the
+boundary, never ad-hoc dicts either side trusts.
 
 Paths are virtual absolute POSIX paths under ``VIRTUAL_ROOT``; the
 worker maps them onto its real checkout directory and refuses

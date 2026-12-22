@@ -1,4 +1,4 @@
-"""Builder isolation boundary (FEATURE-MAP.md section 5, spike #3).
+"""Builder isolation boundary (spike #3).
 
 Spike verdict: FAIL for in-process execution. ``Coder`` +
 ``LocalWorkspace`` runs shell commands as plain subprocesses of the

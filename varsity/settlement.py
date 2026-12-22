@@ -1,6 +1,6 @@
 """Recoverable settlement: outcome row in, verified GitHub effects out.
 
-The invariant (FEATURE-MAP.md section 2.3): *attempt returned* is not
+The invariant: *attempt returned* is not
 *issue settled*. The outcome is journaled first, separately from
 settlement completion; each GitHub side effect (done-note comment,
 stall tag, close) is its own journal row, applied and then verified

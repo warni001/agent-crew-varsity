@@ -6,7 +6,7 @@ and the issue pointer can commit in one Entity Group Transaction.
 That atomicity is the dedup mechanism: a delivery is recorded exactly
 once, an issue has exactly one current admission, and an outcome row
 is written once. GitHub side effects are journaled as separate effect
-rows and reconciled independently (FEATURE-MAP.md section 2.3) --
+rows and reconciled independently --
 an outcome row cannot atomically commit with a comment or a close,
 so settlement state is recoverable by construction, never inferred.
 

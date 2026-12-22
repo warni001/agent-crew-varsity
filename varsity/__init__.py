@@ -1,4 +1,4 @@
-"""agent-crew-varsity: cost gate first, pipeline later (FEATURE-MAP.md)."""
+"""agent-crew-varsity: cost gate first, pipeline later."""
 
 from varsity.catalog import CatalogError, refresh_file, refresh_table
 from varsity.fence import (

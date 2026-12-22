@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
@@ -19,9 +20,12 @@ from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 
 from varsity.agents import (
     JUDGE_DEFAULT_DEPLOYMENT,
+    JUDGE_DEFAULT_EFFORT,
     JUDGE_EVERY,
     JUDGE_WINDOW,
+    AgentConfig,
     build_builder_agent,
+    build_role_agents,
 )
 from varsity.gate import SpendGate
 from varsity.ledger import SpendEvent
@@ -56,6 +60,48 @@ def test_canary_builder_has_deterministic_three_and_no_judge() -> None:
     assert not any("TrajectoryJudge" in name for name in names)
 
 
+@pytest.mark.parametrize(
+    ("effort_override", "expected_effort"),
+    [(None, JUDGE_DEFAULT_EFFORT), ("high", "high")],
+)
+async def test_judge_reasoning_effort_reaches_model_request(
+    effort_override: str | None, expected_effort: str
+) -> None:
+    request_efforts: list[Any] = []
+
+    async def respond(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        assert info.model_settings is not None
+        request_efforts.append(info.model_settings.get("openai_reasoning_effort"))
+        return ModelResponse(parts=[TextPart("ok")])
+
+    env = {"FOUNDRY_ENDPOINT": "https://example.invalid"}
+    if effort_override is not None:
+        env["VARSITY_JUDGE_REASONING_EFFORT"] = effort_override
+    config = AgentConfig.from_env(env)
+    model = FunctionModel(respond)
+    models: dict[Role, Model] = {
+        role: model
+        for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
+    }
+    agents = build_role_agents(
+        SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        config,
+        models=models,
+    )
+    root: Any = agents.builder.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+
+    await judge._judge.run("prompt")
+
+    assert request_efforts == [expected_effort]
+
+
 def test_gated_builder_has_charged_judge() -> None:
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
     agent = build_builder_agent(
@@ -80,8 +126,8 @@ async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
     deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
     usage = RequestUsage(input_tokens=20_000, output_tokens=500)
     charged = await gate.charge_actual(deps, JUDGE_DEFAULT_DEPLOYMENT, usage)
-    # Sol actuals: 20k @ $2/M + 500 @ $10/M.
-    expected = Decimal("0.045")
+    # Astra actuals: 20k @ $8/M + 500 @ $40/M.
+    expected = Decimal("0.18")
     assert charged == expected
     totals = await store.get_many(
         ["task|total|issue-9|total", "total|total|*|total", "role|total|builder|total"]
@@ -134,11 +180,11 @@ def test_estimate_formula_worked_examples() -> None:
     assert table.estimate_usage(
         "gpt-6.2-sol", None, input_bound=100_000, output_bound=32_768
     ) == Decimal("0.57768")
-    # Astra planner, 20k input bound: 20k @ $10/M cache-write
+    # Default Astra judge, 20k input bound: 20k @ $10/M cache-write
     # (higher than $8/M uncached) + 16384 @ $40/M.
     # Well under the $3 task cap a flat 200k bound would blow.
     assert table.estimate_usage(
-        "gpt-6.3-astra", None, input_bound=20_000, output_bound=16_384
+        JUDGE_DEFAULT_DEPLOYMENT, None, input_bound=20_000, output_bound=16_384
     ) == Decimal("0.85536")
 
 

@@ -220,7 +220,7 @@ def test_luna_deployment_is_serialized_after_astra() -> None:
 
 
 @pytest.mark.parametrize("task", ["taskApp", "taskJob"])
-def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
+def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
     bicep = _BICEP.read_text()
     block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
     depends_on = re.search(r"^  dependsOn: \[([^\]]+)\]", block, re.MULTILINE)
@@ -232,12 +232,12 @@ def test_deployed_task_uses_luna_only_for_reviewer(task: str) -> None:
     assert re.findall(
         r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT))'",
         declared_env,
-    ) == ["VARSITY_REVIEWER_MODEL"]
+    ) == ["VARSITY_BUILDER_MODEL", "VARSITY_REVIEWER_MODEL"]
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
         Role.PLANNER: "gpt-6.2-sol",
-        Role.BUILDER: "gpt-6.2-sol",
+        Role.BUILDER: "gpt-6-luna",
         Role.REVIEWER: "gpt-6-luna",
         Role.AUDITOR: "gpt-6.2-sol",
     }

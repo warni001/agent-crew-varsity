@@ -112,7 +112,7 @@ param deploySol bool = true
 @description('Set false to skip the gpt-6.3-astra deployment only. deployModels still gates all models.')
 param deployAstra bool = true
 
-@description('Set false to skip the gpt-6-luna deployment only. The task reviewer still targets Luna.')
+@description('Set false to skip the gpt-6-luna deployment only. The task builder and reviewer still target Luna.')
 param deployLuna bool = true
 
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6.2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
@@ -741,6 +741,10 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'sessionsigning'
             }
             {
+              name: 'VARSITY_BUILDER_MODEL'
+              value: 'gpt-6-luna'
+            }
+            {
               name: 'VARSITY_REVIEWER_MODEL'
               value: 'gpt-6-luna'
             }
@@ -1062,6 +1066,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
+            { name: 'VARSITY_BUILDER_MODEL', value: 'gpt-6-luna' }
             { name: 'VARSITY_REVIEWER_MODEL', value: 'gpt-6-luna' }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }

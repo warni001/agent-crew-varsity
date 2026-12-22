@@ -80,6 +80,14 @@ ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
+# Builder on Luna (owner, Dec 22, 2026): Sol builder spend dominated
+# crew cost; planner/auditor stay Sol, reviewer is pinned Luna in bicep.
+ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
+    Role.BUILDER: "gpt-6-luna",
+    Role.PLANNER: "gpt-6.2-sol",
+    Role.REVIEWER: "gpt-6.2-sol",
+    Role.AUDITOR: "gpt-6.2-sol",
+}
 
 HEADLESS_TEXT = (
     "Headless run: nobody can answer questions. Read what the task needs; "
@@ -179,7 +187,7 @@ class RoleModelConfig:
 class AgentConfig:
     foundry_endpoint: str
     planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
-    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
     auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
 
@@ -192,7 +200,9 @@ class AgentConfig:
 
         def role_config(role: Role) -> RoleModelConfig:
             prefix = f"VARSITY_{role.value.upper()}"
-            deployment = values.get(f"{prefix}_MODEL", "gpt-6.2-sol").strip()
+            deployment = values.get(
+                f"{prefix}_MODEL", ROLE_DEFAULT_DEPLOYMENT[role]
+            ).strip()
             effort = values.get(
                 f"{prefix}_REASONING_EFFORT", ROLE_DEFAULT_EFFORT[role]
             ).strip().lower()

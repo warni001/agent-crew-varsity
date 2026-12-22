@@ -81,6 +81,12 @@ def test_default_efforts() -> None:
     assert config.builder.reasoning_effort == "max"
     assert config.reviewer.reasoning_effort == "max"
     assert ROLE_DEFAULT_EFFORT[Role.REVIEWER] == "max"
+    # Builder defaults to Luna; planner/auditor Sol (reviewer pinned
+    # Luna in bicep, Sol in code default).
+    assert config.builder.deployment == "gpt-6-luna"
+    assert config.planner.deployment == "gpt-6.2-sol"
+    assert config.auditor.deployment == "gpt-6.2-sol"
+    assert AgentConfig(foundry_endpoint="https://x").builder.deployment == "gpt-6-luna"
 
 
 def test_read_file_key_includes_range() -> None:

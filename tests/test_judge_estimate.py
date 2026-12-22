@@ -18,6 +18,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 
 from varsity.agents import (
+    JUDGE_DEFAULT_DEPLOYMENT,
     JUDGE_EVERY,
     JUDGE_WINDOW,
     build_builder_agent,
@@ -62,6 +63,13 @@ def test_gated_builder_has_charged_judge() -> None:
     )
     names = _capability_names(agent)
     assert "_ChargedTrajectoryJudge" in names
+    root: Any = agent.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+    assert judge.deployment == JUDGE_DEFAULT_DEPLOYMENT
     assert JUDGE_EVERY == 10
     assert JUDGE_WINDOW == 20_000
 
@@ -71,9 +79,9 @@ async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
     gate = SpendGate(store, PriceTable.load_default())
     deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
     usage = RequestUsage(input_tokens=20_000, output_tokens=500)
-    charged = await gate.charge_actual(deps, "gpt-6-luna", usage)
-    # Luna actuals: 20k @ $0.1/M + 500 @ $0.5/M.
-    expected = Decimal("0.00225")
+    charged = await gate.charge_actual(deps, JUDGE_DEFAULT_DEPLOYMENT, usage)
+    # Sol actuals: 20k @ $2/M + 500 @ $10/M.
+    expected = Decimal("0.045")
     assert charged == expected
     totals = await store.get_many(
         ["task|total|issue-9|total", "total|total|*|total", "role|total|builder|total"]
@@ -85,7 +93,7 @@ async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
     assert len(events) == 1
     assert events[0].estimated is False
     assert events[0].usd == expected
-    assert events[0].model == "gpt-6-luna"
+    assert events[0].model == JUDGE_DEFAULT_DEPLOYMENT
     assert events[0].input_tokens == 20_000
     assert events[0].output_tokens == 500
 

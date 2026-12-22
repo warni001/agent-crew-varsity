@@ -115,6 +115,9 @@ param deployAstra bool = true
 @description('Set false to skip the gpt-6-luna deployment only. The task builder and reviewer still target Luna.')
 param deployLuna bool = true
 
+@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
+param judgeModel string = 'gpt-6.2-sol'
+
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6.2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
 param solCapacity int = 500
 
@@ -749,6 +752,10 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               value: 'gpt-6-luna'
             }
             {
+              name: 'VARSITY_JUDGE_MODEL'
+              value: judgeModel
+            }
+            {
               name: 'AZURE_CLIENT_ID'
               value: taskIdentity.properties.clientId
             }
@@ -1068,6 +1075,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
             { name: 'VARSITY_BUILDER_MODEL', value: 'gpt-6-luna' }
             { name: 'VARSITY_REVIEWER_MODEL', value: 'gpt-6-luna' }
+            { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
             { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }

@@ -230,10 +230,18 @@ def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
     shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
     assert re.findall(
-        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT))'",
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE_MODEL)'",
         declared_env,
-    ) == ["VARSITY_BUILDER_MODEL", "VARSITY_REVIEWER_MODEL"]
+    ) == ["VARSITY_BUILDER_MODEL", "VARSITY_REVIEWER_MODEL", "VARSITY_JUDGE_MODEL"]
+    assert re.search(
+        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeModel", task_env
+    ) is not None
+    judge_setting = re.search(
+        r"^param judgeModel string = '([^']+)'$", bicep, re.MULTILINE
+    )
+    assert judge_setting is not None
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
+    literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
         Role.PLANNER: "gpt-6.2-sol",
@@ -242,6 +250,7 @@ def test_deployed_task_uses_luna_for_builder_and_reviewer(task: str) -> None:
         Role.AUDITOR: "gpt-6.2-sol",
     }
     # Effort defaults: max every role; the dollar gate bounds cost.
+    assert config.judge.deployment == "gpt-6.2-sol"
     expected_effort = {
         Role.PLANNER: "max",
         Role.BUILDER: "max",

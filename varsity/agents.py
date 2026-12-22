@@ -59,6 +59,7 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 _EFFORTS: frozenset[str] = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
+JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.2-sol"
 
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 PONYTAIL_REVIEW_PATH = (
@@ -81,11 +82,11 @@ ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.AUDITOR: "max",
 }
 # Builder on Luna (owner, Dec 22, 2026): Sol builder spend dominated
-# crew cost; planner/auditor stay Sol, reviewer is pinned Luna in bicep.
+# crew cost; planner/auditor stay Sol, reviewer remains Luna.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
     Role.BUILDER: "gpt-6-luna",
     Role.PLANNER: "gpt-6.2-sol",
-    Role.REVIEWER: "gpt-6.2-sol",
+    Role.REVIEWER: "gpt-6-luna",
     Role.AUDITOR: "gpt-6.2-sol",
 }
 
@@ -188,8 +189,9 @@ class AgentConfig:
     foundry_endpoint: str
     planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
     builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    judge: RoleModelConfig = RoleModelConfig(deployment=JUDGE_DEFAULT_DEPLOYMENT)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentConfig":
@@ -217,12 +219,19 @@ class AgentConfig:
                 reasoning_effort=cast(ReasoningEffort, effort),
             )
 
+        judge_deployment = values.get(
+            "VARSITY_JUDGE_MODEL", JUDGE_DEFAULT_DEPLOYMENT
+        ).strip()
+        if not judge_deployment:
+            raise ValueError("VARSITY_JUDGE_MODEL must not be blank")
+
         return cls(
             foundry_endpoint=endpoint,
             planner=role_config(Role.PLANNER),
             builder=role_config(Role.BUILDER),
             reviewer=role_config(Role.REVIEWER),
             auditor=role_config(Role.AUDITOR),
+            judge=RoleModelConfig(deployment=judge_deployment),
         )
 
     def for_role(self, role: Role) -> RoleModelConfig:
@@ -302,9 +311,9 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
 
 # Trajectory judge cadence/window: Harness defaults, owner-approved
 # for merge review (Dec 20, 2026). No output cap (owner, Dec 21):
-# Luna is near-free and reasoning tokens count against max_tokens;
-# a 1,024 cap killed a builder run. Actual usage is charged after
-# each evaluation at real Luna rates.
+# reasoning tokens count against max_tokens; a 1,024 cap killed a
+# builder run. The judge defaults to Sol and actual usage is charged
+# after each evaluation at the configured deployment's rates.
 JUDGE_EVERY = 10
 JUDGE_WINDOW = 20_000
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
@@ -380,7 +389,7 @@ def build_builder_agent(
     gate: SpendGate | None = None,
     settings: OpenAIResponsesModelSettings | None = None,
     judge_model: Model | None = None,
-    judge_deployment: str = "gpt-6-luna",
+    judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
@@ -550,6 +559,21 @@ def build_role_agents(
             openai_truncation="disabled",
         )
 
+    judge_model: Model | None = None
+    if gate is not None:
+        reviewer_model = resolved[Role.REVIEWER]
+        if isinstance(reviewer_model, OpenAIResponsesModel):
+            # Reuse the reviewer's authenticated client but bind the
+            # judge to its independent deployment.
+            provider = reviewer_model.provider
+            assert provider is not None
+            judge_model = OpenAIResponsesModel(
+                config.judge.deployment, provider=provider
+            )
+        else:
+            # Explicit test models have no Azure deployment routing.
+            judge_model = reviewer_model
+
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
     return RoleAgents(
         planner=Agent(
@@ -566,8 +590,8 @@ def build_role_agents(
             resolved[Role.BUILDER],
             gate=gate,
             settings=settings(Role.BUILDER),
-            judge_model=resolved[Role.REVIEWER] if gate is not None else None,
-            judge_deployment=config.for_role(Role.REVIEWER).deployment,
+            judge_model=judge_model,
+            judge_deployment=config.judge.deployment,
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

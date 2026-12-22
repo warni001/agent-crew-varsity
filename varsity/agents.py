@@ -82,11 +82,11 @@ ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
-# Builder/reviewer use Luna; issue #143 moves the auditor to Luna too.
-# Planner remains on Sol.
+# All pipeline roles default to Luna; the trajectory judge has its own
+# Astra default.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
     Role.BUILDER: "gpt-6-luna",
-    Role.PLANNER: "gpt-6.2-sol",
+    Role.PLANNER: "gpt-6-luna",
     Role.REVIEWER: "gpt-6-luna",
     Role.AUDITOR: "gpt-6-luna",
 }
@@ -188,7 +188,7 @@ class RoleModelConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     foundry_endpoint: str
-    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6.2-sol")
+    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")

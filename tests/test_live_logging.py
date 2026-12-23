@@ -2,9 +2,16 @@
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.messages import (
+    ModelResponse,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 
 from varsity.agents import _LogNarration
 from varsity.logsetup import configure_logging
@@ -75,7 +82,7 @@ def test_worker_op_line(
     assert "sig=" not in caplog.text
 
 
-async def test_narration_logs_text_parts_by_role_and_ignores_other_parts(
+async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     capability = _LogNarration(Role.PLANNER)
@@ -86,12 +93,15 @@ async def test_narration_logs_text_parts_by_role_and_ignores_other_parts(
             response=ModelResponse(
                 parts=[
                     TextPart("I will inspect the target"),
-                    ThinkingPart("Reasoning is not narration"),
+                    ThinkingPart("I should inspect the target"),
+                    ThinkingPart(""),
+                    ToolCallPart(tool_name="read_file", args={"path": "x.py"}),
                 ]
             ),
         )
     assert [record.getMessage() for record in caplog.records] == [
-        "narration role=planner I will inspect the target"
+        "narration role=planner I will inspect the target",
+        "thinking role=planner I should inspect the target",
     ]
 
     caplog.clear()
@@ -99,8 +109,14 @@ async def test_narration_logs_text_parts_by_role_and_ignores_other_parts(
         await capability.after_model_request(
             None,
             request_context=None,
-            response=ModelResponse(
-                parts=[ToolCallPart(tool_name="read_file", args={"path": "x.py"})]
+            response=SimpleNamespace(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="read_file",
+                        content="file contents",
+                        tool_call_id="call-1",
+                    )
+                ]
             ),
         )
     assert not caplog.records

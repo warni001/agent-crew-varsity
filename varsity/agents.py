@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
-from pydantic_ai.messages import TextPart, ToolCallPart
+from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -601,6 +601,8 @@ class _LogNarration(AbstractCapability[Any]):
         for part in response.parts:
             if isinstance(part, TextPart):
                 _LOG.info("narration role=%s %s", self.role.value, part.content)
+            elif isinstance(part, ThinkingPart) and part.content:
+                _LOG.info("thinking role=%s %s", self.role.value, part.content)
         return response
 
 

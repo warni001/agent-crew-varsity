@@ -14,8 +14,15 @@ from typing import cast
 
 import pytest
 from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.repo_context import RepoContext
 
-from varsity.agents import AgentConfig, _azure_models, _classic_endpoint
+from varsity.agents import (
+    AgentConfig,
+    _azure_models,
+    _classic_endpoint,
+    build_builder_agent,
+)
 from varsity.models import Role
 
 
@@ -60,3 +67,13 @@ def test_azure_models_client_wiring() -> None:
         "https://foundry-varsity-44vf5ft4.openai.azure.com/openai/v1/"
     )
     assert client.max_retries == 0
+
+
+def test_builder_repo_context_only_checks_agents_md() -> None:
+    agent = build_builder_agent(TestModel())
+    repo_context = next(
+        capability
+        for capability in agent.root_capability.capabilities
+        if isinstance(capability, RepoContext)
+    )
+    assert repo_context.filenames == ("AGENTS.md",)

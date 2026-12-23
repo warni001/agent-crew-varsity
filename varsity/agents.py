@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import TextPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -469,7 +469,7 @@ def build_builder_agent(
     the overflow backstop. No tool budgets, output bands, or
     cost-sized compaction that could strand a legitimate run.
     """
-    capabilities: list[Any] = []
+    capabilities: list[Any] = [_LogNarration(Role.BUILDER)]
     if gate is not None:
         gate_capability = gate.capability()
         capabilities.append(gate_capability)
@@ -489,6 +489,7 @@ def build_builder_agent(
                             openai_reasoning_effort=judge_reasoning_effort
                         ),
                         retries=0,
+                        capabilities=[_LogNarration(Role.JUDGE)],
                     ),
                     every=JUDGE_EVERY,
                     window=JUDGE_WINDOW,
@@ -588,6 +589,21 @@ class _LogContextUsage(AbstractCapability[AdmissionDeps]):
         )
 
 
+@dataclass
+class _LogNarration(AbstractCapability[Any]):
+    """Log model-authored text parts with their agent role."""
+
+    role: Role
+
+    async def after_model_request(
+        self, ctx: Any, *, request_context: Any, response: Any
+    ) -> Any:
+        for part in response.parts:
+            if isinstance(part, TextPart):
+                _LOG.info("narration role=%s %s", self.role.value, part.content)
+        return response
+
+
 def build_role_agents(
     gate: SpendGate | None,
     config: AgentConfig,
@@ -665,7 +681,7 @@ def build_role_agents(
             model_settings=settings(Role.PLANNER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=[*capabilities, _LogNarration(Role.PLANNER)],
         ),
         builder=build_builder_agent(
             resolved[Role.BUILDER],
@@ -683,7 +699,7 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=[*capabilities, _LogNarration(Role.REVIEWER)],
         ),
         fault_router=Agent(
             resolved[Role.REVIEWER],
@@ -693,7 +709,7 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=[*capabilities, _LogNarration(Role.REVIEWER)],
         ),
         auditor=Agent(
             resolved[Role.AUDITOR],
@@ -703,6 +719,6 @@ def build_role_agents(
             model_settings=settings(Role.AUDITOR),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=[*capabilities, _LogNarration(Role.AUDITOR)],
         ),
     )

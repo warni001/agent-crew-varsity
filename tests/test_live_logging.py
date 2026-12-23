@@ -4,8 +4,11 @@ import logging
 from pathlib import Path
 
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart
 
+from varsity.agents import _LogNarration
 from varsity.logsetup import configure_logging
+from varsity.models import Role
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_rpc import (
     PingRequest,
@@ -70,6 +73,37 @@ def test_worker_op_line(
         assert server.serve_once() is True
     assert "sandbox op=ping" in caplog.text
     assert "sig=" not in caplog.text
+
+
+async def test_narration_logs_text_parts_by_role_and_ignores_other_parts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    capability = _LogNarration(Role.PLANNER)
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        await capability.after_model_request(
+            None,
+            request_context=None,
+            response=ModelResponse(
+                parts=[
+                    TextPart("I will inspect the target"),
+                    ThinkingPart("Reasoning is not narration"),
+                ]
+            ),
+        )
+    assert [record.getMessage() for record in caplog.records] == [
+        "narration role=planner I will inspect the target"
+    ]
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        await capability.after_model_request(
+            None,
+            request_context=None,
+            response=ModelResponse(
+                parts=[ToolCallPart(tool_name="read_file", args={"path": "x.py"})]
+            ),
+        )
+    assert not caplog.records
 
 
 def test_configure_logging_info_stdout() -> None:

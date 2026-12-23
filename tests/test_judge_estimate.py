@@ -375,3 +375,23 @@ async def test_polling_tool_calls_do_not_advance_cadence() -> None:
     )
     assert result is polling
     assert judge._steps == 0
+
+
+async def test_judge_charge_lands_under_judge_role() -> None:
+    store = InMemorySpendStore()
+    gate = SpendGate(store, PriceTable.load_default())
+    deps = AdmissionDeps(admission_id="issue-149", role=Role.BUILDER)
+    usage = RequestUsage(input_tokens=20_000, output_tokens=100)
+    await gate.charge_actual(
+        deps, JUDGE_DEFAULT_DEPLOYMENT, usage, role=Role.JUDGE
+    )
+    events = await gate.ledger.events()
+    assert [event.role for event in events] == [Role.JUDGE]
+    totals = await store.get_many(
+        ["role|total|judge|total", "role|total|builder|total"]
+    )
+    assert totals["role|total|judge|total"].usd > 0
+    assert totals["role|total|builder|total"].usd == 0
+    # AgentConfig resolves the judge role like every other role.
+    config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://x.invalid"})
+    assert config.for_role(Role.JUDGE).deployment == JUDGE_DEFAULT_DEPLOYMENT

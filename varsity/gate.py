@@ -62,7 +62,7 @@ from pydantic_ai_harness.spend_limits import (
 
 from varsity.failures import redact
 from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
-from varsity.models import MISSING_USAGE_OUTPUT_BOUND, AdmissionDeps
+from varsity.models import MISSING_USAGE_OUTPUT_BOUND, AdmissionDeps, Role
 from varsity.prices import MissingUsageError, PriceTable
 from varsity.store import (
     InMemoryUnresolvedRequestStore,
@@ -499,7 +499,12 @@ class SpendGate:
                 )
 
     async def charge_actual(
-        self, deps: AdmissionDeps, model_name: str, usage: RequestUsage | RunUsage
+        self,
+        deps: AdmissionDeps,
+        model_name: str,
+        usage: RequestUsage | RunUsage,
+        *,
+        role: Role | None = None,
     ) -> Decimal:
         """Charge actual provider usage outside the request path.
 
@@ -526,12 +531,12 @@ class SpendGate:
         entries = [
             SpendEntry(key=f"task|total|{deps.admission_id}|total", usd=usd, tokens=tokens, requests=1),
             SpendEntry(key=self._total_key(), usd=usd, tokens=tokens, requests=1),
-            SpendEntry(key=f"role|total|{deps.role.value}|total", usd=usd, tokens=tokens, requests=1),
+            SpendEntry(key=f"role|total|{(role or deps.role).value}|total", usd=usd, tokens=tokens, requests=1),
         ]
         await self._store.add_many(entries)
         spend = SpendEvent(
             admission_id=deps.admission_id,
-            role=deps.role,
+            role=role or deps.role,
             model=self._prices.resolve(model_name),
             input_tokens=usage.input_tokens,
             cache_read_tokens=usage.cache_read_tokens,
@@ -547,7 +552,7 @@ class SpendGate:
             raise
         _LOG.info(
             "actual charge role=%s admission=%s model=%s cost_usd=%s input=%d output=%d",
-            deps.role.value, deps.admission_id, spend.model, usd,
+            (role or deps.role).value, deps.admission_id, spend.model, usd,
             usage.input_tokens, usage.output_tokens,
         )
         return usd

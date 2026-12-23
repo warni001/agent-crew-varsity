@@ -256,6 +256,7 @@ class AgentConfig:
             Role.BUILDER: self.builder,
             Role.REVIEWER: self.reviewer,
             Role.AUDITOR: self.auditor,
+            Role.JUDGE: self.judge,
         }[role]
 
 
@@ -441,7 +442,9 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
             )
         finally:
             if usage.input_tokens or usage.output_tokens:
-                await self.gate.charge_actual(ctx.deps, self.deployment, usage)
+                await self.gate.charge_actual(
+                    ctx.deps, self.deployment, usage, role=Role.JUDGE
+                )
         return result.output, secrets.token_hex(8)
 
 

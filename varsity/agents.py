@@ -15,6 +15,7 @@ import logging
 import os
 import hashlib
 import secrets
+from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -392,6 +393,9 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
     _pending_context_tokens: int | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _queued_response: tuple[Any, Any, Any, int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     async def after_model_request(
         self, ctx: Any, *, request_context: Any, response: Any
@@ -417,6 +421,10 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         if context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH:
             return response
         if self._work is not None and self._work.state == "running":
+            # Preserve the latest trigger while an evaluation is in
+            # flight; a final builder response may be the last chance to
+            # judge the additional context growth.
+            self._queued_response = (ctx, request_context, response, context_tokens)
             return response
 
         # Delegate only threshold-qualified responses to Harness. Its
@@ -424,9 +432,13 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         # digest, and in-flight evaluation behavior without adding a
         # second trigger.
         self._pending_context_tokens = context_tokens
-        return await super().after_model_request(
-            ctx, request_context=request_context, response=response
-        )
+        try:
+            return await super().after_model_request(
+                ctx, request_context=request_context, response=response
+            )
+        finally:
+            if self._pending_context_tokens == context_tokens:
+                self._pending_context_tokens = None
 
     async def _evaluate(
         self,
@@ -436,30 +448,64 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
     ) -> None:
         context_tokens = self._pending_context_tokens
         self._pending_context_tokens = None
-        digest = _judge_worthy_digest(prompt)
-        if digest == self._last_evaluated:
-            _LOG.info(
-                "trajectory judge evaluation skipped: "
-                "nothing judge-worthy since last verdict"
+        process_queued = True
+        try:
+            digest = _judge_worthy_digest(prompt)
+            if digest == self._last_evaluated:
+                _LOG.info(
+                    "trajectory judge evaluation skipped: "
+                    "nothing judge-worthy since last verdict"
+                )
+                if context_tokens is not None:
+                    ctx.usage.requests -= 1
+                return
+            self._last_evaluated = digest
+            try:
+                await self.gate.preflight_charge()
+            except AdmissionsBlockedError as exc:
+                _LOG.info("trajectory judge evaluation refused: %s", exc)
+                if context_tokens is not None:
+                    ctx.usage.requests -= 1
+                return
+            try:
+                await TrajectoryJudge._evaluate(self, ctx, prompt, usage_limits)
+            except Exception as exc:
+                _LOG.warning("trajectory judge evaluation failed: %s", exc)
+                return
+            if context_tokens is not None:
+                self._last_context_tokens = context_tokens
+        except CancelledError:
+            process_queued = False
+            raise
+        finally:
+            if process_queued:
+                await self._process_queued_response()
+
+    async def _process_queued_response(self) -> None:
+        queued = self._queued_response
+        self._queued_response = None
+        if queued is None:
+            return
+        ctx, request_context, response, context_tokens = queued
+        if (
+            self._last_context_tokens is None
+            or context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH
+        ):
+            return
+
+        # The current evaluation is done, so let Harness schedule the saved
+        # response as the next evaluation instead of discarding it as busy.
+        self._work = None
+        self._pending_context_tokens = context_tokens
+        try:
+            await super().after_model_request(
+                ctx, request_context=request_context, response=response
             )
-            if context_tokens is not None:
-                ctx.usage.requests -= 1
-            return
-        self._last_evaluated = digest
-        try:
-            await self.gate.preflight_charge()
-        except AdmissionsBlockedError as exc:
-            _LOG.info("trajectory judge evaluation refused: %s", exc)
-            if context_tokens is not None:
-                ctx.usage.requests -= 1
-            return
-        try:
-            await TrajectoryJudge._evaluate(self, ctx, prompt, usage_limits)
         except Exception as exc:
-            _LOG.warning("trajectory judge evaluation failed: %s", exc)
-            return
-        if context_tokens is not None:
-            self._last_context_tokens = context_tokens
+            _LOG.warning("queued trajectory judge evaluation could not start: %s", exc)
+        finally:
+            if self._pending_context_tokens == context_tokens:
+                self._pending_context_tokens = None
 
     async def _judge_verdict(
         self,

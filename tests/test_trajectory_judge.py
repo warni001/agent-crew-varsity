@@ -1,5 +1,6 @@
 """Context-growth trigger tests for the charged trajectory judge."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -246,3 +247,93 @@ async def test_context_growth_baseline_resets_after_each_verdict(
         _response(first_verdict_context + JUDGE_CONTEXT_GROWTH, "later verdict window"),
     )
     assert len(evaluated) == 2
+
+
+async def test_final_qualifying_response_is_queued_while_evaluation_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evaluated: list[str] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    final_evaluated = asyncio.Event()
+
+    async def fake_evaluate(
+        self: TrajectoryJudge[AdmissionDeps],
+        ctx: Any,
+        prompt: str,
+        usage_limits: UsageLimits | None,
+    ) -> None:
+        if "active evaluation response" in prompt:
+            first_started.set()
+            await release_first.wait()
+        evaluated.append(prompt)
+        ctx.usage.requests -= 1
+        if "final builder response" in prompt:
+            final_evaluated.set()
+
+    monkeypatch.setattr(TrajectoryJudge, "_evaluate", fake_evaluate)
+
+    class InFlight:
+        def __init__(self) -> None:
+            self.tasks: list[asyncio.Task[None]] = []
+            self.works: list[Any] = []
+
+        def live(self) -> tuple[Any, ...]:
+            return tuple(work for work in self.works if work.state == "running")
+
+        def start(self, work: Any, **kwargs: Any) -> Any:
+            handle = SimpleNamespace(id=kwargs["id"], state="running")
+            self.works.append(handle)
+
+            async def run() -> None:
+                try:
+                    await work()
+                finally:
+                    handle.state = "succeeded"
+
+            self.tasks.append(asyncio.create_task(run()))
+            return handle
+
+    judge = _judge()
+    ctx = _context()
+    ctx.durability.active = False
+    in_flight = InFlight()
+    ctx.in_flight = in_flight
+    baseline = 3_000
+    active_context = baseline + JUDGE_CONTEXT_GROWTH
+    final_context = active_context + 2 * JUDGE_CONTEXT_GROWTH
+
+    await _send(judge, ctx, _response(baseline, "baseline"))
+    ctx.run_step = 1
+    await _send(
+        judge,
+        ctx,
+        _response(active_context, "active evaluation response"),
+    )
+    await first_started.wait()
+
+    ctx.run_step = 2
+    await _send(
+        judge,
+        ctx,
+        _response(active_context + JUDGE_CONTEXT_GROWTH, "superseded response"),
+    )
+    ctx.run_step = 3
+    await _send(
+        judge,
+        ctx,
+        _response(final_context, "final builder response"),
+    )
+    assert judge._queued_response is not None
+    assert evaluated == []
+
+    release_first.set()
+    await final_evaluated.wait()
+    await asyncio.gather(*in_flight.tasks)
+
+    assert len(evaluated) == 2
+    assert "active evaluation response" in evaluated[0]
+    assert "final builder response" in evaluated[1]
+    assert "superseded response" not in evaluated[1]
+    assert judge._last_context_tokens == final_context
+    assert judge._queued_response is None

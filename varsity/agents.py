@@ -495,11 +495,15 @@ def build_builder_agent(
                     on_verdict=_log_judge_verdict,
                 )
             )
+    # Same instance in both places: CompactionThreshold asks that
+    # exact capability object to compact, and the run only honors
+    # requests for capabilities it actually holds. A dedupe instance
+    # nested only inside the threshold gets its requests dropped
+    # (observed live Dec 21-22, 2026: history unchanged at 167k).
+    dedupe_reads = DeduplicateFileReads(file_key=_read_file_key)
     capabilities += [
-        CompactionThreshold(
-            tokens=60_000,
-            capability=DeduplicateFileReads(file_key=_read_file_key),
-        ),
+        dedupe_reads,
+        CompactionThreshold(tokens=60_000, capability=dedupe_reads),
         ReportContextUsage(),
         _LogContextUsage(),
         WarnOnCacheBusts(warn=False),

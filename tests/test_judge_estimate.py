@@ -395,3 +395,17 @@ async def test_judge_charge_lands_under_judge_role() -> None:
     # AgentConfig resolves the judge role like every other role.
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://x.invalid"})
     assert config.for_role(Role.JUDGE).deployment == JUDGE_DEFAULT_DEPLOYMENT
+def test_compaction_threshold_targets_held_capability() -> None:
+    # Regression: dedupe nested only inside CompactionThreshold had
+    # its compaction requests dropped live (history unchanged).
+    from pydantic_ai.capabilities import CompactionThreshold
+    from pydantic_ai_harness.compaction import DeduplicateFileReads
+
+    agent = build_builder_agent(_scripted())
+    root: Any = agent.root_capability
+    held = [c for c in root.capabilities
+            if isinstance(c, DeduplicateFileReads)]
+    thresholds = [c for c in root.capabilities
+                  if isinstance(c, CompactionThreshold)]
+    assert len(held) == 1 and len(thresholds) == 1
+    assert thresholds[0].capability is held[0]

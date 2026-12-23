@@ -116,7 +116,7 @@ def test_gated_builder_has_charged_judge() -> None:
         if type(capability).__name__ == "_ChargedTrajectoryJudge"
     )
     assert judge.deployment == JUDGE_DEFAULT_DEPLOYMENT
-    assert JUDGE_EVERY == 10
+    assert JUDGE_EVERY == 25
     assert JUDGE_WINDOW == 20_000
 
 

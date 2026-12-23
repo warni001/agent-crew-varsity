@@ -331,7 +331,7 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
 # reasoning tokens count against max_tokens; a 1,024 cap killed a
 # builder run. The judge defaults to Astra at medium effort; actual
 # usage is charged at its configured deployment's rates.
-JUDGE_EVERY = 10
+JUDGE_EVERY = 25
 JUDGE_WINDOW = 20_000
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
 You are shown the most recent slice of its trajectory as JSON entries.

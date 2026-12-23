@@ -409,3 +409,29 @@ def test_compaction_threshold_targets_held_capability() -> None:
                   if isinstance(c, CompactionThreshold)]
     assert len(held) == 1 and len(thresholds) == 1
     assert thresholds[0].capability is held[0]
+
+
+def test_narration_logging(caplog: Any) -> None:
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from pydantic_ai.messages import TextPart, ToolCallPart
+
+    from varsity.agents import _LogNarration
+    from varsity.models import Role
+
+    hook = _LogNarration(role=Role.BUILDER)
+    response = SimpleNamespace(parts=[
+        TextPart(content="Reading the gate\nbefore editing."),
+        ToolCallPart(tool_name="read_file", args={"path": "x"}),
+        TextPart(content="   "),
+    ])
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        out = asyncio.run(hook.after_model_request(
+            None, request_context=None, response=response))
+    assert out is response
+    lines = [r.getMessage() for r in caplog.records
+             if "narration" in r.getMessage()]
+    assert lines == [
+        "narration role=builder Reading the gate before editing."]

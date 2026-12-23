@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -448,6 +448,32 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         return result.output, secrets.token_hex(8)
 
 
+
+@dataclass(kw_only=True)
+class _LogNarration(AbstractCapability[Any]):
+    """Log each role's narration text for present-tense visibility.
+
+    Text parts only: stated intent between tool calls. Tool calls
+    already log as ops; results stay out. Lines ride the container
+    log stream CrowsGlass tails and land in Log Analytics as
+    history. No persistence beyond logs (owner, Dec 23, 2026).
+    """
+
+    role: Role
+
+    async def after_model_request(
+        self, ctx: Any, *, request_context: Any, response: Any
+    ) -> Any:
+        for part in response.parts:
+            if isinstance(part, (TextPart, ThinkingPart)):
+                text = " ".join(part.content.split())
+                if text:
+                    _LOG.info(
+                        "narration role=%s %s", self.role.value, text
+                    )
+        return response
+
+
 def _log_judge_verdict(verdict: Any) -> None:
     _LOG.info("trajectory judge verdict %s", verdict)
 
@@ -469,7 +495,7 @@ def build_builder_agent(
     the overflow backstop. No tool budgets, output bands, or
     cost-sized compaction that could strand a legitimate run.
     """
-    capabilities: list[Any] = []
+    capabilities: list[Any] = [_LogNarration(role=Role.BUILDER)]
     if gate is not None:
         gate_capability = gate.capability()
         capabilities.append(gate_capability)
@@ -489,6 +515,7 @@ def build_builder_agent(
                             openai_reasoning_effort=judge_reasoning_effort
                         ),
                         retries=0,
+                        capabilities=[_LogNarration(role=Role.JUDGE)],
                     ),
                     every=JUDGE_EVERY,
                     window=JUDGE_WINDOW,
@@ -656,6 +683,8 @@ def build_role_agents(
             judge_model = reviewer_model
 
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
+    def caps(role: Role) -> list[Any]:
+        return [*capabilities, _LogNarration(role=role)]
     return RoleAgents(
         planner=Agent(
             resolved[Role.PLANNER],
@@ -665,7 +694,7 @@ def build_role_agents(
             model_settings=settings(Role.PLANNER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=caps(Role.PLANNER),
         ),
         builder=build_builder_agent(
             resolved[Role.BUILDER],
@@ -683,7 +712,7 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=caps(Role.REVIEWER),
         ),
         fault_router=Agent(
             resolved[Role.REVIEWER],
@@ -693,7 +722,7 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=caps(Role.REVIEWER),
         ),
         auditor=Agent(
             resolved[Role.AUDITOR],
@@ -703,6 +732,6 @@ def build_role_agents(
             model_settings=settings(Role.AUDITOR),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=list(capabilities),
+            capabilities=caps(Role.AUDITOR),
         ),
     )

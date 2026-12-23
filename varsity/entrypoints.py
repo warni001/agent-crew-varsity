@@ -235,6 +235,21 @@ def _blob_service_client(blob_url: str) -> Any:
     )
 
 
+async def _finish_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 @dataclass
 class _Services:
     journal: ControlJournal
@@ -253,18 +268,7 @@ class _Services:
         # A queue consumer can cancel an admission while it is
         # finishing. Shield service cleanup so cancellation cannot
         # close its event loop before the owned SDK resources do.
-        cleanup = asyncio.create_task(self._close_resources())
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(cleanup)
-                break
-            except asyncio.CancelledError:
-                if cleanup.cancelled():
-                    raise
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+        await _finish_cleanup(self._close_resources())
 
     async def _close_resources(self) -> None:
         # Services are built per request/pass; the installation
@@ -782,14 +786,18 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
 
         table_client = _table_client(env["VARSITY_SPEND_TABLE_URL"])
         table_credential = getattr(table_client, "credential", None)
-        try:
-            return await run_smoke(env, table_client=table_client)
-        finally:
+
+        async def close_smoke_resources() -> None:
             try:
                 await table_client.close()
             finally:
                 if table_credential is not None:
                     await table_credential.close()
+
+        try:
+            return await run_smoke(env, table_client=table_client)
+        finally:
+            await _finish_cleanup(close_smoke_resources())
     services = _build_services(env)
     try:
         if env.get("VARSITY_TASK_MODE") == "canary":

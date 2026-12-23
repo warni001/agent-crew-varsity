@@ -370,6 +370,59 @@ async def test_entrypoint_services_close_azure_clients_without_session_warnings(
     assert "Unclosed connector" not in logs
 
 
+async def test_smoke_cleanup_finishes_after_scale_in_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import varsity.entrypoints as entrypoints
+    import varsity.smoke as smoke
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed: list[str] = []
+
+    class FakeCredential:
+        async def close(self) -> None:
+            closed.append("credential")
+
+    class FakeTable:
+        def __init__(self) -> None:
+            self.credential = FakeCredential()
+
+        async def close(self) -> None:
+            started.set()
+            await release.wait()
+            closed.append("table")
+
+    table = FakeTable()
+
+    async def fake_run_smoke(_env: object, *, table_client: object) -> int:
+        assert table_client is table
+        return 0
+
+    monkeypatch.setattr(entrypoints, "_table_client", lambda _url: table)
+    monkeypatch.setattr(smoke, "run_smoke", fake_run_smoke)
+
+    task = asyncio.create_task(
+        entrypoints._task_from_env(
+            {
+                "VARSITY_TASK_MODE": "smoke",
+                "VARSITY_SPEND_TABLE_URL": "https://dummy.table.core.windows.net/spend",
+            }
+        )
+    )
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed == ["table", "credential"]
+
+
 def test_task_refuses_tag_form_sandbox_image_before_running(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

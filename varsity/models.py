@@ -22,6 +22,7 @@ class Role(StrEnum):
     BUILDER = "builder"
     REVIEWER = "reviewer"
     AUDITOR = "auditor"
+    JUDGE = "judge"
     DIAGNOSIS = "diagnosis"
 
 

@@ -455,7 +455,11 @@ def build_builder_agent(
             sub_agents=False,
             autonomy="max",
             instructions=HEADLESS_TEXT,
-            repo_context=RepoContext(walk_up="repo_root", nested_inject="pointer"),
+            repo_context=RepoContext(
+                walk_up="repo_root",
+                nested_inject="pointer",
+                filenames=("AGENTS.md",),
+            ),
             detect_loops=DetectLoops(
                 window=25,
                 repeated_call_threshold=3,

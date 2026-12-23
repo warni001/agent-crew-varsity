@@ -115,12 +115,14 @@ class AzureAdmissionQueue:
     """
 
     def __init__(self, queue_url: str, *, client: Any | None = None) -> None:
+        self._credential: Any | None = None
         if client is None:
             from azure.identity.aio import DefaultAzureCredential
             from azure.storage.queue.aio import QueueClient
 
+            self._credential = DefaultAzureCredential()
             client = QueueClient.from_queue_url(
-                queue_url, credential=DefaultAzureCredential()
+                queue_url, credential=self._credential
             )
         self._client = client
 
@@ -154,7 +156,11 @@ class AzureAdmissionQueue:
         )
 
     async def close(self) -> None:
-        await self._client.close()
+        try:
+            await self._client.close()
+        finally:
+            if self._credential is not None:
+                await self._credential.close()
 
 
 class QueueTaskStarter:

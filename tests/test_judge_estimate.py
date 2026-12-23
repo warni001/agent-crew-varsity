@@ -307,3 +307,71 @@ async def test_judge_failure_never_propagates_to_builder(
         deps = AdmissionDeps(admission_id="issue-122", role=Role.BUILDER)
 
     await judge._evaluate(Ctx(), "prompt", None)  # must not raise
+
+
+async def test_judge_skips_polling_only_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    agent = build_builder_agent(
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
+    )
+    root: Any = agent.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+    evaluated: list[str] = []
+
+    async def fake_evaluate(
+        self: TrajectoryJudge[AdmissionDeps],
+        ctx: Any,
+        prompt: str,
+        usage_limits: Any,
+    ) -> None:
+        evaluated.append(prompt)
+
+    monkeypatch.setattr(TrajectoryJudge, "_evaluate", fake_evaluate)
+
+    class Ctx:
+        deps = AdmissionDeps(admission_id="issue-149", role=Role.BUILDER)
+
+    base = "builder edited varsity/entrypoints.py\nran focused tests"
+    polling = (
+        "\ntool op=read_bytes args=/workspace/.pydantic-ai-harness/"
+        "shell/abc/status.json"
+        "\ntool op=stat args=/workspace/log_clears error=not_found"
+    )
+    await judge._evaluate(Ctx(), base, None)
+    # Same judge-worthy trajectory plus polling: no second billed call.
+    await judge._evaluate(Ctx(), base + polling, None)
+    await judge._evaluate(Ctx(), base + polling + polling, None)
+    assert evaluated == [base]
+    # New judge-worthy work evaluates again.
+    await judge._evaluate(Ctx(), base + "\nbuilder edited tests", None)
+    assert len(evaluated) == 2
+
+
+async def test_polling_tool_calls_do_not_advance_cadence() -> None:
+    from pydantic_ai.messages import ToolCallPart
+
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    agent = build_builder_agent(
+        _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
+    )
+    root: Any = agent.root_capability
+    judge = next(
+        capability
+        for capability in root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+    polling = ModelResponse(parts=[ToolCallPart(
+        "shell",
+        {"command": "tail /workspace/.pydantic-ai-harness/shell/x/output.log"},
+    )])
+    result = await judge.after_model_request(
+        None, request_context=None, response=polling
+    )
+    assert result is polling
+    assert judge._steps == 0

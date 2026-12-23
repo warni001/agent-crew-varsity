@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import hashlib
 import secrets
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -341,6 +342,32 @@ ballooning through large-file reads instead of grep or range reads;
 work drifting off the plan; claiming verification without running it."""
 
 
+# Harness shell housekeeping while a background command runs:
+# status/output/log_clears polling is not builder trajectory and
+# must not count toward judge cadence or trigger an evaluation
+# (owner, Dec 23, 2026: judge is useful, AllGood on polling is waste).
+_POLLING_MARKERS = (
+    ".pydantic-ai-harness/shell/",
+    "status.json",
+    "output.log",
+    "log_clears",
+)
+
+
+def _is_polling(text: str) -> bool:
+    return any(marker in text for marker in _POLLING_MARKERS)
+
+
+def _judge_worthy_digest(prompt: str) -> str:
+    """Digest of the trajectory with polling lines removed.
+
+    Equal digests across cadence ticks mean nothing judge-worthy
+    happened since the last evaluation; skip the billed call.
+    """
+    kept = [line for line in prompt.splitlines() if not _is_polling(line)]
+    return hashlib.sha256("\n".join(kept).encode()).hexdigest()
+
+
 @dataclass(kw_only=True)
 class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
     """TrajectoryJudge charged to the gate at actual usage.
@@ -353,6 +380,22 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
 
     gate: SpendGate
     deployment: str
+    _last_evaluated: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    async def after_model_request(
+        self, ctx: Any, *, request_context: Any, response: Any
+    ) -> Any:
+        # A response whose tool calls are all shell polling does
+        # not advance the cadence counter.
+        calls = [part for part in response.parts
+                 if isinstance(part, ToolCallPart)]
+        if calls and all(_is_polling(str(part.args)) for part in calls):
+            return response
+        return await super().after_model_request(
+            ctx, request_context=request_context, response=response
+        )
 
     async def _evaluate(
         self,
@@ -360,6 +403,14 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         prompt: str,
         usage_limits: UsageLimits | None,
     ) -> None:
+        digest = _judge_worthy_digest(prompt)
+        if digest == self._last_evaluated:
+            _LOG.info(
+                "trajectory judge evaluation skipped: "
+                "nothing judge-worthy since last verdict"
+            )
+            return
+        self._last_evaluated = digest
         try:
             await self.gate.preflight_charge()
         except AdmissionsBlockedError as exc:

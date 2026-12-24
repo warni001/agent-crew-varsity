@@ -10,20 +10,25 @@ then base_url=<classic>/openai/v1/ with api_version="preview".
 These tests pin that wiring so it cannot drift back.
 """
 
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
     AgentConfig,
     _azure_models,
     _classic_endpoint,
     build_builder_agent,
+    build_role_agents,
 )
+from varsity.gate import SpendGate
 from varsity.models import Role
+from varsity.prices import PriceTable
 
 
 @pytest.mark.parametrize(
@@ -67,6 +72,53 @@ def test_azure_models_client_wiring() -> None:
         "https://foundry-varsity-44vf5ft4.openai.azure.com/openai/v1/"
     )
     assert client.max_retries == 0
+
+
+def test_role_agents_request_reasoning_summaries() -> None:
+    config = AgentConfig.from_env(
+        {
+            "FOUNDRY_ENDPOINT": "https://example.openai.azure.com",
+            "VARSITY_PLANNER_REASONING_EFFORT": "low",
+            "VARSITY_BUILDER_REASONING_EFFORT": "high",
+            "VARSITY_REVIEWER_REASONING_EFFORT": "medium",
+            "VARSITY_AUDITOR_REASONING_EFFORT": "max",
+            "VARSITY_JUDGE_REASONING_EFFORT": "minimal",
+        }
+    )
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    models: dict[Role, Model] = {
+        role: TestModel()
+        for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
+    }
+    agents = build_role_agents(gate, config, models=models)
+
+    for agent, role in (
+        (agents.planner, Role.PLANNER),
+        (agents.builder, Role.BUILDER),
+        (agents.reviewer, Role.REVIEWER),
+        (agents.fault_router, Role.REVIEWER),
+        (agents.auditor, Role.AUDITOR),
+    ):
+        settings: Any = agent.model_settings
+        assert settings is not None
+        assert settings["thinking_summary"] is True
+        assert (
+            settings["openai_reasoning_effort"]
+            == config.for_role(role).reasoning_effort
+        )
+
+    builder_root: Any = agents.builder.root_capability
+    judge = next(
+        capability
+        for capability in builder_root.capabilities
+        if type(capability).__name__ == "_ChargedTrajectoryJudge"
+    )
+    judge_settings: Any = judge._judge.model_settings
+    assert judge_settings["thinking_summary"] is True
+    assert (
+        judge_settings["openai_reasoning_effort"]
+        == config.judge.reasoning_effort
+    )
 
 
 def test_builder_repo_context_only_checks_agents_md() -> None:

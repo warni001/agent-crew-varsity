@@ -21,7 +21,6 @@ from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 from varsity.agents import (
     JUDGE_DEFAULT_DEPLOYMENT,
     JUDGE_DEFAULT_EFFORT,
-    JUDGE_EVERY,
     JUDGE_WINDOW,
     AgentConfig,
     build_builder_agent,
@@ -116,7 +115,6 @@ def test_gated_builder_has_charged_judge() -> None:
         if type(capability).__name__ == "_ChargedTrajectoryJudge"
     )
     assert judge.deployment == JUDGE_DEFAULT_DEPLOYMENT
-    assert JUDGE_EVERY == 25
     assert JUDGE_WINDOW == 20_000
 
 
@@ -353,7 +351,7 @@ async def test_judge_skips_polling_only_window(
     assert len(evaluated) == 2
 
 
-async def test_polling_tool_calls_do_not_advance_cadence() -> None:
+async def test_polling_tool_calls_do_not_advance_context_growth() -> None:
     from pydantic_ai.messages import ToolCallPart
 
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())

@@ -230,6 +230,7 @@ class FakeGitHub:
         self.check_sequence: deque[list[CheckRun]] = deque()
         self.comments: list[Comment] = []
         self.posted_comments: list[tuple[int, str]] = []
+        self.posted_comment_heads: list[str] = []
         self.checks: list[CheckRun] = [
             CheckRun(name="test", status="completed", conclusion="success")
         ]
@@ -272,6 +273,7 @@ class FakeGitHub:
     ) -> Comment:
         self.events.append("verdict-comment")
         self.posted_comments.append((number, body))
+        self.posted_comment_heads.append(self.workspace.head)
         return Comment.model_validate({"body": body})
 
     async def list_pull_requests_by_head(
@@ -545,7 +547,11 @@ async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
 async def test_verdict_findings_logged_and_posted_to_pr(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    long_finding = "wrong scope " + "detail " * 200 + "GITHUB_TOKEN=sekrit"
+    long_finding = (
+        "wrong scope (`varsity/pipeline.py:L1042-1048`) "
+        + "detail " * 200
+        + "GITHUB_TOKEN=sekrit"
+    )
     pipeline, _, _, _ = make_pipeline(
         tmp_path,
         plans=[PLAN, PLAN],
@@ -569,9 +575,13 @@ async def test_verdict_findings_logged_and_posted_to_pr(
     assert "modify: varsity/x.py" in plan1
     assert "Given g" in plan1 and "x works" in plan1
     assert "cycle 1" in rejected and "approved: false" in rejected
-    assert "fault_target: plan" in rejected and "head: `" in rejected
+    assert "fault_target: plan" in rejected
+    assert "varsity/pipeline.py:L1042-1048" in rejected
+    assert f"head: `{github.posted_comment_heads[1]}`" in rejected
     assert "detail " * 200 in rejected  # full finding, not truncated
     assert "cycle 2" in approved and "approved: true" in approved
+    assert f"head: `{outcome.head_sha}`" in approved
+    assert f"head: `{github.posted_comment_heads[3]}`" in approved
     assert "Verdict: Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text

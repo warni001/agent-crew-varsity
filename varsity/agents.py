@@ -387,8 +387,11 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
     _last_evaluated: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    _last_context_tokens: int | None = field(
-        default=None, init=False, repr=False, compare=False
+    # Baseline starts at zero: a run born with a large context gets
+    # judged once it crosses the growth threshold, not threshold
+    # beyond wherever it happened to start.
+    _last_context_tokens: int = field(
+        default=0, init=False, repr=False, compare=False
     )
     _pending_context_tokens: int | None = field(
         default=None, init=False, repr=False, compare=False
@@ -415,7 +418,9 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
             or context_tokens < 0
         ):
             return response
-        if self._last_context_tokens is None:
+        if context_tokens < self._last_context_tokens:
+            # Compaction shrank the context; growth measures from the
+            # trough, not from a pre-compaction peak.
             self._last_context_tokens = context_tokens
             return response
         if context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH:
@@ -487,10 +492,7 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         if queued is None:
             return
         ctx, request_context, response, context_tokens = queued
-        if (
-            self._last_context_tokens is None
-            or context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH
-        ):
+        if context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH:
             return
 
         # The current evaluation is done, so let Harness schedule the saved

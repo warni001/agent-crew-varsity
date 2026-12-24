@@ -88,7 +88,7 @@ async def test_evaluation_fires_at_exactly_100k_context_growth(
     judge = _judge()
     ctx = _context()
     assert JUDGE_CONTEXT_GROWTH == 100_000
-    baseline = 12_345
+    baseline = 0  # growth measured from zero, not first response
 
     await _send(judge, ctx, _response(baseline, "baseline"))
     await _send(
@@ -112,7 +112,7 @@ async def test_turn_count_alone_does_not_trigger_evaluation(
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 20_000
+    baseline = 0
     await _send(judge, ctx, _response(baseline, "baseline"))
 
     # Many builder requests, but the latest context remains below +100k.
@@ -128,7 +128,7 @@ async def test_polling_only_response_does_not_advance_growth(
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 1_000
+    baseline = 0
     await _send(judge, ctx, _response(baseline, "baseline"))
 
     polling = ModelResponse(

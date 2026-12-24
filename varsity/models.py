@@ -58,12 +58,22 @@ class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class RepoConfig(_Contract):
+    """Execution settings snapshotted when a repository is admitted."""
+
+    test_command: tuple[str, ...] = Field(
+        default=("uv", "run", "pytest", "-q"), min_length=1
+    )
+    sandbox_app: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+
+
 class Admission(_Contract):
     """One admitted unit of work. Slice C mints this; pipeline consumes it."""
 
     admission_id: str = Field(min_length=1)
     repo: str = Field(pattern=r"^[^/\s]+/[^/\s]+$")
     issue_number: int = Field(gt=0)
+    repo_config: RepoConfig | None = None
     base_branch: str = Field(default="main", min_length=1)
     task_branch: str | None = Field(default=None, min_length=1)
 

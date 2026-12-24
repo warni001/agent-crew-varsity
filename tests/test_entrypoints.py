@@ -9,13 +9,17 @@ from varsity.entrypoints import (
     RECEIVER_REQUIRED_ENV,
     TASK_REQUIRED_ENV,
     _MAX_WEBHOOK_BYTES,
+    _pipeline_config_for_repo,
     _read_webhook_body,
+    _repo_configs,
     _sandbox_env_source,
     _Services,
     receiver_main,
     sandbox_main,
     task_main,
 )
+from varsity.models import RepoConfig
+from varsity.pipeline import PipelineConfig
 from varsity.sandbox import MailboxUrls, build_sandbox_spec
 
 # Exact deployment output format for the sandbox (images workflow
@@ -50,6 +54,22 @@ def test_task_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> Non
     assert "VARSITY_MAILBOX_CONTAINER" in err
     assert "VARSITY_TASK_JOB_NAME" in err
     assert "VARSITY_ADMISSION_ID" in err
+
+
+def test_default_repo_config_allowlists_varsity_only() -> None:
+    configs = _repo_configs({})
+    assert set(configs) == {"warni001/agent-crew-varsity"}
+    assert configs["warni001/agent-crew-varsity"].test_command == (
+        "uv", "run", "pytest", "-q"
+    )
+
+
+def test_pipeline_config_uses_attached_repo_settings() -> None:
+    base = PipelineConfig.from_env({"VARSITY_TEST_COMMAND": "pytest global"})
+    repo = RepoConfig(test_command=("cargo", "test"), sandbox_app="ca-rust")
+    selected = _pipeline_config_for_repo(base, repo)
+    assert selected.test_command == ("cargo", "test")
+    assert selected.sandbox_app == "ca-rust"
 
 
 def test_configured_receiver_serves_and_task_runs() -> None:

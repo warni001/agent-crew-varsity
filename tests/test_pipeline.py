@@ -36,7 +36,7 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, FaultRoute, Plan, Prescription, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, FaultRoute, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
@@ -607,6 +607,36 @@ async def test_second_stall_stops_and_audits(tmp_path: Path) -> None:
     assert outcome.prescription is not None
     assert calls[-1] == "auditor"
     assert calls.count("builder") == 2
+
+
+async def test_pipeline_uses_configured_repo_test_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[tuple[str, ...]] = []
+    original = FakeSandbox.run_tests
+
+    async def capture(
+        sandbox: FakeSandbox, command: Sequence[str], *, timeout: float
+    ) -> SuiteResult:
+        commands.append(tuple(command))
+        return await original(sandbox, command, timeout=timeout)
+
+    monkeypatch.setattr(FakeSandbox, "run_tests", capture)
+    repo_config = RepoConfig(
+        test_command=("uv", "run", "pytest", "-q", "tests/other"),
+        sandbox_app="ca-other-sandbox",
+    )
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path,
+        config=PipelineConfig(
+            test_command=repo_config.test_command,
+            sandbox_app=repo_config.sandbox_app,
+            auto_merge_arming=True,
+            ship_poll_seconds=0,
+        ),
+    )
+    await pipeline.run_task(ADMISSION.model_copy(update={"repo_config": repo_config}))
+    assert commands == [repo_config.test_command]
 
 
 async def test_test_gate_failure_repairs_then_passes(tmp_path: Path) -> None:

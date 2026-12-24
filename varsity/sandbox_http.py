@@ -21,6 +21,7 @@ import shutil
 import threading
 import time
 from collections.abc import Mapping
+from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,43 @@ SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 SHELL_POLL_INTERVAL_SECONDS = 2.0
+
+
+def sandbox_app_name_from_url(base_url: str) -> str:
+    """Read the Container App name from its internal environment URL."""
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        raise ValueError("sandbox app URL must have an http(s) host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("sandbox app URL must not contain credentials")
+    return parsed.hostname.split(".", 1)[0]
+
+
+def route_sandbox_app(base_url: str, app_name: str) -> str:
+    """Route to another Container App in the same internal environment."""
+    if not app_name or any(
+        char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in app_name
+    ) or app_name[0] == "-" or app_name[-1] == "-":
+        raise ValueError("sandbox app name must be a DNS label")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        raise ValueError("sandbox app URL must have an http(s) host")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("sandbox app URL must not contain credentials or query data")
+    host = parsed.hostname
+    if "." not in host:
+        if host != app_name:
+            raise ValueError("cannot route a bare sandbox host to another app")
+        target_host = host
+    else:
+        target_host = f"{app_name}.{host.split('.', 1)[1]}"
+    netloc = target_host + (f":{parsed.port}" if parsed.port is not None else "")
+    return urlunsplit((parsed.scheme, netloc, parsed.path.rstrip("/"), "", ""))
 MAX_SHELL_JOBS = 64
 CLOSE_TIMEOUT_SECONDS = 10.0
 

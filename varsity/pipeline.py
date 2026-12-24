@@ -156,6 +156,7 @@ _TASK_TIMEOUT_SECONDS = 59 * 60
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
     test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
+    sandbox_app: str = "ca-varsity-sandbox-app"
     # Operator switch, default OFF (issue #7): unattended arming
     # stays off until the owner can actually kill it. Only the
     # exact env value "on" enables; anything else ships to a
@@ -739,6 +740,7 @@ def make_remote_sandbox_factory(
     status_checker: Callable[[str], Awaitable[str]] | None = None,
     transport: str = "mailbox",
     sandbox_app_url: str = "",
+    sandbox_app: str = "ca-varsity-sandbox-app",
     session_signing_key: str = "",
 ) -> SandboxFactory:
     """Production sandbox sessions; ARM starter is entrypoint-owned.
@@ -752,10 +754,11 @@ def make_remote_sandbox_factory(
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
         mailbox = await BlobMailbox.create(blob_service, container, archive)
         if transport == "http":
-            from varsity.sandbox_http import create_http_session
+            from varsity.sandbox_http import create_http_session, route_sandbox_app
             try:
                 http_transport = await create_http_session(
-                    base_url=sandbox_app_url, admission_id=admission.admission_id,
+                    base_url=route_sandbox_app(sandbox_app_url, sandbox_app),
+                    admission_id=admission.admission_id,
                     checkout_url=mailbox.urls.checkout,
                     private_key_pem=session_signing_key)
             except Exception:

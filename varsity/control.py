@@ -30,7 +30,7 @@ from urllib.parse import quote
 from azure.data.tables import TableEntity
 from pydantic import BaseModel, ConfigDict, Field
 
-from varsity.models import TaskOutcome, TaskStatus
+from varsity.models import RepoConfig, TaskOutcome, TaskStatus
 from varsity.store import entity_int
 
 __all__ = [
@@ -104,6 +104,9 @@ class AdmissionRecord(_Model):
     delivery_id: str
     generation: str  # digest of title+body as admitted
     trigger: str = "webhook"  # labeled | edited | opened | reopened | pull
+    # Resolved at admission so a delayed job/queue run keeps the exact
+    # toolchain and test command that were allowlisted for this repo.
+    repo_config: RepoConfig | None = None
     status: AdmissionStatus = AdmissionStatus.PENDING_FENCE
     start_attempt: str | None = None
     execution_id: str | None = None

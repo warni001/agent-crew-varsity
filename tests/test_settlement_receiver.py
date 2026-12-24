@@ -40,7 +40,7 @@ from varsity.fence import (
 )
 from varsity.gate import SpendGate
 from varsity.ledger import AdmissionCost, CostBucket, CostReport, SpendEvent
-from varsity.models import Role
+from varsity.models import RepoConfig, Role
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
 from varsity.isolation import SandboxSpec
@@ -209,6 +209,7 @@ def _delivery(
     body_text: str = "Task body",
     label: str | None = "crew-task",
     edited: bool = False,
+    repository: str = REPO,
 ) -> tuple[bytes, str, str]:
     payload: dict[str, Any] = {
         "action": action,
@@ -219,7 +220,7 @@ def _delivery(
             "state": "open",
             "labels": [{"name": name} for name in (labels or ["crew-task"])],
         },
-        "repository": {"full_name": REPO},
+        "repository": {"full_name": repository},
     }
     if label is not None:
         payload["label"] = {"name": label}
@@ -228,6 +229,40 @@ def _delivery(
     body = json.dumps(payload).encode()
     signature = "sha256=" + hmac.digest(SECRET.encode(), body, hashlib.sha256).hex()
     return body, signature, str(uuid.uuid4())
+
+
+async def test_unconfigured_repo_is_rejected_and_configured_repo_is_snapshotted() -> None:
+    rig = _rig()
+    body, signature, delivery = _delivery(repository="other/project")
+    refused = await rig.receiver.handle_delivery(
+        body, signature=signature, event="issues", delivery_id=delivery
+    )
+    assert refused.status is HTTPStatus.FORBIDDEN
+    assert await rig.journal.list_admissions() == []
+
+    config = RepoConfig(
+        test_command=("cargo", "test"), sandbox_app="rust-sandbox"
+    )
+    rig.receiver = ReceiverService(
+        rig.journal,
+        rig.fence,
+        rig.github,
+        rig.starter,
+        gate=rig.gate,
+        repo_configs={"other/project": config},
+        webhook_secret=SECRET,
+        stopper=rig.stopper,
+        task_job_name="ca-varsity-task",
+    )
+    body, signature, delivery = _delivery(repository="other/project")
+    admitted = await rig.receiver.handle_delivery(
+        body, signature=signature, event="issues", delivery_id=delivery
+    )
+    assert admitted.disposition == "started"
+    record = await rig.journal.get_admission(admitted.admission_id or "")
+    assert record is not None
+    assert record.repo == "other/project"
+    assert record.repo_config == config
 
 
 async def test_bad_hmac_refused_and_nothing_admitted() -> None:

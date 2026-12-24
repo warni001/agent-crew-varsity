@@ -14,10 +14,22 @@ from varsity.sandbox_http import (
     create_http_session,
     create_sandbox_app,
     generate_signing_keypair,
+    route_sandbox_app,
+    sandbox_app_name_from_url,
     sign_session,
 )
 from varsity.sandbox_rpc import PingRequest, RpcRequest, RpcResponse, RunRequest, WriteBytesRequest
 from varsity.sandbox_worker import make_checkout_archive
+
+
+def test_repo_config_routes_to_named_sandbox_app() -> None:
+    current = "https://ca-python.internal.example.test"
+    assert sandbox_app_name_from_url(current) == "ca-python"
+    assert route_sandbox_app(current, "ca-rust") == (
+        "https://ca-rust.internal.example.test"
+    )
+    with pytest.raises(ValueError, match="DNS label"):
+        route_sandbox_app(current, "other.example")
 
 
 class FakeCheckout:

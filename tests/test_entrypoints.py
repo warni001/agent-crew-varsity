@@ -1,21 +1,27 @@
 """Entrypoints: fail loud unconfigured, never fake success."""
 
 import io
-
+import json
+from pathlib import Path
 
 import pytest
 
 from varsity.entrypoints import (
+    ConfigurationError,
     RECEIVER_REQUIRED_ENV,
     TASK_REQUIRED_ENV,
     _MAX_WEBHOOK_BYTES,
+    _pipeline_config_for_repo,
     _read_webhook_body,
+    _repo_configs,
     _sandbox_env_source,
     _Services,
     receiver_main,
     sandbox_main,
     task_main,
 )
+from varsity.models import RepoConfig
+from varsity.pipeline import PipelineConfig
 from varsity.sandbox import MailboxUrls, build_sandbox_spec
 
 # Exact deployment output format for the sandbox (images workflow
@@ -50,6 +56,197 @@ def test_task_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> Non
     assert "VARSITY_MAILBOX_CONTAINER" in err
     assert "VARSITY_TASK_JOB_NAME" in err
     assert "VARSITY_ADMISSION_ID" in err
+
+
+def test_default_repo_config_allowlists_varsity_only() -> None:
+    configs = _repo_configs({})
+    assert set(configs) == {"warni001/agent-crew-varsity"}
+    assert configs["warni001/agent-crew-varsity"].test_command == (
+        "uv", "run", "pytest", "-q"
+    )
+
+
+def test_repo_configs_load_json_entries_and_preserve_selection() -> None:
+    from varsity import entrypoints
+
+    other = RepoConfig(test_command=("pytest", "-m", "other"), sandbox_app="ca-other")
+    raw_configs = json.dumps(
+        {
+            entrypoints._DEFAULT_REPO: {
+                "sandbox_app": entrypoints._DEFAULT_SANDBOX_APP,
+            },
+            "other/project": {
+                "test_command": ["pytest", "-m", "other"],
+                "sandbox_app": "ca-other",
+            },
+        }
+    )
+
+    configs = _repo_configs(
+        {
+            "VARSITY_REPO_CONFIGS": raw_configs,
+            "VARSITY_GITHUB_REPO": entrypoints._DEFAULT_REPO,
+        }
+    )
+    assert set(configs) == {entrypoints._DEFAULT_REPO, "other/project"}
+    assert configs[entrypoints._DEFAULT_REPO] == RepoConfig(
+        sandbox_app=entrypoints._DEFAULT_SANDBOX_APP
+    )
+    assert configs["other/project"] == other
+
+    selected = _repo_configs(
+        {
+            "VARSITY_REPO_CONFIGS": raw_configs,
+            "VARSITY_GITHUB_REPO": "other/project",
+        }
+    )
+    assert selected == {"other/project": other}
+
+
+@pytest.mark.parametrize(
+    "raw_configs",
+    [
+        "{",
+        "[]",
+        "{}",
+        '{"other/project": {"sandbox_app": "ca-first"}, '
+        '"other/project": {"sandbox_app": "ca-second"}}',
+        '{"other/project": []}',
+        '{"other/project": {"sandbox_app": "ca-other", "extra": true}}',
+    ],
+)
+def test_repo_configs_reject_malformed_or_invalid_json(raw_configs: str) -> None:
+    with pytest.raises(ConfigurationError, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs({"VARSITY_REPO_CONFIGS": raw_configs})
+
+
+def test_repo_configs_reject_unconfigured_selected_repo() -> None:
+    with pytest.raises(
+        ConfigurationError,
+        match="VARSITY_GITHUB_REPO.*not a configured repository",
+    ):
+        _repo_configs({"VARSITY_GITHUB_REPO": "other/project"})
+
+
+def test_pipeline_config_uses_attached_repo_settings() -> None:
+    base = PipelineConfig.from_env({"VARSITY_TEST_COMMAND": "pytest global"})
+    repo = RepoConfig(test_command=("cargo", "test"), sandbox_app="ca-rust")
+    selected = _pipeline_config_for_repo(base, repo)
+    assert selected.test_command == ("cargo", "test")
+    assert selected.sandbox_app == "ca-rust"
+
+
+async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from varsity import agents, entrypoints, pipeline as pipeline_module
+    from varsity import sandbox_http
+    from varsity.control import AdmissionRecord
+    from varsity.models import Admission
+    from varsity.sandbox import MailboxUrls
+
+    repo_config = RepoConfig(
+        test_command=("uv", "run", "pytest", "-q", "tests/other"),
+        sandbox_app="ca-other-sandbox",
+    )
+    base_url = "https://ca-varsity-sandbox-app.internal.example.test"
+    sandbox_urls: list[str] = []
+    commands: list[tuple[str, ...]] = []
+
+    class FakeGitHub:
+        async def installation_token(self) -> str:
+            return "test-token"
+
+    class FakeArm:
+        async def start_sandbox(self, _spec: object) -> str:
+            return "sandbox-execution"
+
+        async def stop_execution(
+            self, _job_name: str, _execution_id: str
+        ) -> None:
+            return None
+
+        async def execution_status(
+            self, _job_name: str, _execution_id: str
+        ) -> str:
+            return "Succeeded"
+
+    class FakeMailbox:
+        urls = MailboxUrls(request="request", response="response", checkout="checkout")
+
+        @classmethod
+        async def create(
+            cls, _service: object, _container: str, _archive: bytes
+        ) -> "FakeMailbox":
+            return cls()
+
+        async def delete(self) -> None:
+            return None
+
+    class FakeTransport:
+        async def close(self) -> None:
+            return None
+
+    async def create_http_session(
+        *, base_url: str, admission_id: str, checkout_url: str, private_key_pem: str
+    ) -> FakeTransport:
+        sandbox_urls.append(base_url)
+        return FakeTransport()
+
+    async def capture_run_task(admission: Admission, pipeline: Any) -> None:
+        assert admission.repo_config == repo_config
+        commands.append(pipeline.config.test_command)
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        session = await pipeline.sandbox_factory(checkout, admission)
+        await session.close()
+
+    monkeypatch.setattr(agents, "build_role_agents", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(entrypoints, "_blob_service_client", lambda _url: object())
+    monkeypatch.setattr(pipeline_module, "BlobMailbox", FakeMailbox)
+    monkeypatch.setattr(
+        pipeline_module, "make_checkout_archive", lambda _checkout: b"archive"
+    )
+    monkeypatch.setattr(sandbox_http, "create_http_session", create_http_session)
+    monkeypatch.setattr(pipeline_module, "run_task", capture_run_task)
+
+    env = {
+        "FOUNDRY_ENDPOINT": "https://example.openai.azure.com",
+        "VARSITY_TEST_COMMAND": "uv run pytest -q tests/default",
+        "VARSITY_MAILBOX_BLOB_URL": "https://storage.example.test",
+        "VARSITY_MAILBOX_CONTAINER": "mailbox",
+        "VARSITY_SANDBOX_IMAGE": _SANDBOX_IMAGE,
+        "VARSITY_SANDBOX_APP_URL": base_url,
+        "VARSITY_TRANSPORT": "http",
+        "VARSITY_SESSION_SIGNING_KEY": "test-key",
+        "VARSITY_WORKSPACE_PARENT": str(tmp_path),
+    }
+    services = cast(
+        Any,
+        SimpleNamespace(
+            gate=object(),
+            fence=object(),
+            github=FakeGitHub(),
+            arm=FakeArm(),
+        ),
+    )
+    runner = entrypoints._build_pipeline_runner(env, services, [])
+    record = AdmissionRecord(
+        admission_id="adm-other",
+        repo="other/project",
+        issue_number=7,
+        delivery_id="delivery-other",
+        generation="not-the-canary-generation",
+        repo_config=repo_config,
+    )
+
+    await runner(record)
+
+    assert commands == [repo_config.test_command]
+    assert sandbox_urls == ["https://ca-other-sandbox.internal.example.test"]
 
 
 def test_configured_receiver_serves_and_task_runs() -> None:
@@ -647,3 +844,21 @@ def test_receiver_gate_wires_durable_flag_and_configured_knobs(
     assert isinstance(gate._unresolved, AzureTableUnresolvedRequestStore)
     assert gate._total_stop == Decimal("80")
     assert gate._deadline == datetime(2027, 1, 1, tzinfo=UTC)
+
+
+def test_repo_configs_rejects_key_without_owner() -> None:
+    with pytest.raises(Exception, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs(
+            {"VARSITY_REPO_CONFIGS": '{"other": {"sandbox_app": "ca-other"}}'}
+        )
+
+
+def test_repo_configs_rejects_trailing_hyphen_sandbox_app() -> None:
+    with pytest.raises(Exception, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs(
+            {
+                "VARSITY_REPO_CONFIGS": (
+                    '{"org/other": {"sandbox_app": "ca-rust-"}}'
+                )
+            }
+        )

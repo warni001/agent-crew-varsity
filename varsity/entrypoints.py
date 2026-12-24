@@ -40,6 +40,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -49,7 +50,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from varsity.admission import (
     AdmissionContext,
@@ -82,6 +83,7 @@ from varsity.isolation import (
 )
 from varsity.ledger import AzureTableSpendLedger
 from varsity.logsetup import configure_logging
+from varsity.models import RepoConfig
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService
 from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
@@ -93,6 +95,9 @@ from varsity.task_queue import (
 )
 
 _LOG = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from varsity.pipeline import PipelineConfig
 
 _GITHUB_APP_ENV = (
     "VARSITY_GITHUB_APP_ID",
@@ -138,6 +143,89 @@ _MAX_WEBHOOK_BYTES = 1024 * 1024
 _WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
+_DEFAULT_SANDBOX_APP = "ca-varsity-sandbox-app"
+_DEFAULT_REPO_CONFIGS = {
+    _DEFAULT_REPO: RepoConfig(sandbox_app=_DEFAULT_SANDBOX_APP),
+}
+
+
+def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
+    """Build the explicit repo allowlist, preserving legacy repo selection.
+
+    ``VARSITY_REPO_CONFIGS`` is authoritative when set. Otherwise the
+    existing Varsity-only config and its legacy environment overrides
+    remain the default. A non-default ``VARSITY_GITHUB_REPO`` selection
+    narrows the allowlist to that configured repository.
+    """
+    from varsity.pipeline import PipelineConfig
+    from varsity.sandbox_http import sandbox_app_name_from_url
+
+    raw_configs = env.get("VARSITY_REPO_CONFIGS")
+    configs: dict[str, RepoConfig]
+    if raw_configs is None:
+        configs = dict(_DEFAULT_REPO_CONFIGS)
+        default = configs[_DEFAULT_REPO]
+        sandbox_url = env.get("VARSITY_SANDBOX_APP_URL", "").strip()
+        sandbox_app = (
+            sandbox_app_name_from_url(sandbox_url)
+            if sandbox_url
+            else default.sandbox_app
+        )
+        configs[_DEFAULT_REPO] = RepoConfig(
+            test_command=PipelineConfig.from_env(env).test_command,
+            sandbox_app=sandbox_app,
+        )
+    else:
+        try:
+            def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate JSON object key")
+                    result[key] = value
+                return result
+
+            parsed_configs = json.loads(
+                raw_configs, object_pairs_hook=unique_object
+            )
+            if not isinstance(parsed_configs, dict) or not parsed_configs:
+                raise ValueError("expected a non-empty JSON object")
+            configs = {}
+            for repo, config in parsed_configs.items():
+                if not isinstance(repo, str) or not re.fullmatch(
+                    r"[^/\s]+/[^/\s]+", repo
+                ):
+                    raise ValueError("repository names must be owner/repo")
+                configs[repo] = RepoConfig.model_validate(config)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(
+                "VARSITY_REPO_CONFIGS must be a non-empty JSON object mapping "
+                "repository names to valid RepoConfig settings"
+            ) from exc
+
+    selected_repo = env.get("VARSITY_GITHUB_REPO", "").strip()
+    if selected_repo:
+        if selected_repo not in configs:
+            raise ConfigurationError(
+                f"VARSITY_GITHUB_REPO {selected_repo!r} is not a configured repository"
+            )
+        if selected_repo != _DEFAULT_REPO:
+            return {selected_repo: configs[selected_repo]}
+    return configs
+
+
+def _pipeline_config_for_repo(
+    base: PipelineConfig, repo_config: RepoConfig
+) -> PipelineConfig:
+    """Apply the admitted repo's settings without cross-repo fallback."""
+    from dataclasses import replace
+
+    return replace(
+        base,
+        test_command=repo_config.test_command,
+        sandbox_app=repo_config.sandbox_app,
+    )
+
 
 # Task app: same authority as a task execution, but admission
 # identity arrives via the queue + journal, not env injection.
@@ -345,7 +433,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         # Prices are unused on this path; check_admission reads
         # only the flag and the total counter.
         gate=gate,
-        repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
+        repo_configs=_repo_configs(env),
         webhook_secret=env.get("VARSITY_WEBHOOK_SECRET", ""),
         # Operator kill path stops task executions through the same
         # ARM client that starts them (receiver holds the narrow
@@ -697,6 +785,7 @@ def _factories(
             ),
             transport=env.get("VARSITY_TRANSPORT") or "mailbox",
             sandbox_app_url=env.get("VARSITY_SANDBOX_APP_URL") or "",
+            sandbox_app=config.sandbox_app,
             session_signing_key=env.get("VARSITY_SESSION_SIGNING_KEY") or "",
         ),
     )
@@ -728,11 +817,14 @@ def _build_pipeline_runner(
     # requires FunctionModels, so no provider call can spend).
     gate = services.gate
     base_config = PipelineConfig.from_env(env)
-    workspace_factory, sandbox_factory = _factories(
-        env, services, sandbox_executions, base_config
-    )
+    repo_configs = _repo_configs(env)
 
     async def runner(record: AdmissionRecord) -> Any:
+        repo_config = record.repo_config or repo_configs.get(record.repo)
+        if repo_config is None:
+            raise ConfigurationError(
+                f"no repository config for admitted repo {record.repo!r}"
+            )
         # Selection is per admission, from the journaled
         # generation alone: exact canonical title+body digest ->
         # scripted queue canary; anything else -> real models.
@@ -756,11 +848,16 @@ def _build_pipeline_runner(
                 models=scripted_role_models(full=False),
             )
             config = replace(
-                base_config, auto_merge_arming=False, queue_canary=True
+                _pipeline_config_for_repo(base_config, repo_config),
+                auto_merge_arming=False,
+                queue_canary=True,
             )
         else:
             agents = build_role_agents(gate, AgentConfig.from_env(env))
-            config = base_config
+            config = _pipeline_config_for_repo(base_config, repo_config)
+        workspace_factory, sandbox_factory = _factories(
+            env, services, sandbox_executions, config
+        )
         pipeline = Pipeline(
             github=services.github,
             gate=gate,
@@ -774,6 +871,7 @@ def _build_pipeline_runner(
             admission_id=record.admission_id,
             repo=record.repo,
             issue_number=record.issue_number,
+            repo_config=repo_config,
         )
         return await run_task(admission, pipeline)
 
@@ -805,11 +903,18 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             from varsity.pipeline import PipelineConfig
 
             executions: list[str] = []
+            repo = env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO
+            repo_config = _repo_configs(env).get(repo)
+            if repo_config is None:
+                raise ConfigurationError(f"no repository config for {repo!r}")
+            config = _pipeline_config_for_repo(
+                PipelineConfig.from_env(env), repo_config
+            )
             workspace_factory, sandbox_factory = _factories(
-                env, services, executions, PipelineConfig.from_env(env)
+                env, services, executions, config
             )
             return await run_canary(
-                repo=env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO,
+                repo=repo,
                 github=services.github,
                 workspace_factory=workspace_factory,
                 sandbox_factory=sandbox_factory,

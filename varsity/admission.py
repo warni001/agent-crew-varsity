@@ -55,7 +55,7 @@ from varsity.gate import (
 )
 from varsity.github import Issue
 from varsity.isolation import SandboxSpec, validate_sandbox_spec
-from varsity.models import TaskOutcome, TaskStatus
+from varsity.models import RepoConfig, TaskOutcome, TaskStatus
 from varsity.settlement import SettlementService
 
 __all__ = [
@@ -222,8 +222,9 @@ class ReceiverService:
         starter: TaskStarter,
         *,
         gate: SpendGate,
-        repo: str,
         webhook_secret: str,
+        repo: str | None = None,
+        repo_configs: Mapping[str, RepoConfig] | None = None,
         stopper: ExecutionStopper | None = None,
         task_job_name: str = "",
         defer_running_to_claim: bool = False,
@@ -235,7 +236,21 @@ class ReceiverService:
         self._github = github
         self._starter = starter
         self._gate = gate
-        self._repo = repo
+        if repo_configs is None:
+            if repo is None:
+                raise ValueError("repo or repo_configs is required")
+            self._repo_configs = {
+                repo: RepoConfig(sandbox_app="ca-varsity-sandbox-app")
+            }
+        else:
+            if not repo_configs:
+                raise ValueError("repo_configs must not be empty")
+            self._repo_configs = dict(repo_configs)
+        if repo is not None and repo not in self._repo_configs:
+            raise ValueError("repo must be present in repo_configs")
+        self._default_repo = repo or (
+            next(iter(self._repo_configs)) if len(self._repo_configs) == 1 else None
+        )
         self._secret = webhook_secret
         self._stopper = stopper
         self._task_job_name = task_job_name
@@ -264,7 +279,8 @@ class ReceiverService:
             payload = _WebhookPayload.model_validate(json.loads(body))
         except Exception:
             return WebhookResult(status=HTTPStatus.BAD_REQUEST, disposition="malformed")
-        if payload.repository.full_name != self._repo:
+        repo = payload.repository.full_name
+        if repo not in self._repo_configs:
             return WebhookResult(status=HTTPStatus.FORBIDDEN, disposition="wrong_repo")
         if payload.action not in _ADMISSION_ACTIONS:
             return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
@@ -278,7 +294,7 @@ class ReceiverService:
             # Title/label edits are not the explicit resume signal.
             return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
         try:
-            issue = await self._github.get_issue(self._repo, payload.issue.number)
+            issue = await self._github.get_issue(repo, payload.issue.number)
         except Exception:
             # Nothing journaled yet, so a redelivery/pull can retry.
             _LOG.exception("webhook issue verification failed")
@@ -286,7 +302,7 @@ class ReceiverService:
                 status=HTTPStatus.SERVICE_UNAVAILABLE, disposition="verify_failed"
             )
         return await self.admit_issue(
-            issue, delivery_id=delivery_id, trigger=payload.action
+            issue, delivery_id=delivery_id, trigger=payload.action, repo=repo
         )
 
     # -- operator kill path (issue #7) -----------------------------------
@@ -407,9 +423,20 @@ class ReceiverService:
         return True, True, None
 
     async def admit_issue(
-        self, issue: Issue, *, delivery_id: str, trigger: str
+        self,
+        issue: Issue,
+        *,
+        delivery_id: str,
+        trigger: str,
+        repo: str | None = None,
     ) -> WebhookResult:
-        """Journal one admission for a verified issue, then drive it."""
+        """Journal one admission for a verified, configured issue."""
+        repo = repo or self._default_repo
+        if repo is None:
+            raise ValueError("repo is required when multiple repositories are configured")
+        repo_config = self._repo_configs.get(repo)
+        if repo_config is None:
+            raise ValueError(f"repo {repo!r} is not configured")
         generation = generation_digest(issue.title, issue.body)
         existing_delivery = await self._journal.get_delivery(delivery_id)
         if existing_delivery is not None:
@@ -420,17 +447,17 @@ class ReceiverService:
             )
         if issue.state != "open" or "crew-task" not in issue.labels:
             await self._record_quietly(
-                delivery_id, issue, generation, "ignored", None
+                repo, delivery_id, issue, generation, "ignored", None
             )
             return WebhookResult(status=HTTPStatus.NO_CONTENT, disposition="ignored")
         if "stalled" in issue.labels and trigger != "edited":
             await self._record_quietly(
-                delivery_id, issue, generation, "blocked_stalled", None
+                repo, delivery_id, issue, generation, "blocked_stalled", None
             )
             return WebhookResult(
                 status=HTTPStatus.ACCEPTED, disposition="blocked_stalled"
             )
-        issue_state = await self._journal.get_issue_state(self._repo, issue.number)
+        issue_state = await self._journal.get_issue_state(repo, issue.number)
         if issue_state is not None and issue_state.current_admission_id is not None:
             current = await self._journal.get_admission(
                 issue_state.current_admission_id
@@ -452,6 +479,7 @@ class ReceiverService:
                 # the pull remains the eligibility path).
                 if not (disposition == "deferred_active" and trigger == "pull"):
                     await self._record_quietly(
+                        repo,
                         delivery_id,
                         issue,
                         generation,
@@ -478,15 +506,16 @@ class ReceiverService:
                 )
         admission = AdmissionRecord(
             admission_id=self._id_factory(),
-            repo=self._repo,
+            repo=repo,
             issue_number=issue.number,
             delivery_id=delivery_id,
             generation=generation,
             trigger=trigger,
+            repo_config=repo_config,
         )
         delivery = DeliveryRecord(
             delivery_id=delivery_id,
-            repo=self._repo,
+            repo=repo,
             issue_number=issue.number,
             generation=generation,
             disposition="admitted",
@@ -504,7 +533,7 @@ class ReceiverService:
                     disposition="duplicate_delivery",
                     admission_id=raced.admission_id,
                 )
-            state = await self._journal.get_issue_state(self._repo, issue.number)
+            state = await self._journal.get_issue_state(repo, issue.number)
             return WebhookResult(
                 status=HTTPStatus.ACCEPTED,
                 disposition="duplicate_active",
@@ -777,16 +806,20 @@ class ReceiverService:
         generation so the same text pulls once.
         """
         results: list[WebhookResult] = []
-        for issue in await self._github.list_issues(self._repo, label="crew-task"):
-            generation = generation_digest(issue.title, issue.body)
-            delivery_id = f"pull:{self._repo}#{issue.number}:{generation}"
-            results.append(
-                await self.admit_issue(issue, delivery_id=delivery_id, trigger="pull")
-            )
+        for repo, repo_config in self._repo_configs.items():
+            for issue in await self._github.list_issues(repo, label="crew-task"):
+                generation = generation_digest(issue.title, issue.body)
+                delivery_id = f"pull:{repo}#{issue.number}:{generation}"
+                results.append(
+                    await self.admit_issue(
+                        issue, delivery_id=delivery_id, trigger="pull", repo=repo
+                    )
+                )
         return results
 
     async def _record_quietly(
         self,
+        repo: str,
         delivery_id: str,
         issue: Issue,
         generation: str,
@@ -797,7 +830,7 @@ class ReceiverService:
             await self._journal.record_delivery(
                 DeliveryRecord(
                     delivery_id=delivery_id,
-                    repo=self._repo,
+                    repo=repo,
                     issue_number=issue.number,
                     generation=generation,
                     disposition=disposition,

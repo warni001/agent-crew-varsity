@@ -572,7 +572,8 @@ def build_builder_agent(
                         judge_model,
                         instructions=JUDGE_INSTRUCTIONS,
                         model_settings=OpenAIResponsesModelSettings(
-                            openai_reasoning_effort=judge_reasoning_effort
+                            openai_reasoning_effort=judge_reasoning_effort,
+                            thinking_summary=True,
                         ),
                         retries=0,
                         capabilities=[_LogNarration(Role.JUDGE)],
@@ -737,6 +738,7 @@ def build_role_agents(
             return None
         return OpenAIResponsesModelSettings(
             openai_reasoning_effort=config.for_role(role).reasoning_effort,
+            thinking_summary=True,
             max_retries=0,
             cache=True,
             openai_prompt_cache_key=f"varsity:{role.value}:v1",

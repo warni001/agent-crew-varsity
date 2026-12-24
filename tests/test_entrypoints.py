@@ -844,3 +844,21 @@ def test_receiver_gate_wires_durable_flag_and_configured_knobs(
     assert isinstance(gate._unresolved, AzureTableUnresolvedRequestStore)
     assert gate._total_stop == Decimal("80")
     assert gate._deadline == datetime(2027, 1, 1, tzinfo=UTC)
+
+
+def test_repo_configs_rejects_key_without_owner() -> None:
+    with pytest.raises(Exception, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs(
+            {"VARSITY_REPO_CONFIGS": '{"other": {"sandbox_app": "ca-other"}}'}
+        )
+
+
+def test_repo_configs_rejects_trailing_hyphen_sandbox_app() -> None:
+    with pytest.raises(Exception, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs(
+            {
+                "VARSITY_REPO_CONFIGS": (
+                    '{"org/other": {"sandbox_app": "ca-rust-"}}'
+                )
+            }
+        )

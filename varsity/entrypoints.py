@@ -40,6 +40,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -191,8 +192,10 @@ def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
                 raise ValueError("expected a non-empty JSON object")
             configs = {}
             for repo, config in parsed_configs.items():
-                if not isinstance(repo, str):
-                    raise ValueError("repository names must be strings")
+                if not isinstance(repo, str) or not re.fullmatch(
+                    r"[^/\s]+/[^/\s]+", repo
+                ):
+                    raise ValueError("repository names must be owner/repo")
                 configs[repo] = RepoConfig.model_validate(config)
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(

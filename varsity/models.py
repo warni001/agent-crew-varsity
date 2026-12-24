@@ -64,7 +64,7 @@ class RepoConfig(_Contract):
     test_command: tuple[str, ...] = Field(
         default=("uv", "run", "pytest", "-q"), min_length=1
     )
-    sandbox_app: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    sandbox_app: str = Field(min_length=1, pattern=r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 
 
 class Admission(_Contract):

@@ -149,10 +149,11 @@ _DEFAULT_REPO_CONFIGS = {
 
 
 def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
-    """Build the explicit repo allowlist, preserving the single-repo override.
+    """Build the explicit repo allowlist, preserving legacy repo selection.
 
     New repositories are opt-in entries in ``_DEFAULT_REPO_CONFIGS``;
-    no webhook-provided name can create an entry.
+    no webhook-provided name can create an entry. The old default-repo
+    env value must not hide any additional configured entries.
     """
     from varsity.pipeline import PipelineConfig
     from varsity.sandbox_http import sandbox_app_name_from_url
@@ -169,7 +170,7 @@ def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
     )
     configs[_DEFAULT_REPO] = default
     selected_repo = env.get("VARSITY_GITHUB_REPO", "").strip()
-    if selected_repo:
+    if selected_repo and selected_repo != _DEFAULT_REPO:
         return {selected_repo: configs.get(selected_repo, default)}
     return configs
 

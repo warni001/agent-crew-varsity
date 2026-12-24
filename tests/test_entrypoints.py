@@ -1,11 +1,13 @@
 """Entrypoints: fail loud unconfigured, never fake success."""
 
 import io
+import json
 from pathlib import Path
 
 import pytest
 
 from varsity.entrypoints import (
+    ConfigurationError,
     RECEIVER_REQUIRED_ENV,
     TASK_REQUIRED_ENV,
     _MAX_WEBHOOK_BYTES,
@@ -64,27 +66,66 @@ def test_default_repo_config_allowlists_varsity_only() -> None:
     )
 
 
-def test_legacy_default_repo_env_keeps_added_allowlist_entries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_repo_configs_load_json_entries_and_preserve_selection() -> None:
     from varsity import entrypoints
 
     other = RepoConfig(test_command=("pytest", "-m", "other"), sandbox_app="ca-other")
-    monkeypatch.setattr(
-        entrypoints,
-        "_DEFAULT_REPO_CONFIGS",
+    raw_configs = json.dumps(
         {
-            entrypoints._DEFAULT_REPO: RepoConfig(
-                sandbox_app=entrypoints._DEFAULT_SANDBOX_APP
-            ),
-            "other/project": other,
-        },
+            entrypoints._DEFAULT_REPO: {
+                "sandbox_app": entrypoints._DEFAULT_SANDBOX_APP,
+            },
+            "other/project": {
+                "test_command": ["pytest", "-m", "other"],
+                "sandbox_app": "ca-other",
+            },
+        }
     )
 
-    configs = _repo_configs({"VARSITY_GITHUB_REPO": entrypoints._DEFAULT_REPO})
-
+    configs = _repo_configs(
+        {
+            "VARSITY_REPO_CONFIGS": raw_configs,
+            "VARSITY_GITHUB_REPO": entrypoints._DEFAULT_REPO,
+        }
+    )
     assert set(configs) == {entrypoints._DEFAULT_REPO, "other/project"}
+    assert configs[entrypoints._DEFAULT_REPO] == RepoConfig(
+        sandbox_app=entrypoints._DEFAULT_SANDBOX_APP
+    )
     assert configs["other/project"] == other
+
+    selected = _repo_configs(
+        {
+            "VARSITY_REPO_CONFIGS": raw_configs,
+            "VARSITY_GITHUB_REPO": "other/project",
+        }
+    )
+    assert selected == {"other/project": other}
+
+
+@pytest.mark.parametrize(
+    "raw_configs",
+    [
+        "{",
+        "[]",
+        "{}",
+        '{"other/project": {"sandbox_app": "ca-first"}, '
+        '"other/project": {"sandbox_app": "ca-second"}}',
+        '{"other/project": []}',
+        '{"other/project": {"sandbox_app": "ca-other", "extra": true}}',
+    ],
+)
+def test_repo_configs_reject_malformed_or_invalid_json(raw_configs: str) -> None:
+    with pytest.raises(ConfigurationError, match="VARSITY_REPO_CONFIGS"):
+        _repo_configs({"VARSITY_REPO_CONFIGS": raw_configs})
+
+
+def test_repo_configs_reject_unconfigured_selected_repo() -> None:
+    with pytest.raises(
+        ConfigurationError,
+        match="VARSITY_GITHUB_REPO.*not a configured repository",
+    ):
+        _repo_configs({"VARSITY_GITHUB_REPO": "other/project"})
 
 
 def test_pipeline_config_uses_attached_repo_settings() -> None:

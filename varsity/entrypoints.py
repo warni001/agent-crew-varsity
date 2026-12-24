@@ -151,27 +151,63 @@ _DEFAULT_REPO_CONFIGS = {
 def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
     """Build the explicit repo allowlist, preserving legacy repo selection.
 
-    New repositories are opt-in entries in ``_DEFAULT_REPO_CONFIGS``;
-    no webhook-provided name can create an entry. The old default-repo
-    env value must not hide any additional configured entries.
+    ``VARSITY_REPO_CONFIGS`` is authoritative when set. Otherwise the
+    existing Varsity-only config and its legacy environment overrides
+    remain the default. A non-default ``VARSITY_GITHUB_REPO`` selection
+    narrows the allowlist to that configured repository.
     """
     from varsity.pipeline import PipelineConfig
     from varsity.sandbox_http import sandbox_app_name_from_url
 
-    configs = dict(_DEFAULT_REPO_CONFIGS)
-    default = configs[_DEFAULT_REPO]
-    sandbox_url = env.get("VARSITY_SANDBOX_APP_URL", "").strip()
-    sandbox_app = (
-        sandbox_app_name_from_url(sandbox_url) if sandbox_url else default.sandbox_app
-    )
-    default = RepoConfig(
-        test_command=PipelineConfig.from_env(env).test_command,
-        sandbox_app=sandbox_app,
-    )
-    configs[_DEFAULT_REPO] = default
+    raw_configs = env.get("VARSITY_REPO_CONFIGS")
+    configs: dict[str, RepoConfig]
+    if raw_configs is None:
+        configs = dict(_DEFAULT_REPO_CONFIGS)
+        default = configs[_DEFAULT_REPO]
+        sandbox_url = env.get("VARSITY_SANDBOX_APP_URL", "").strip()
+        sandbox_app = (
+            sandbox_app_name_from_url(sandbox_url)
+            if sandbox_url
+            else default.sandbox_app
+        )
+        configs[_DEFAULT_REPO] = RepoConfig(
+            test_command=PipelineConfig.from_env(env).test_command,
+            sandbox_app=sandbox_app,
+        )
+    else:
+        try:
+            def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate JSON object key")
+                    result[key] = value
+                return result
+
+            parsed_configs = json.loads(
+                raw_configs, object_pairs_hook=unique_object
+            )
+            if not isinstance(parsed_configs, dict) or not parsed_configs:
+                raise ValueError("expected a non-empty JSON object")
+            configs = {}
+            for repo, config in parsed_configs.items():
+                if not isinstance(repo, str):
+                    raise ValueError("repository names must be strings")
+                configs[repo] = RepoConfig.model_validate(config)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(
+                "VARSITY_REPO_CONFIGS must be a non-empty JSON object mapping "
+                "repository names to valid RepoConfig settings"
+            ) from exc
+
     selected_repo = env.get("VARSITY_GITHUB_REPO", "").strip()
-    if selected_repo and selected_repo != _DEFAULT_REPO:
-        return {selected_repo: configs.get(selected_repo, default)}
+    if selected_repo:
+        if selected_repo not in configs:
+            raise ConfigurationError(
+                f"VARSITY_GITHUB_REPO {selected_repo!r} is not a configured repository"
+            )
+        if selected_repo != _DEFAULT_REPO:
+            return {selected_repo: configs[selected_repo]}
     return configs
 
 

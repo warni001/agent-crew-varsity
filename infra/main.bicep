@@ -78,6 +78,12 @@ param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-hellowo
 @description('Container image for the builder sandbox job, digest-pinned (<image>@sha256:<64 hex>) once real; placeholder until then. Kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
 param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('Deploy the Rust toolchain sandbox app (ca-<base>-sandbox-rust-app). Default false: creating it is an owner act (new billed app, even scale-to-zero). Flip with rustSandboxImage digest-pinned.')
+param deployRustSandbox bool = false
+
+@description('Container image for the Rust sandbox app, digest-pinned once real; placeholder until then. OWNER NUMBER.')
+param rustSandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
 @description('GitHub App ID for agent-crew-varsity (docs/github-app-setup.md). Owner-supplied via VARSITY_GITHUB_APP_ID; empty until the owner creates the App, in which case the entrypoints fail loud rather than run unconfigured. Not a secret.')
 param githubAppId string = ''
 
@@ -153,6 +159,7 @@ var reconcileJobName = 'ca-${baseName}-reconcile'
 var smokeJobName = 'ca-${baseName}-smoke'
 var taskAppName = 'ca-${baseName}-task-app'
 var sandboxAppName = 'ca-${baseName}-sandbox-app'
+var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'
 var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
@@ -1175,6 +1182,59 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
   }
 }
 
+
+// Rust toolchain sandbox app (owner Dec 25, 2026): same shape
+// and isolation as sandboxApp, Rust image. Conditional: absent
+// until the owner flips deployRustSandbox with a digest pin.
+resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployRustSandbox) {
+  name: rustSandboxAppName
+  location: location
+  properties: {
+    managedEnvironmentId: containerEnv.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: false
+        targetPort: 8080
+        transport: 'auto'
+      }
+    }
+    template: {
+      containers: [
+        {
+          name: 'sandbox'
+          image: rustSandboxImage
+          command: ['python', '-m', 'varsity.sandbox_http']
+          // Same 2 vCPU / 4 GiB as sandboxApp; cargo builds may
+          // want more -- OWNER NUMBER before first Rust repo.
+          resources: { cpu: json('2'), memory: '4Gi' }
+          env: [
+            { name: 'VARSITY_SANDBOX_MODE', value: 'app' }
+            { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'PORT', value: '8080' }
+            { name: 'PATH', value: '/home/varsity/.cargo/bin:/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
+            { name: 'HOME', value: '/home/varsity' }
+            { name: 'CARGO_HOME', value: '/home/varsity/.cargo' }
+            { name: 'RUSTUP_HOME', value: '/home/varsity/.rustup' }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 1
+        cooldownPeriod: 300
+        pollingInterval: 30
+        rules: [
+          {
+            name: 'http-scale'
+            http: { metadata: { concurrentRequests: '1' } }
+          }
+        ]
+      }
+    }
+  }
+}
+
 // Narrow job-operator custom role (issue #12), replacing
 // resource-scoped Contributor (full management plane on the job)
 // on receiver->task, task->sandbox, and task->itself. Actions are
@@ -1409,6 +1469,7 @@ output receiverUrl string = 'https://${receiverApp.properties.configuration.ingr
 output taskJobName string = taskJob.name
 output taskAppName string = taskApp.name
 output sandboxAppName string = sandboxApp.name
+output rustSandboxAppName string = deployRustSandbox ? rustSandboxApp.name : ''
 output admissionQueueName string = admissionQueueName
 output sandboxJobName string = sandboxJob.name
 output reconcileJobName string = reconcileJob.name

@@ -49,7 +49,6 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.trajectory_judge import AllGood, Steer, TrajectoryJudge
-from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
@@ -119,7 +118,7 @@ HEADLESS_TEXT = (
     "retry variations hoping."
 )
 WRAP_UP_TEXT = (
-    "Budget limit reached. Stop tool work. Report: files changed, what each change "
+    "Limit reached. Stop tool work. Report: files changed, what each change "
     "does, exact verification commands you ran with observed results, and what is "
     "unfinished or blocked. Do not claim the task is done."
 )
@@ -578,8 +577,8 @@ def build_builder_agent(
     if gate is not None:
         gate_capability = gate.capability()
         capabilities.append(gate_capability)
-        # ~30 tokens/request pacing signal; dollar gate is authority.
-        capabilities.append(ReportRemainingBudget(gate_capability))
+        # No budget reporting: gate enforces silently, no role
+        # thinks about money (owner, Dec 25, 2026).
         if judge_model is not None:
             # Judge only with a gate: a billable judge must never
             # pair with the gate=None scripted canary.

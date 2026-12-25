@@ -683,9 +683,14 @@ class _LogNarration(AbstractCapability[Any]):
     ) -> Any:
         for part in response.parts:
             if isinstance(part, TextPart):
-                _LOG.info("narration role=%s %s", self.role.value, part.content)
-            elif isinstance(part, ThinkingPart) and part.content:
-                _LOG.info("thinking role=%s %s", self.role.value, part.content)
+                kind = "narration"
+            elif isinstance(part, ThinkingPart):
+                kind = "thinking"
+            else:
+                continue
+            for line in part.content.splitlines():
+                if line:
+                    _LOG.info("%s role=%s %s", kind, self.role.value, line)
         return response
 
 

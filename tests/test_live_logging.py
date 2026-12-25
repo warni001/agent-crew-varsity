@@ -92,8 +92,17 @@ async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(
             request_context=None,
             response=ModelResponse(
                 parts=[
-                    TextPart("I will inspect the target"),
-                    ThinkingPart("I should inspect the target"),
+                    TextPart(
+                        "I will inspect the target\n\n"
+                        "  I will keep this spacing  \n\n"
+                        "   \n"
+                        "I will report the result"
+                    ),
+                    ThinkingPart(
+                        "I should inspect the target\n\n"
+                        "  I should keep this spacing  \n\n"
+                        "I should report the result"
+                    ),
                     ThinkingPart(""),
                     ToolCallPart(tool_name="read_file", args={"path": "x.py"}),
                 ]
@@ -101,7 +110,12 @@ async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(
         )
     assert [record.getMessage() for record in caplog.records] == [
         "narration role=planner I will inspect the target",
+        "narration role=planner   I will keep this spacing  ",
+        "narration role=planner " + " " * 3,
+        "narration role=planner I will report the result",
         "thinking role=planner I should inspect the target",
+        "thinking role=planner   I should keep this spacing  ",
+        "thinking role=planner I should report the result",
     ]
 
     caplog.clear()

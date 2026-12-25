@@ -129,3 +129,30 @@ USER varsity
 # explicit command override validated by
 # varsity.isolation.validate_sandbox_spec.
 CMD ["varsity-sandbox"]
+
+# Rust toolchain sandbox (owner Dec 25, 2026: ready for next
+# incarnation). Same boundary shell and isolation as sandbox;
+# adds rustup stable + clippy/rustfmt. Registry index and a
+# std-only build are pre-warmed so the first admission does not
+# pay cold-toolchain costs; per-repo dependency pre-warm is a
+# shortcut: no target repo yet, upgrade when one is onboarded
+# (bake its Cargo.lock fetch + target/ here).
+FROM sandbox AS sandbox-rust
+
+ENV RUSTUP_HOME=/home/varsity/.rustup \
+    CARGO_HOME=/home/varsity/.cargo \
+    PATH="/home/varsity/.cargo/bin:$PATH"
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain stable \
+        --component clippy --component rustfmt \
+    && cargo new --bin /tmp/warm \
+    && cargo build --manifest-path /tmp/warm/Cargo.toml \
+    && rm -rf /tmp/warm \
+    && chown -R varsity:varsity /home/varsity/.rustup /home/varsity/.cargo
+
+USER varsity

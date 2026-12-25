@@ -96,3 +96,20 @@ def test_sandbox_smoke_uses_baked_venv_no_download() -> None:
     assert "uv sync" not in smoke.replace("# uv sync here", "")
     assert smoke.count("uv run --no-sync --project /app") == 2
     assert "UV_OFFLINE=1" in smoke
+
+
+def test_rust_sandbox_target_and_conditional_app() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    rust = dockerfile.split("FROM sandbox AS sandbox-rust", 1)[1]
+    # Toolchain + clippy present, boundary user restored.
+    assert "--component clippy" in rust
+    assert rust.rstrip().endswith("USER varsity")
+    bicep = (ROOT / "infra" / "main.bicep").read_text()
+    # Rust app absent until owner flips the switch: creating a
+    # billed app is never a merge side effect.
+    assert "param deployRustSandbox bool = false" in bicep
+    assert "if (deployRustSandbox)" in bicep
+    assert "sandbox-rust-app" in bicep
+    images = (ROOT / ".github" / "workflows" / "images.yml").read_text()
+    assert "sandbox-rust" in images
+    assert "rust-sandbox-smoke-ok" in images

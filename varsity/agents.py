@@ -24,13 +24,19 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    RetryOnModelErrors,
+    on_event,
+)
 from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
@@ -76,6 +82,18 @@ _LOG = logging.getLogger(__name__)
 # omitting usage_limits would silently restore the core default
 # request_limit=50.
 NO_USAGE_LIMITS = UsageLimits(request_limit=None)
+
+
+def _connection_retry() -> RetryOnModelErrors[Any]:
+    # shortcut: 2 retries at 100ms while the drop rate is unknown; revisit after measuring it.
+    return RetryOnModelErrors(
+        retry_on=(ModelConnectionError,),
+        max_attempts=3,
+        initial_delay=0.1,
+        max_delay=0.1,
+    )
+
+
 # Max effort every pipeline role: the dollar gate bounds the cost of
 # thinking harder, and a weaker plan or prescription wastes builder
 # spend downstream of it. The trajectory judge has its own effort.
@@ -553,7 +571,10 @@ def build_builder_agent(
     the overflow backstop. No tool budgets, output bands, or
     cost-sized compaction that could strand a legitimate run.
     """
-    capabilities: list[Any] = [_LogNarration(Role.BUILDER)]
+    capabilities: list[Any] = [
+        _connection_retry(),
+        _LogNarration(Role.BUILDER),
+    ]
     if gate is not None:
         gate_capability = gate.capability()
         capabilities.append(gate_capability)
@@ -574,7 +595,10 @@ def build_builder_agent(
                             thinking_summary=True,
                         ),
                         retries=0,
-                        capabilities=[_LogNarration(Role.JUDGE)],
+                        capabilities=[
+                            _connection_retry(),
+                            _LogNarration(Role.JUDGE),
+                        ],
                     ),
                     window=JUDGE_WINDOW,
                     on_verdict=_log_judge_verdict,
@@ -773,7 +797,11 @@ def build_role_agents(
             model_settings=settings(Role.PLANNER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=[*capabilities, _LogNarration(Role.PLANNER)],
+            capabilities=[
+                *capabilities,
+                _connection_retry(),
+                _LogNarration(Role.PLANNER),
+            ],
         ),
         builder=build_builder_agent(
             resolved[Role.BUILDER],
@@ -791,7 +819,11 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=[*capabilities, _LogNarration(Role.REVIEWER)],
+            capabilities=[
+                *capabilities,
+                _connection_retry(),
+                _LogNarration(Role.REVIEWER),
+            ],
         ),
         fault_router=Agent(
             resolved[Role.REVIEWER],
@@ -801,7 +833,11 @@ def build_role_agents(
             model_settings=settings(Role.REVIEWER),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=[*capabilities, _LogNarration(Role.REVIEWER)],
+            capabilities=[
+                *capabilities,
+                _connection_retry(),
+                _LogNarration(Role.REVIEWER),
+            ],
         ),
         auditor=Agent(
             resolved[Role.AUDITOR],
@@ -811,6 +847,10 @@ def build_role_agents(
             model_settings=settings(Role.AUDITOR),
             retries={'tools': 1, 'output': 1},
             end_strategy='early',
-            capabilities=[*capabilities, _LogNarration(Role.AUDITOR)],
+            capabilities=[
+                *capabilities,
+                _connection_retry(),
+                _LogNarration(Role.AUDITOR),
+            ],
         ),
     )

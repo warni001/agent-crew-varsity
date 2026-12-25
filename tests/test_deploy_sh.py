@@ -633,3 +633,10 @@ def test_drone_swarm_repo_config_and_webhook() -> None:
     assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' in bicep
     assert "cargo clippy --all-targets" in bicep
     assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()
+
+
+def test_deploy_rust_sandbox_toggle() -> None:
+    deploy = _DEPLOY_SH.read_text()
+    assert "DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|" in deploy
+    assert 'DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")' in deploy
+    assert "DEPLOY_RUST_SANDBOX=true needs RUST_SANDBOX_IMAGE" in deploy

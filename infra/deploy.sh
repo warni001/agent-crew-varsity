@@ -95,6 +95,8 @@
 # defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   DEPLOY_LUNA (false skips Luna provisioning, not reviewer routing),
+#   DEPLOY_RUST_SANDBOX (true = Rust sandbox app; needs
+#   RUST_SANDBOX_IMAGE digest-pinned), RUST_SANDBOX_IMAGE,
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
 #   VARSITY_ASTRA_CAPACITY, VARSITY_LUNA_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
@@ -150,7 +152,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_LUNA|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_LUNA|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -175,7 +177,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in DEPLOY_LUNA VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
+for _var in DEPLOY_LUNA DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -200,6 +202,10 @@ export BASE_NAME
 case "$VARSITY_TASK_TRANSPORT" in job|queue) ;; *) echo "error: VARSITY_TASK_TRANSPORT must be job or queue." >&2; exit 1;; esac
 case "$VARSITY_TRANSPORT" in mailbox|http) ;; *) echo "error: VARSITY_TRANSPORT must be mailbox or http." >&2; exit 1;; esac
 case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_AUTO_MERGE_ARMING must be on or off." >&2; exit 1;; esac
+case "${DEPLOY_RUST_SANDBOX:-false}" in true|false) ;; *) echo "error: DEPLOY_RUST_SANDBOX must be true or false." >&2; exit 1;; esac
+if [ "${DEPLOY_RUST_SANDBOX:-false}" = true ] && [ -z "${RUST_SANDBOX_IMAGE:-}" ]; then
+  echo "error: DEPLOY_RUST_SANDBOX=true needs RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>); refusing." >&2; exit 1
+fi
 
 # Both images are digest pins (<image>@sha256:<64 hex>); the
 # sandbox contract is enforced again by
@@ -608,6 +614,10 @@ DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --par
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."
+fi
+if [ "${DEPLOY_RUST_SANDBOX:-false}" = "true" ]; then
+  DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")
+  echo "DEPLOY_RUST_SANDBOX=true: deploying Rust sandbox app with $RUST_SANDBOX_IMAGE."
 fi
 # Capture status instead of dying under set -e: a Failed record
 # can be the known RequestConflict no-op, or the first-bootstrap

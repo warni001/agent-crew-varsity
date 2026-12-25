@@ -18,6 +18,7 @@ import secrets
 from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -327,12 +328,12 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
     }
 
 
-# Context-growth trigger (owner, Dec 23, 2026) and judge window.
+# Builder spend trigger (owner, Dec 24, 2026) and judge window.
 # No output cap (owner, Dec 21): reasoning tokens count against
 # max_tokens; a 1,024 cap killed a builder run. The judge defaults to
 # Astra at medium effort; actual usage is charged at its deployment's
 # rates.
-JUDGE_CONTEXT_GROWTH = 100_000
+JUDGE_SPEND_THRESHOLD = Decimal("0.20")
 JUDGE_WINDOW = 20_000
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
 You are shown the most recent slice of its trajectory as JSON entries.
@@ -346,8 +347,8 @@ work drifting off the plan; claiming verification without running it."""
 
 # Harness shell housekeeping while a background command runs:
 # status/output/log_clears polling is not builder trajectory and
-# must not advance context growth or trigger an evaluation (owner,
-# Dec 23, 2026: judge is useful, AllGood on polling is waste).
+# must not advance spend or trigger an evaluation (owner, Dec 23, 2026:
+# judge is useful, AllGood on polling is waste).
 _POLLING_MARKERS = (
     ".pydantic-ai-harness/shell/",
     "status.json",
@@ -363,8 +364,8 @@ def _is_polling(text: str) -> bool:
 def _judge_worthy_digest(prompt: str) -> str:
     """Digest of the trajectory with polling lines removed.
 
-    Equal digests across context-growth triggers mean nothing
-    judge-worthy happened since the last evaluation; skip the billed call.
+    Equal digests across spend triggers mean nothing judge-worthy
+    happened since the last evaluation; skip the billed call.
     """
     kept = [line for line in prompt.splitlines() if not _is_polling(line)]
     return hashlib.sha256("\n".join(kept).encode()).hexdigest()
@@ -387,16 +388,13 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
     _last_evaluated: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    # Baseline starts at zero: a run born with a large context gets
-    # judged once it crosses the growth threshold, not threshold
-    # beyond wherever it happened to start.
-    _last_context_tokens: int = field(
-        default=0, init=False, repr=False, compare=False
+    _builder_spend_since_verdict: Decimal = field(
+        default=Decimal("0"), init=False, repr=False, compare=False
     )
-    _pending_context_tokens: int | None = field(
+    _pending_builder_spend: Decimal | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    _queued_response: tuple[Any, Any, Any, int] | None = field(
+    _queued_response: tuple[Any, Any, Any] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -404,46 +402,43 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         self, ctx: Any, *, request_context: Any, response: Any
     ) -> Any:
         # Polling-only responses are not builder work and do not advance
-        # the baseline, even if their reported context is large.
-        calls = [part for part in response.parts
-                 if isinstance(part, ToolCallPart)]
+        # spend, even if their reported usage is large.
+        calls = [
+            part for part in response.parts if isinstance(part, ToolCallPart)
+        ]
         if calls and all(_is_polling(str(part.args)) for part in calls):
             return response
 
-        usage = getattr(response, "usage", None)
-        context_tokens = getattr(usage, "input_tokens", None)
-        if (
-            not isinstance(context_tokens, int)
-            or isinstance(context_tokens, bool)
-            or context_tokens < 0
-        ):
-            return response
-        if context_tokens < self._last_context_tokens:
-            # Compaction shrank the context; growth measures from the
-            # trough, not from a pre-compaction peak.
-            self._last_context_tokens = context_tokens
-            return response
-        if context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH:
+        # Reuse the gate's request-pricing callback without charging twice.
+        price = self.gate.capability().price
+        if price is None:
+            raise RuntimeError("spend gate has no request price function")
+        request_spend = price(response)
+        if request_spend is None:
+            raise RuntimeError("spend gate did not price builder response")
+        self._builder_spend_since_verdict += request_spend
+        if self._builder_spend_since_verdict < JUDGE_SPEND_THRESHOLD:
             return response
         if self._work is not None and self._work.state == "running":
             # Preserve the latest trigger while an evaluation is in
             # flight; a final builder response may be the last chance to
-            # judge the additional context growth.
-            self._queued_response = (ctx, request_context, response, context_tokens)
+            # judge the additional builder spend.
+            self._queued_response = (ctx, request_context, response)
             return response
 
         # Delegate only threshold-qualified responses to Harness. Its
         # one-request cadence then supplies the existing window,
         # digest, and in-flight evaluation behavior without adding a
         # second trigger.
-        self._pending_context_tokens = context_tokens
+        builder_spend = self._builder_spend_since_verdict
+        self._pending_builder_spend = builder_spend
         try:
             return await super().after_model_request(
                 ctx, request_context=request_context, response=response
             )
         finally:
-            if self._pending_context_tokens == context_tokens:
-                self._pending_context_tokens = None
+            if self._pending_builder_spend == builder_spend:
+                self._pending_builder_spend = None
 
     async def _evaluate(
         self,
@@ -451,8 +446,8 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         prompt: str,
         usage_limits: UsageLimits | None,
     ) -> None:
-        context_tokens = self._pending_context_tokens
-        self._pending_context_tokens = None
+        builder_spend = self._pending_builder_spend
+        self._pending_builder_spend = None
         process_queued = True
         try:
             digest = _judge_worthy_digest(prompt)
@@ -461,7 +456,7 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
                     "trajectory judge evaluation skipped: "
                     "nothing judge-worthy since last verdict"
                 )
-                if context_tokens is not None:
+                if builder_spend is not None:
                     ctx.usage.requests -= 1
                 return
             self._last_evaluated = digest
@@ -469,7 +464,7 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
                 await self.gate.preflight_charge()
             except AdmissionsBlockedError as exc:
                 _LOG.info("trajectory judge evaluation refused: %s", exc)
-                if context_tokens is not None:
+                if builder_spend is not None:
                     ctx.usage.requests -= 1
                 return
             try:
@@ -477,8 +472,9 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
             except Exception as exc:
                 _LOG.warning("trajectory judge evaluation failed: %s", exc)
                 return
-            if context_tokens is not None:
-                self._last_context_tokens = context_tokens
+            if builder_spend is not None:
+                # Retain spend billed while this verdict ran for the next one.
+                self._builder_spend_since_verdict -= builder_spend
         except CancelledError:
             process_queued = False
             raise
@@ -491,14 +487,15 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         self._queued_response = None
         if queued is None:
             return
-        ctx, request_context, response, context_tokens = queued
-        if context_tokens - self._last_context_tokens < JUDGE_CONTEXT_GROWTH:
+        if self._builder_spend_since_verdict < JUDGE_SPEND_THRESHOLD:
             return
+        ctx, request_context, response = queued
 
         # The current evaluation is done, so let Harness schedule the saved
         # response as the next evaluation instead of discarding it as busy.
         self._work = None
-        self._pending_context_tokens = context_tokens
+        builder_spend = self._builder_spend_since_verdict
+        self._pending_builder_spend = builder_spend
         try:
             await super().after_model_request(
                 ctx, request_context=request_context, response=response
@@ -506,8 +503,8 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         except Exception as exc:
             _LOG.warning("queued trajectory judge evaluation could not start: %s", exc)
         finally:
-            if self._pending_context_tokens == context_tokens:
-                self._pending_context_tokens = None
+            if self._pending_builder_spend == builder_spend:
+                self._pending_builder_spend = None
 
     async def _judge_verdict(
         self,

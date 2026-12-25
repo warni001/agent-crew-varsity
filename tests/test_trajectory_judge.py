@@ -1,6 +1,7 @@
-"""Context-growth trigger tests for the charged trajectory judge."""
+"""Spend-trigger tests for the charged trajectory judge."""
 
 import asyncio
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,7 +12,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 
-from varsity.agents import JUDGE_CONTEXT_GROWTH, build_builder_agent
+from varsity.agents import JUDGE_SPEND_THRESHOLD, build_builder_agent
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
@@ -27,10 +28,13 @@ def _scripted(model_name: str) -> FunctionModel:
 
 
 def _judge() -> Any:
+    prices = PriceTable.load_default()
+    for tier in prices.deployments["gpt-6-luna"].tiers:
+        tier.input_per_million = Decimal("1")
     agent = build_builder_agent(
-        _scripted("builder-test"),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default()),
-        judge_model=_scripted("judge-test"),
+        _scripted("gpt-6-luna"),
+        gate=SpendGate(InMemorySpendStore(), prices),
+        judge_model=_scripted("gpt-6.3-astra"),
     )
     root: Any = agent.root_capability
     return next(
@@ -53,7 +57,7 @@ def _response(input_tokens: int, content: str) -> ModelResponse:
     return ModelResponse(
         parts=[TextPart(content)],
         usage=RequestUsage(input_tokens=input_tokens),
-        model_name="builder-test",
+        model_name="gpt-6-luna",
     )
 
 
@@ -81,55 +85,57 @@ def _record_evaluations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return evaluated
 
 
-async def test_evaluation_fires_at_exactly_100k_context_growth(
+async def test_evaluation_fires_at_exactly_twenty_cents_of_builder_spend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    assert JUDGE_CONTEXT_GROWTH == 100_000
-    baseline = 0  # growth measured from zero, not first response
+    assert JUDGE_SPEND_THRESHOLD == Decimal("0.20")
 
-    await _send(judge, ctx, _response(baseline, "baseline"))
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH - 1, "below threshold"),
-    )
+    # The test price table is $1/M input tokens: this request costs
+    # $0.199999, even though its context exceeds the old token trigger.
+    await _send(judge, ctx, _response(199_999, "below threshold"))
     assert evaluated == []
 
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH, "at threshold"),
-    )
+    await _send(judge, ctx, _response(1, "at threshold"))
     assert len(evaluated) == 1
 
 
-async def test_turn_count_alone_does_not_trigger_evaluation(
+async def test_large_context_growth_below_spend_threshold_does_not_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 0
-    await _send(judge, ctx, _response(baseline, "baseline"))
 
-    # Many builder requests, but the latest context remains below +100k.
-    for growth in range(500, JUDGE_CONTEXT_GROWTH, 500):
-        await _send(judge, ctx, _response(baseline + growth, "builder work"))
+    # 150,000 input tokens exceed the former 100k trigger but cost only $0.15.
+    await _send(judge, ctx, _response(150_000, "large context, low spend"))
 
     assert evaluated == []
 
 
-async def test_polling_only_response_does_not_advance_growth(
+async def test_many_builder_requests_below_spend_threshold_do_not_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 0
-    await _send(judge, ctx, _response(baseline, "baseline"))
+
+    # 300 requests at $0.0005 each total $0.15.
+    for _ in range(300):
+        await _send(judge, ctx, _response(500, "builder work"))
+
+    assert evaluated == []
+
+
+async def test_polling_only_response_does_not_advance_builder_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evaluated = _record_evaluations(monkeypatch)
+    judge = _judge()
+    ctx = _context()
+    await _send(judge, ctx, _response(150_000, "builder work"))
 
     polling = ModelResponse(
         parts=[
@@ -139,21 +145,14 @@ async def test_polling_only_response_does_not_advance_growth(
             )
         ],
         usage=RequestUsage(input_tokens=1_000_000),
-        model_name="builder-test",
+        model_name="gpt-6-luna",
     )
     assert await _send(judge, ctx, polling) is polling
-
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH - 1, "still below"),
-    )
     assert evaluated == []
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH, "at threshold"),
-    )
+
+    await _send(judge, ctx, _response(49_999, "still below"))
+    assert evaluated == []
+    await _send(judge, ctx, _response(1, "at threshold"))
     assert len(evaluated) == 1
 
 
@@ -163,34 +162,18 @@ async def test_digest_identical_window_skips_billed_evaluation(
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 5_000
-    await _send(judge, ctx, _response(baseline, "same trajectory"))
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH, "same trajectory"),
-    )
+    await _send(judge, ctx, _response(200_000, "same trajectory"))
     assert len(evaluated) == 1
 
-    # Another threshold crossing with the same judge-worthy transcript
-    # must still be skipped by the existing digest check without leaking
-    # Harness's request claim.
+    # Another $0.20 trigger with the same judge-worthy transcript skips
+    # the billed call without leaking Harness's request claim.
     requests_before_skip = ctx.usage.requests
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + 2 * JUDGE_CONTEXT_GROWTH, "same trajectory"),
-    )
+    await _send(judge, ctx, _response(200_000, "same trajectory"))
     assert len(evaluated) == 1
     assert ctx.usage.requests == requests_before_skip
 
-    # The baseline remains at the last verdict, so a changed window at
-    # this context size is still eligible.
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + 2 * JUDGE_CONTEXT_GROWTH, "changed trajectory"),
-    )
+    # A digest skip is not a verdict, so accumulated spend remains eligible.
+    await _send(judge, ctx, _response(1, "changed trajectory"))
     assert len(evaluated) == 2
     assert ctx.usage.requests == requests_before_skip
 
@@ -201,51 +184,30 @@ async def test_blocked_preflight_releases_request_claim(
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 2_000
-    await _send(judge, ctx, _response(baseline, "baseline"))
 
     async def refuse_charge() -> None:
         raise AdmissionsBlockedError("blocked")
 
     monkeypatch.setattr(judge.gate, "preflight_charge", refuse_charge)
-    await _send(
-        judge,
-        ctx,
-        _response(baseline + JUDGE_CONTEXT_GROWTH, "blocked evaluation"),
-    )
+    await _send(judge, ctx, _response(200_000, "blocked evaluation"))
 
     assert evaluated == []
     assert ctx.usage.requests == 0
 
 
-async def test_context_growth_baseline_resets_after_each_verdict(
+async def test_builder_spend_baseline_resets_after_each_verdict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    baseline = 10_000
-    first_verdict_context = baseline + JUDGE_CONTEXT_GROWTH
 
-    await _send(judge, ctx, _response(baseline, "baseline"))
-    await _send(
-        judge,
-        ctx,
-        _response(first_verdict_context, "first verdict window"),
-    )
+    await _send(judge, ctx, _response(200_000, "first verdict"))
     assert len(evaluated) == 1
 
-    await _send(
-        judge,
-        ctx,
-        _response(first_verdict_context + JUDGE_CONTEXT_GROWTH - 1, "next window"),
-    )
+    await _send(judge, ctx, _response(199_999, "below fresh threshold"))
     assert len(evaluated) == 1
-    await _send(
-        judge,
-        ctx,
-        _response(first_verdict_context + JUDGE_CONTEXT_GROWTH, "later verdict window"),
-    )
+    await _send(judge, ctx, _response(1, "second verdict"))
     assert len(evaluated) == 2
 
 
@@ -299,31 +261,15 @@ async def test_final_qualifying_response_is_queued_while_evaluation_runs(
     ctx.durability.active = False
     in_flight = InFlight()
     ctx.in_flight = in_flight
-    baseline = 3_000
-    active_context = baseline + JUDGE_CONTEXT_GROWTH
-    final_context = active_context + 2 * JUDGE_CONTEXT_GROWTH
 
-    await _send(judge, ctx, _response(baseline, "baseline"))
     ctx.run_step = 1
-    await _send(
-        judge,
-        ctx,
-        _response(active_context, "active evaluation response"),
-    )
+    await _send(judge, ctx, _response(200_000, "active evaluation response"))
     await first_started.wait()
 
     ctx.run_step = 2
-    await _send(
-        judge,
-        ctx,
-        _response(active_context + JUDGE_CONTEXT_GROWTH, "superseded response"),
-    )
+    await _send(judge, ctx, _response(100_000, "superseded response"))
     ctx.run_step = 3
-    await _send(
-        judge,
-        ctx,
-        _response(final_context, "final builder response"),
-    )
+    await _send(judge, ctx, _response(100_000, "final builder response"))
     assert judge._queued_response is not None
     assert evaluated == []
 
@@ -335,5 +281,5 @@ async def test_final_qualifying_response_is_queued_while_evaluation_runs(
     assert "active evaluation response" in evaluated[0]
     assert "final builder response" in evaluated[1]
     assert "superseded response" not in evaluated[1]
-    assert judge._last_context_tokens == final_context
+    assert judge._builder_spend_since_verdict == Decimal("0")
     assert judge._queued_response is None

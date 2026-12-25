@@ -625,3 +625,11 @@ def test_operator_foundry_review_grant() -> None:
     root = _DEPLOY_SH.parent.parent
     assert "VARSITY_OPERATOR_PRINCIPAL_ID=a37a7577-76c3-4ed1-a0e7-5f41bbd695bc" in (root / ".env.example").read_text()
     assert "VARSITY_OPERATOR_PRINCIPAL_ID" in _DEPLOY_SH.read_text()
+
+
+def test_drone_swarm_repo_config_and_webhook() -> None:
+    bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
+    assert '"warni001/drone-swarm"' in bicep
+    assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' in bicep
+    assert "cargo clippy --all-targets" in bicep
+    assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()

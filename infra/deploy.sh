@@ -657,7 +657,7 @@ if [ -n "$WEBHOOK_SECRET" ]; then
     echo "warning: no ingress FQDN for $RECEIVER_APP yet (first bootstrap?); re-run deploy.sh to register the webhook." >&2
   elif [ "$GH_OK" = true ]; then
     WEBHOOK_URL="https://$WEBHOOK_FQDN/"
-   for GITHUB_REPO in warni001/agent-crew-varsity warni001/crowsglass; do
+   for GITHUB_REPO in warni001/agent-crew-varsity warni001/crowsglass warni001/drone-swarm; do
     HOOK_IDS="$(gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | select(.config.url | test("azurecontainerapps\\.io")) | .id' 2>/dev/null || true)"
     HOOK_COUNT="$(printf '%s' "$HOOK_IDS" | grep -c . || true)"
     if [ "$HOOK_COUNT" -gt 1 ]; then

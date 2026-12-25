@@ -141,7 +141,7 @@ param operatorPrincipalId string = ''
 
 // Multi-repo allowlist (issue #163): JSON mapping owner/repo to
 // RepoConfig. Authoritative when set; receiver routes by repo.
-param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"}}'
+param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"ca-varsity-sandbox-rust-app"}}'
 
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'

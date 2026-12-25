@@ -9,11 +9,15 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import pydantic_ai.capabilities.retry_on_model_errors as retry_on_model_errors
 from pydantic import ValidationError
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import RetryOnModelErrors
+from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -1538,3 +1542,208 @@ async def test_auditor_exception_is_a_finding_not_silence(
         for f in outcome.findings
     )
     assert outcome.evidence_branch == "stall/1-adm1"
+
+
+def _retry_test_models(
+    failures: Sequence[BaseException], output: Any, calls: list[int]
+) -> dict[Role, FunctionModel]:
+    pending = deque(failures)
+    model_name = "gpt-6.2-sol"
+
+    async def respond(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        calls.append(len(calls) + 1)
+        if pending:
+            raise pending.popleft()
+        parts = (
+            [TextPart(output)]
+            if isinstance(output, str)
+            else [ToolCallPart(info.output_tools[0].name, output)]
+        )
+        return ModelResponse(
+            parts=parts,
+            usage=RequestUsage(input_tokens=100, output_tokens=20),
+            model_name=model_name,
+        )
+
+    model = FunctionModel(respond, model_name=model_name)
+    return {
+        role: model
+        for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
+    }
+
+
+def _stub_model_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def no_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(retry_on_model_errors, "_agent_graph_sleep", no_sleep)
+    return delays
+
+
+@pytest.mark.parametrize(
+    ("agent_name", "role", "output"),
+    [
+        ("planner", Role.PLANNER, PLAN),
+        ("builder", Role.BUILDER, {"summary": "done"}),
+        ("reviewer", Role.REVIEWER, APPROVE),
+        (
+            "auditor",
+            Role.AUDITOR,
+            {
+                "target": "implementation",
+                "rationale": "evidence",
+                "prescribed_change": "fix it",
+            },
+        ),
+        ("fault_router", Role.REVIEWER, {"fault_target": "build", "quote": "Bug"}),
+        ("judge", Role.JUDGE, {}),
+    ],
+)
+async def test_connection_errors_retry_for_each_role(
+    agent_name: str,
+    role: Role,
+    output: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelConnectionError("gpt-6.2-sol", "connection dropped")],
+        output,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        total_stop_usd=None,
+        deadline=None,
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    if agent_name == "judge":
+        root: Any = agents.builder.root_capability
+        judge: Any = next(
+            capability
+            for capability in root.capabilities
+            if type(capability).__name__ == "_ChargedTrajectoryJudge"
+        )
+        context: Any = SimpleNamespace(
+            conversation_id="retry-conversation",
+            deps=AdmissionDeps(admission_id="retry-adm", role=Role.BUILDER),
+        )
+        await gate.preflight_charge()
+        result, _ = await judge._judge_verdict(context, "retry", None)
+        assert type(result).__name__ == "AllGood"
+        charged_role = Role.JUDGE
+    else:
+        role_agent: Any = getattr(agents, agent_name)
+        deps = AdmissionDeps(admission_id="retry-adm", role=role)
+        if agent_name == "builder":
+            builder_root: Any = agents.builder.root_capability
+            retry_capability = next(
+                capability
+                for capability in builder_root.capabilities
+                if isinstance(capability, RetryOnModelErrors)
+            )
+            role_agent = Agent(
+                models[Role.BUILDER],
+                deps_type=AdmissionDeps,
+                output_type=BuildReport,
+                capabilities=[gate.capability(), retry_capability],
+            )
+        result = await role_agent.run("retry", deps=deps)
+        if role is Role.PLANNER:
+            assert result.output.approach == "smallest change"
+        elif role is Role.BUILDER:
+            assert result.output.summary == "done"
+        elif role is Role.REVIEWER and agent_name == "reviewer":
+            assert result.output == APPROVE
+        elif role is Role.REVIEWER:
+            assert result.output.quote == "Bug"
+        else:
+            assert result.output.prescribed_change == "fix it"
+        charged_role = role
+
+    assert calls == [1, 2]
+    assert len(delays) == 1
+    assert 0 < delays[0] <= 0.1
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].role is charged_role
+    assert events[0].failed_attempt is False
+    assert await gate.unresolved_for("retry-adm") is None
+    await gate.check_admission()
+
+
+async def test_connection_retries_exhausted_preserve_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    errors = [
+        ModelConnectionError("gpt-6.2-sol", f"drop {attempt}")
+        for attempt in range(1, 4)
+    ]
+    models = _retry_test_models(errors, PLAN, calls)
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        total_stop_usd=None,
+        deadline=None,
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    with pytest.raises(ModelConnectionError) as raised:
+        await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(admission_id="retry-exhausted", role=Role.PLANNER),
+        )
+
+    assert raised.value is errors[-1]
+    assert calls == [1, 2, 3]
+    assert len(delays) == 2
+    assert all(0 < delay <= 0.1 for delay in delays)
+    assert await gate.ledger.events() == []
+    assert await gate.unresolved_for("retry-exhausted") is not None
+
+
+async def test_non_connection_error_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    error = ValueError("invalid model request")
+    models = _retry_test_models([error], PLAN, calls)
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        total_stop_usd=None,
+        deadline=None,
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    with pytest.raises(ValueError) as raised:
+        await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(admission_id="retry-non-connection", role=Role.PLANNER),
+        )
+
+    assert raised.value is error
+    assert calls == [1]
+    assert delays == []

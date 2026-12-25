@@ -1,12 +1,14 @@
 # Sandbox remote workspace backend
 
-Current transport (Dec 20, 2026): the scale-to-zero sandbox
+Current transport (Dec 25, 2026): the scale-to-zero sandbox
 Container App over HTTP, selected by `VARSITY_TRANSPORT=http`
 (the `infra/main.bicepparam` / `infra/deploy.sh` default). The
 blob-mailbox + Container Apps Job path remains in code and infra
 as the rollback transport (`VARSITY_TRANSPORT=mailbox`); it is no
 longer the default. See docs/scale-to-zero-apps-design.md for the
 design history.
+
+Multi-repo routing: the sandbox app is per-toolchain and selected by the admission's repo config (`VARSITY_REPO_CONFIGS`); `route_sandbox_app` swaps the first DNS label of `VARSITY_SANDBOX_APP_URL` to the configured app. Both onboarded repos use `ca-varsity-sandbox-app` (Python); a Rust repo gets its own sandbox app, not a fatter image.
 
 ## Transport: HTTP sandbox app (current)
 

@@ -53,10 +53,13 @@ label alone, never its "substance" paraphrased.
   App-authored (`agent-crew-varsity[bot]`); muse-code-agent reviews
   atop the crew verdict and its approval is the merge gate. Hand
   PRs are muse-code-agent-authored; the owner approves merges.
-  Tagging an issue `crew-task` is admission; an untagged issue is a
-  record only. Resume a stalled task by editing its body (the
-  receiver clears `stalled` itself); label removal alone does
-  nothing.
+  Tagging an issue `crew-task` in an allowlisted repo
+  (`VARSITY_REPO_CONFIGS` central allowlist; no in-repo config) is
+  admission; an untagged issue is a record only. Resume a stalled
+  task by editing its body (the receiver clears `stalled` itself);
+  label removal alone does nothing. Wait for a deploy to settle
+  before tagging the next issue — rollover SIGTERM kills
+  in-flight admissions.
 - Test guards (`tests/conftest.py`): `ALLOW_MODEL_REQUESTS=False`
   and `HarnessDeprecationWarning` as error — tests stay offline and
   deprecated harness usage fails the suite.

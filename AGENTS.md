@@ -63,3 +63,7 @@ label alone, never its "substance" paraphrased.
 - Test guards (`tests/conftest.py`): `ALLOW_MODEL_REQUESTS=False`
   and `HarnessDeprecationWarning` as error — tests stay offline and
   deprecated harness usage fails the suite.
+- Never hardcode in config what should be auto-configured: derive
+  values from their live source (digests, IDs, endpoints) at use
+  time; manual config is override only, never the required path
+  (owner, Dec 25, 2026).

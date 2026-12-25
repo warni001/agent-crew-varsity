@@ -147,6 +147,7 @@ run; protected paths always stall. Run relevant checks, but the
 pipeline reruns the suite itself: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
 Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
+Batch independent tool calls in one response: several file reads, searches, or checks together, not one per response. One needed call goes alone. Never skip a needed call.
 """ + HEADLESS_TEXT + """
 {ponytail}"""
 

@@ -1,5 +1,7 @@
 # Azure shape audit (Dec 15, 2026, redo)
 
+> **Historical record.** Audit snapshot Dec 15, 2026 (addendum Dec 20, 2026). Surfaces have since been live-proven in production runs across two repos. Current state: [architecture.md](architecture.md).
+
 John's directive, twice: check everything involving the shape of
 Azure calls/responses that was mocked or not live-tested in varsity
 against what actually worked in agent-crew

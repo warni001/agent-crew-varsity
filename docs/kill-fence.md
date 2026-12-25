@@ -1,5 +1,7 @@
 # Kill fence (spike #1, implemented)
 
+> **Design record, implemented.** Spike #1 design; production wiring described at the end. Current state: [architecture.md](architecture.md).
+
 Verdict: **pass, with one irreducible race named below.** A hard job
 stop after auto-merge is armed ends in `DISARMED_VERIFIED` or
 `ALREADY_MERGED`, verified by reading PR state back from GitHub —

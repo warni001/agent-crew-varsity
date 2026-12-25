@@ -1,5 +1,7 @@
 # Spike #3 — Builder credential isolation
 
+> **Historical record.** Spike dated Dec 14, 2026; verdict held and the boundary is production topology. Current state: [architecture.md](architecture.md), [sandbox-backend.md](sandbox-backend.md).
+
 **Date:** 2026-12-14 · **Scope:** offline only. No live Azure, GitHub,
 or model calls; no spend. Evidence is the pinned packages
 (`pydantic-ai==2.81.0`, `pydantic-ai-harness==0.81.0`) read as

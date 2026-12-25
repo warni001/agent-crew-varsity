@@ -1,5 +1,7 @@
 # Scale-to-zero Container Apps for task + sandbox — design
 
+> **Historical record.** Design as written Dec 15, 2026, implemented and cut over; the outcome table below records what landed. Current state: [architecture.md](architecture.md). Do not read this file as present tense.
+
 Status (Dec 20, 2026): **design written Dec 15, 2026; implemented
 and cut over.** The body below is the design as written (against
 `main` at `4b7c2be`, after the owner chose to design both apps,

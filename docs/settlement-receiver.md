@@ -1,6 +1,6 @@
 # Receiver + recoverable settlement
 
-Built and deployed (receiver live Dec 14, 2026). First organic task (issue #33) ran Dec 15: admission, journal, fence, and settlement paths are live-proven; see docs/azure-shape-audit.md for what is still mocked-only.
+Built and deployed (receiver live Dec 14, 2026). Multi-repo since Dec 24, 2026: admission is gated on the `VARSITY_REPO_CONFIGS` allowlist (central JSON env, authoritative when set, this repo only by default); each admission snapshots its repo config (test command, sandbox app), reconcile sweeps every configured repo, and deferred admissions re-drive via reconcile only. Current architecture: [architecture.md](architecture.md). First organic task (issue #33) ran Dec 15: admission, journal, fence, and settlement paths are live-proven; see docs/azure-shape-audit.md for what is still mocked-only.
 
 ## Admission
 

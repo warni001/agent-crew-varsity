@@ -133,6 +133,10 @@ param lunaCapacity int = 500
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''
 
+// Multi-repo allowlist (issue #163): JSON mapping owner/repo to
+// RepoConfig. Authoritative when set; receiver routes by repo.
+param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"}}'
+
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
@@ -558,6 +562,10 @@ var sharedEnv = [
   {
     name: 'VARSITY_TRANSPORT'
     value: sandboxTransport
+  }
+  {
+    name: 'VARSITY_REPO_CONFIGS'
+    value: repoConfigs
   }
 ]
 

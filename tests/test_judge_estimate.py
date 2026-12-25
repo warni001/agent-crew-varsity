@@ -59,6 +59,14 @@ def test_canary_builder_has_deterministic_three_and_no_judge() -> None:
     assert not any("TrajectoryJudge" in name for name in names)
 
 
+def test_no_budget_reporting_capability() -> None:
+    # Gate enforces silently; no role thinks about money
+    # (owner, Dec 25, 2026).
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    names = _capability_names(build_builder_agent(_scripted(), gate=gate))
+    assert "ReportRemainingBudget" not in names
+
+
 @pytest.mark.parametrize(
     ("effort_override", "expected_effort"),
     [(None, JUDGE_DEFAULT_EFFORT), ("high", "high")],

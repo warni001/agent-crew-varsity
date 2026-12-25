@@ -95,6 +95,9 @@
 # defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   DEPLOY_LUNA (false skips Luna provisioning, not reviewer routing),
+#   DEPLOY_RUST_SANDBOX (true = Rust sandbox app;
+#   RUST_SANDBOX_IMAGE optional digest-pinned override,
+#   auto-fetched like the other images when unset),
 #   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
 #   VARSITY_ASTRA_CAPACITY, VARSITY_LUNA_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
@@ -150,7 +153,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_LUNA|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_LUNA|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -175,7 +178,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in DEPLOY_LUNA VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
+for _var in DEPLOY_LUNA DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -200,8 +203,13 @@ export BASE_NAME
 case "$VARSITY_TASK_TRANSPORT" in job|queue) ;; *) echo "error: VARSITY_TASK_TRANSPORT must be job or queue." >&2; exit 1;; esac
 case "$VARSITY_TRANSPORT" in mailbox|http) ;; *) echo "error: VARSITY_TRANSPORT must be mailbox or http." >&2; exit 1;; esac
 case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_AUTO_MERGE_ARMING must be on or off." >&2; exit 1;; esac
+case "${DEPLOY_RUST_SANDBOX:-false}" in true|false) ;; *) echo "error: DEPLOY_RUST_SANDBOX must be true or false." >&2; exit 1;; esac
+# DEPLOY_RUST_SANDBOX=true with RUST_SANDBOX_IMAGE unset/tag-form
+# auto-fetches the sandbox-rust digest in ensure_image_digests
+# below, same as runtime/sandbox; a digest-pinned export is the
+# manual override and is respected untouched.
 
-# Both images are digest pins (<image>@sha256:<64 hex>); the
+# The images are digest pins (<image>@sha256:<64 hex>); the
 # sandbox contract is enforced again by
 # varsity.isolation.validate_sandbox_spec at launch and by the
 # task entrypoint before planning. A commit-SHA tag can never
@@ -237,14 +245,18 @@ PYEOF
 }
 ensure_image_digests() {
   local _pinned='^[^@[:space:]]+@sha256:[0-9a-f]{64}$'
-  local _need_runtime=0 _need_sandbox=0
+  local _need_runtime=0 _need_sandbox=0 _need_rust=0
   [[ "${VARSITY_IMAGE:-}" =~ $_pinned ]] || _need_runtime=1
   [[ "${VARSITY_SANDBOX_IMAGE:-}" =~ $_pinned ]] || _need_sandbox=1
-  if [ "$_need_runtime" -eq 0 ] && [ "$_need_sandbox" -eq 0 ]; then
+  if [ "${DEPLOY_RUST_SANDBOX:-false}" = true ]; then
+    [[ "${RUST_SANDBOX_IMAGE:-}" =~ $_pinned ]] || _need_rust=1
+  fi
+  if [ "$_need_runtime" -eq 0 ] && [ "$_need_sandbox" -eq 0 ] \
+      && [ "$_need_rust" -eq 0 ]; then
     return 0
   fi
   if ! command -v gh >/dev/null 2>&1; then
-    echo "error: VARSITY_IMAGE/VARSITY_SANDBOX_IMAGE not digest-pinned and gh CLI not found to fetch them. Install gh, or export both digest-pinned (<image>@sha256:<64 hex>)." >&2
+    echo "error: VARSITY_IMAGE/VARSITY_SANDBOX_IMAGE/RUST_SANDBOX_IMAGE not digest-pinned and gh CLI not found to fetch them. Install gh, or export them digest-pinned (<image>@sha256:<64 hex>)." >&2
     return 1
   fi
   # Latest main run whose publish jobs both succeeded. Run
@@ -257,18 +269,26 @@ ensure_image_digests() {
   # still running, --log refused), and the deploy log echoes
   # stale rollback refs beside the new ones.
   local _run_id="" _candidate _publish _head_sha
-  local _runtime_ref="" _sandbox_ref=""
+  local _runtime_ref="" _sandbox_ref="" _rust_ref=""
   while IFS= read -r _candidate; do
     [ -n "$_candidate" ] && [ "$_candidate" != "null" ] || continue
     _publish="$(gh run view "$_candidate" --repo "$GITHUB_REPO" \
       --json jobs \
       --jq '[.jobs[] | select(.name | startswith("publish")) | .conclusion] | join(",")' \
       2>/dev/null || true)"
-    [ "$_publish" = "success,success" ] || continue
+    # Publish matrix: runtime + sandbox, plus sandbox-rust
+    # since #177. Rust needed => all three must have succeeded;
+    # otherwise a pre-#177 two-publish run still counts.
+    if [ "$_need_rust" -eq 1 ]; then
+      [ "$_publish" = "success,success,success" ] || continue
+    else
+      case "$_publish" in success,success|success,success,success) ;;
+        *) continue;; esac
+    fi
     _head_sha="$(gh run view "$_candidate" --repo "$GITHUB_REPO" \
       --json headSha --jq .headSha 2>/dev/null || true)"
     [ -n "$_head_sha" ] || continue
-    _runtime_ref="" _sandbox_ref=""
+    _runtime_ref="" _sandbox_ref="" _rust_ref=""
     if [ "$_need_runtime" -eq 1 ]; then
       _runtime_ref="$(_resolve_ghcr_digest \
         warni001/agent-crew-varsity "$_head_sha" || true)"
@@ -279,13 +299,18 @@ ensure_image_digests() {
         warni001/agent-crew-varsity-sandbox "$_head_sha" || true)"
       [ -n "$_sandbox_ref" ] || continue
     fi
+    if [ "$_need_rust" -eq 1 ]; then
+      _rust_ref="$(_resolve_ghcr_digest \
+        warni001/agent-crew-varsity-sandbox-rust "$_head_sha" || true)"
+      [ -n "$_rust_ref" ] || continue
+    fi
     _run_id="$_candidate"
     break
   done <<< "$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
     --branch main --limit 10 \
     --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
   if [ -z "$_run_id" ]; then
-    echo "error: no images.yml run on main with both publish jobs successful and both digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE and VARSITY_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
+    echo "error: no images.yml run on main with the publish jobs successful and the needed digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE and (with DEPLOY_RUST_SANDBOX=true) RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
     return 1
   fi
   if [ "$_need_runtime" -eq 1 ]; then
@@ -294,9 +319,15 @@ ensure_image_digests() {
   if [ "$_need_sandbox" -eq 1 ]; then
     export VARSITY_SANDBOX_IMAGE="$_sandbox_ref"
   fi
+  if [ "$_need_rust" -eq 1 ]; then
+    export RUST_SANDBOX_IMAGE="$_rust_ref"
+  fi
   echo "Images (auto-populated from GHCR, images.yml run $_run_id):" >&2
   echo "  VARSITY_IMAGE=$VARSITY_IMAGE" >&2
   echo "  VARSITY_SANDBOX_IMAGE=$VARSITY_SANDBOX_IMAGE" >&2
+  if [ "${DEPLOY_RUST_SANDBOX:-false}" = true ]; then
+    echo "  RUST_SANDBOX_IMAGE=$RUST_SANDBOX_IMAGE" >&2
+  fi
 }
 ensure_image_digests
 
@@ -609,6 +640,10 @@ if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."
 fi
+if [ "${DEPLOY_RUST_SANDBOX:-false}" = "true" ]; then
+  DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")
+  echo "DEPLOY_RUST_SANDBOX=true: deploying Rust sandbox app with $RUST_SANDBOX_IMAGE."
+fi
 # Capture status instead of dying under set -e: a Failed record
 # can be the known RequestConflict no-op, or the first-bootstrap
 # missing-secret failure that step 5 exists to fix. Post steps
@@ -702,8 +737,9 @@ echo "     $LOCATION, then re-run. DEPLOY_MODELS=false lands infra"
 echo "     without models in the meantime."
 echo "  3. Images auto-populate digest-pinned from the latest"
 echo "     successful images.yml run on main; export"
-echo "     VARSITY_IMAGE / VARSITY_SANDBOX_IMAGE digest-pinned"
-echo "     only to pin a specific build. Never deploy :latest:"
+echo "     VARSITY_IMAGE / VARSITY_SANDBOX_IMAGE / RUST_SANDBOX_IMAGE"
+echo "     digest-pinned only to pin a specific build. Never"
+echo "     deploy :latest:"
 echo "     an unchanged string mints no new revision."
 echo "     The GHCR packages must be public — no registry"
 echo "     credentials are wired, by design."

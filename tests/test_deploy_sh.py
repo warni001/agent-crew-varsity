@@ -159,16 +159,16 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         "  no-run) [ \"$1 $2\" = \"run list\" ] && exit 0; exit 1 ;;\n"
         "  publish-failed-first)\n"
         '    if [ "$1 $2" = "run list" ]; then printf "1111\\n4242\\n"; exit 0; fi\n'
-        '    case "$*" in *headSha*) echo abc123;; *--json*) [ "$3" = 1111 ] && echo "failure,success" || echo "success,success";;\n'
+        '    case "$*" in *headSha*) echo abc123;; *--json*) [ "$3" = 1111 ] && echo "failure,success,success" || echo "success,success,success";;\n'
         f"      *) echo 'built {runtime} and {sandbox} done';; esac; exit 0 ;;\n"
         "  no-digests)\n"
         '    if [ "$1 $2" = "run list" ]; then echo 4242;'
         '    elif [ "$5" = "headSha" ]; then echo abc123;'
-        '    elif [ "$4" = "--json" ]; then echo "success,success";'
+        '    elif [ "$4" = "--json" ]; then echo "success,success,success";'
         " else echo 'no images here'; fi; exit 0 ;;\n"
         "esac\n"
         'if [ "$1 $2" = "run list" ]; then echo 4242; exit 0; fi\n'
-        'case "$*" in *headSha*) echo abc123;; *--json*) echo "success,success";;\n'
+        'case "$*" in *headSha*) echo abc123;; *--json*) echo "success,success,success";;\n'
         f"  *) echo 'built {runtime} and {sandbox} done';; esac\n"
     )
     gh.chmod(0o755)
@@ -194,6 +194,7 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         + "ensure_image_digests; status=$?\n"
         + 'echo "RUNTIME=${VARSITY_IMAGE:-}"\n'
         + 'echo "SANDBOX=${VARSITY_SANDBOX_IMAGE:-}"\n'
+        + 'echo "RUST=${RUST_SANDBOX_IMAGE:-}"\n'
         + 'exit "$status"\n'
     )
 
@@ -204,15 +205,19 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
         sandbox_value: str | None,
         gh_state: str = "ok",
         with_gh: bool = True,
+        rust_deploy: bool = False,
+        rust_value: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], str]:
         log = tmp_path / f"{name}.gh.log"
         env = dict(os.environ)
         env["STUB_BIN"] = str(stub_bin) if with_gh else str(tmp_path)
         env["GH_LOG"] = str(log)
         env["GH_STATE"] = gh_state
+        env["DEPLOY_RUST_SANDBOX"] = "true" if rust_deploy else "false"
         for key, value in (
             ("VARSITY_IMAGE", runtime_value),
             ("VARSITY_SANDBOX_IMAGE", sandbox_value),
+            ("RUST_SANDBOX_IMAGE", rust_value),
         ):
             if value is None:
                 env.pop(key, None)
@@ -287,6 +292,42 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     assert result.returncode == 0, result.stderr
     assert f"RUNTIME={pinned_runtime}" in result.stdout
     assert f"SANDBOX={sandbox}" in result.stdout
+
+    # Rust on, image unset: sandbox-rust digest auto-fetched
+    # same mechanism, even with the other two pinned.
+    rust = (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox-rust:abc123"
+        "@sha256:" + "b" * 64
+    )
+    result, _ = run_case(
+        "rust-auto", runtime_value=pinned_runtime,
+        sandbox_value=pinned_sandbox, rust_deploy=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUST={rust}" in result.stdout
+
+    # Rust on, digest-pinned override: respected, gh never called.
+    pinned_rust = (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox-rust@sha256:"
+        + "f" * 64
+    )
+    result, log = run_case(
+        "rust-pinned", runtime_value=pinned_runtime,
+        sandbox_value=pinned_sandbox, rust_deploy=True,
+        rust_value=pinned_rust,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"RUST={pinned_rust}" in result.stdout
+    assert log == ""
+
+    # Rust on, fetch fails: fail loud naming the override.
+    result, _ = run_case(
+        "rust-no-digests", runtime_value=pinned_runtime,
+        sandbox_value=pinned_sandbox, rust_deploy=True,
+        gh_state="no-digests",
+    )
+    assert result.returncode == 1
+    assert "RUST_SANDBOX_IMAGE" in result.stderr
 
     # Fail loud: no run, registry unresolvable, no gh at all.
     for name, kwargs in (
@@ -487,6 +528,8 @@ def test_image_digests_resolve_from_registry_not_run_log(
     env.update(STUB_BIN=str(stub_bin), GH_LOG=str(log))
     env.pop("VARSITY_IMAGE", None)
     env.pop("VARSITY_SANDBOX_IMAGE", None)
+    env.pop("DEPLOY_RUST_SANDBOX", None)
+    env.pop("RUST_SANDBOX_IMAGE", None)
     result = subprocess.run(
         ["bash", str(harness)], env=env, capture_output=True, text=True,
         check=False,
@@ -633,3 +676,12 @@ def test_drone_swarm_repo_config_and_webhook() -> None:
     assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' in bicep
     assert "cargo clippy --all-targets" in bicep
     assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()
+
+
+def test_deploy_rust_sandbox_toggle() -> None:
+    deploy = _DEPLOY_SH.read_text()
+    assert "DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|" in deploy
+    assert 'DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")' in deploy
+    # Unset image auto-fetches; no hand-copied digest required.
+    assert "warni001/agent-crew-varsity-sandbox-rust" in deploy
+    assert "DEPLOY_RUST_SANDBOX=true needs RUST_SANDBOX_IMAGE" not in deploy

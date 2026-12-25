@@ -757,6 +757,11 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     assert review_text in reviewer_instructions
     assert "Verdict: Ship." in reviewer_instructions
     assert "curl -s localhost:8080/tools" in builder_instructions
+    assert (
+        "Batch independent tool calls in one response: several file reads, "
+        "searches, or checks together, not one per response. One needed call "
+        "goes alone. Never skip a needed call."
+    ) in builder_instructions
     # Verbatim in every role, not substance, not a reference.
     assert text in builder_instructions
     assert text in planner_instructions

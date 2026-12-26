@@ -21,9 +21,11 @@ ledger recording both succeed. Process death, a failed accrual,
 or a failed ledger write leave it standing; the
 next admission -- in any process -- refuses rather than proceeding
 on an undercount. No dollars are reserved; the flag tracks uncertainty
-only. A model request that raises also leaves the flag: without
+only. An ambiguous model-request failure leaves the flag: without
 usage evidence the gate cannot prove the provider did not bill
-it, and clearing on a guess is the silent-undercount path.
+it, and clearing on a guess is the silent-undercount path. An
+explicit rate-limit rejection is different: the provider refused
+it before processing, so the gate clears it only with an audit row.
 
 The total stop and cutoff are operator-configurable (issue #13):
 ``VARSITY_BUDGET_USD`` / ``VARSITY_CUTOFF_AT``, each optional.
@@ -46,6 +48,7 @@ from decimal import Decimal, InvalidOperation
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -68,9 +71,14 @@ from varsity.store import (
     InMemoryUnresolvedRequestStore,
     UnresolvedRequest,
     UnresolvedRequestStore,
+    unresolved_clear_audit_row,
 )
 
 _LOG = logging.getLogger(__name__)
+_RATE_LIMIT_AUDIT_NOTE = (
+    "Explicit model rate-limit rejection; rejected before processing, "
+    "no usage billed."
+)
 
 TASK_CAP_USD = Decimal("3")
 # Owner numbers (AGENTS.md): defaults, preserved unless the
@@ -218,6 +226,18 @@ class _BlockingStore:
             raise
 
 
+def _is_rate_limit_rejection(exc: Exception) -> bool:
+    """Only explicit provider rate-limit signals prove no usage accrued."""
+    if isinstance(exc, ModelRateLimitError):
+        return True
+    if isinstance(exc, ModelHTTPError) and exc.status_code == 429:
+        return True
+    return (
+        isinstance(exc, ModelAPIError)
+        and exc.provider_error_code == "rate_limit_exceeded"
+    )
+
+
 @dataclass
 class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
     """SpendLimits + ledger recording after accrual.
@@ -234,13 +254,16 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
         Awaitable[None],
     ] | None = field(default=None, repr=False, compare=False)
     # Durable unresolved-request flag (issue #4): begin marks before
-    # the handler issues the request and raises to refuse it; finish
-    # clears after accrual + ledger reconcile. Any raise between
-    # them -- handler, accrual, pricing, ledger -- leaves the flag.
+    # the handler issues the request; finish clears after accrual +
+    # ledger reconcile. Ambiguous failures leave the flag. An explicit
+    # rate-limit rejection clears it only with the operator audit row.
     begin: Callable[[AdmissionDeps], Awaitable[str]] | None = field(
         default=None, repr=False, compare=False
     )
     finish: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    finish_rate_limit: Callable[[str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -264,13 +287,20 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
             # budget check, which wrap_model_request encloses: the
             # request was refused before issuance, nothing was billed
             # or accrued, so the flag clears instead of blocking the
-            # crew on every routine cap hit. Every other failure
-            # leaves the flag standing.
+            # crew on every routine cap hit. Other failures continue to
+            # the branch below; only explicit rate-limit rejections there
+            # also clear, with an audit row.
             if self.finish is not None and request_id is not None:
                 await self.finish(request_id)
             raise
         except Exception as exc:
             _PRICING_BOUNDS.reset(token)
+            if (
+                request_id is not None
+                and self.finish_rate_limit is not None
+                and _is_rate_limit_rejection(exc)
+            ):
+                await self.finish_rate_limit(request_id)
             _LOG.warning(
                 "model request failed role=%s admission=%s error=%s: %s",
                 ctx.deps.role.value,
@@ -439,6 +469,7 @@ class SpendGate:
             record=self._record,
             begin=self._begin_request,
             finish=self._finish_request,
+            finish_rate_limit=self._finish_rate_limit_request,
         )
 
     def _price_bounded(self, response: ModelResponse) -> Decimal:
@@ -748,6 +779,43 @@ class SpendGate:
             )
             _LOG.warning(
                 "unresolved-request flag %s was replaced before clear",
+                request_id,
+            )
+
+    async def _finish_rate_limit_request(self, request_id: str) -> None:
+        """Atomically clear an explicit no-usage rejection with its audit row."""
+        try:
+            current = await self._unresolved.current()
+            if current is None:
+                return
+            if current.request_id != request_id:
+                self.block(
+                    "unresolved-request flag was replaced before its "
+                    f"rate-limit clear (request {request_id})"
+                )
+                _LOG.warning(
+                    "unresolved-request flag %s was replaced before rate-limit clear",
+                    request_id,
+                )
+                return
+            audit = unresolved_clear_audit_row(current, _RATE_LIMIT_AUDIT_NOTE)
+            cleared = await self._unresolved.clear_with_audit(request_id, audit)
+        except Exception as exc:
+            self.block(
+                f"unresolved-request rate-limit clear+audit failed: {exc!r}"
+            )
+            _LOG.exception(
+                "could not clear and audit rate-limited unresolved request %s",
+                request_id,
+            )
+            return
+        if not cleared:
+            self.block(
+                "unresolved-request flag changed before audited rate-limit "
+                f"clear (request {request_id})"
+            )
+            _LOG.warning(
+                "unresolved-request flag %s changed before audited rate-limit clear",
                 request_id,
             )
 

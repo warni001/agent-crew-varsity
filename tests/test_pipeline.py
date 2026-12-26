@@ -1,5 +1,6 @@
 """Pipeline core tests: fake models, GitHub, workspace, sandbox. No spend."""
 
+import asyncio
 import hashlib
 import logging
 import shutil
@@ -17,7 +18,12 @@ import pydantic_ai.capabilities.retry_on_model_errors as retry_on_model_errors
 from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import RetryOnModelErrors
-from pydantic_ai.exceptions import ModelConnectionError
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+)
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -1696,6 +1702,129 @@ async def test_connection_errors_retry_for_each_role(
     await gate.check_admission()
 
 
+@pytest.mark.parametrize(
+    "rate_limit_error",
+    [
+        ModelRateLimitError("gpt-6.2-sol", "rate limited"),
+        ModelHTTPError(429, "gpt-6.2-sol"),
+        ModelHTTPError(
+            400, "gpt-6.2-sol", provider_error_code="rate_limit_exceeded"
+        ),
+    ],
+)
+async def test_rate_limit_rejections_clear_audit_and_admit_next(
+    rate_limit_error: Exception,
+) -> None:
+    calls: list[int] = []
+    spend_store = InMemorySpendStore()
+    unresolved = InMemoryUnresolvedRequestStore()
+    gate = SpendGate(
+        spend_store,
+        PriceTable.load_default(),
+        unresolved=unresolved,
+        total_stop_usd=None,
+        deadline=None,
+    )
+    models = _retry_test_models([rate_limit_error], PLAN, calls)
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    with pytest.raises(type(rate_limit_error)) as raised:
+        await agents.planner.run(
+            "rate limited",
+            deps=AdmissionDeps(admission_id="rate-limit-adm", role=Role.PLANNER),
+        )
+
+    assert raised.value is rate_limit_error
+    assert calls == [1]
+    assert await unresolved.current() is None
+    assert len(unresolved.audit_rows) == 1
+    audit = unresolved.audit_rows[0]
+    assert audit["PartitionKey"] == "spend-unresolved"
+    assert str(audit["RowKey"]).startswith("clear-")
+    assert audit["request_id"]
+    assert audit["admission_id"] == "rate-limit-adm"
+    assert audit["role"] == Role.PLANNER.value
+    assert isinstance(audit["flag_since"], datetime)
+    assert "no usage billed" in audit["note"]
+    assert await gate.ledger.events() == []
+    totals = await spend_store.get_many(
+        [
+            "task|total|rate-limit-adm|total",
+            "total|total|*|total",
+            "role|total|planner|total",
+        ]
+    )
+    assert all(
+        totals[key].usd == Decimal(0)
+        and totals[key].tokens == 0
+        and totals[key].requests == 0
+        for key in totals
+    )
+
+    await gate.check_admission()
+    result = await agents.planner.run(
+        "next admission",
+        deps=AdmissionDeps(admission_id="next-adm", role=Role.PLANNER),
+    )
+    assert result.output.approach == "smallest change"
+    assert calls == [1, 2]
+    assert len(unresolved.audit_rows) == 1
+    assert await unresolved.current() is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "label"),
+    [
+        pytest.param(
+            ModelTimeoutError("gpt-6.2-sol", "request timed out"),
+            "timeout",
+            id="timeout",
+        ),
+        pytest.param(RuntimeError("unknown model outcome"), "unknown", id="unknown"),
+        pytest.param(
+            asyncio.CancelledError("SIGTERM"), "sigterm", id="sigterm"
+        ),
+    ],
+)
+async def test_ambiguous_model_failures_keep_unresolved_flag(
+    failure: BaseException, label: str
+) -> None:
+    calls: list[int] = []
+    unresolved = InMemoryUnresolvedRequestStore()
+    gate = SpendGate(
+        InMemorySpendStore(),
+        PriceTable.load_default(),
+        unresolved=unresolved,
+        total_stop_usd=None,
+        deadline=None,
+    )
+    models = _retry_test_models([failure], PLAN, calls)
+    agent = Agent(
+        models[Role.PLANNER],
+        deps_type=AdmissionDeps,
+        output_type=Plan,
+        capabilities=[gate.capability()],
+    )
+
+    with pytest.raises(type(failure)) as raised:
+        await agent.run(
+            label,
+            deps=AdmissionDeps(admission_id=f"ambiguous-{label}", role=Role.PLANNER),
+        )
+
+    assert raised.value is failure
+    assert calls == [1]
+    assert await unresolved.current() is not None
+    assert unresolved.audit_rows == []
+    assert await gate.ledger.events() == []
+    with pytest.raises(AdmissionsBlockedError, match="unresolved model request"):
+        await gate.check_admission()
+
+
 async def test_connection_retries_exhausted_preserve_original_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1706,9 +1835,11 @@ async def test_connection_retries_exhausted_preserve_original_error(
         for attempt in range(1, 4)
     ]
     models = _retry_test_models(errors, PLAN, calls)
+    unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         InMemorySpendStore(),
         PriceTable.load_default(),
+        unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
     )
@@ -1730,6 +1861,8 @@ async def test_connection_retries_exhausted_preserve_original_error(
     assert all(0 < delay <= 0.1 for delay in delays)
     assert await gate.ledger.events() == []
     assert await gate.unresolved_for("retry-exhausted") is not None
+    assert await unresolved.current() is not None
+    assert unresolved.audit_rows == []
 
 
 async def test_non_connection_error_does_not_retry(
@@ -1739,9 +1872,11 @@ async def test_non_connection_error_does_not_retry(
     calls: list[int] = []
     error = ValueError("invalid model request")
     models = _retry_test_models([error], PLAN, calls)
+    unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         InMemorySpendStore(),
         PriceTable.load_default(),
+        unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
     )
@@ -1760,3 +1895,5 @@ async def test_non_connection_error_does_not_retry(
     assert raised.value is error
     assert calls == [1]
     assert delays == []
+    assert await unresolved.current() is not None
+    assert unresolved.audit_rows == []

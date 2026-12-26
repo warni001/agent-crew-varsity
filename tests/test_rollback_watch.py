@@ -155,6 +155,7 @@ _OLD_STATE = {
     "ca-varsity-smoke": ("runtime:old", "sandbox@sha256:old"),
     "ca-varsity-task-app": ("runtime:old", "sandbox@sha256:old"),
     "ca-varsity-sandbox-app": ("sandbox:old", ""),
+    "ca-varsity-sandbox-rust-app": ("sandbox-rust:old", ""),
 }
 
 

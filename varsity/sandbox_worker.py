@@ -542,11 +542,23 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
 # checkout sanitized for known credential shapes and returns the
 # worked tree the same way.
 
-# shortcut: .venv/__pycache__/.mypy_cache/.pytest_cache never travel in
+# shortcut: generated dirs (.venv/__pycache__/.mypy_cache/
+# .pytest_cache, cargo target, node_modules, dist) never travel in
 # either direction, upgrade to an explicit include policy when a task
-# needs generated cache contents preserved.
+# needs generated contents preserved. A tracked file under one of
+# these names is archive-excluded too: builder changes to it do not
+# import, same as __pycache__ before.
 _ARCHIVE_SKIP_DIRS = frozenset(
-    {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".pydantic-ai-harness"}
+    {
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".pydantic-ai-harness",
+        "target",
+        "node_modules",
+        "dist",
+    }
 )
 _CREDENTIAL_URL = re.compile(r"(https?://)[^/@\s]+@")
 
@@ -701,7 +713,7 @@ def tree_fingerprint(root: Path) -> str:
 FINGERPRINT_SCRIPT = """
 import hashlib, os, pathlib, sys
 root = pathlib.Path.cwd()
-skip = {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".git", ".pydantic-ai-harness"}
+skip = {".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".git", ".pydantic-ai-harness", "target", "node_modules", "dist"}
 digest = hashlib.sha256()
 for path in sorted(root.rglob("*")):
     rel = path.relative_to(root)

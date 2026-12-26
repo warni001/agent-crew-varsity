@@ -633,10 +633,26 @@ def test_dotenv_example_and_loader_audit() -> None:
     assert "'VARSITY_TRANSPORT', 'http'" in param
 
 
+def test_deploy_passes_explicit_model_capacity_defaults() -> None:
+    deploy = _DEPLOY_SH.read_text()
+    args = re.search(
+        r"DEPLOY_ARGS\+=\(\s*--parameters(?P<values>[^)]*)\)",
+        deploy,
+        re.DOTALL,
+    )
+    assert args is not None
+    for parameter, env_var, capacity in (
+        ("solCapacity", "VARSITY_SOL_CAPACITY", 500),
+        ("astraCapacity", "VARSITY_ASTRA_CAPACITY", 500),
+        ("lunaCapacity", "VARSITY_LUNA_CAPACITY", 2000),
+    ):
+        assert f'"{parameter}=${{{env_var}:-{capacity}}}"' in args["values"]
+
+
 def test_luna_deploy_values_from_dotenv(tmp_path: Path) -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))" in param
-    assert "param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '500'))" in param
+    assert "param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '2000'))" in param
     (tmp_path / ".env").write_text("DEPLOY_LUNA=false\nVARSITY_LUNA_CAPACITY=321\n")
     env = dict(os.environ)
     env.pop("DEPLOY_LUNA", None)

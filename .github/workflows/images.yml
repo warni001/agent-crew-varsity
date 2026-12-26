@@ -39,7 +39,16 @@ jobs:
           load: true
           provenance: false
           tags: varsity-${{ matrix.target }}:ci
-          cache-from: type=gha,scope=${{ matrix.target }}
+          # Import every target's cache, export only our own
+          # scope: stages are shared (base/deps/sandbox-tools/
+          # rust-tools), so a layer another target cached last
+          # run is a hit here instead of a rebuild. Parallel
+          # jobs exporting one scope would clobber each other;
+          # importing many scopes cannot.
+          cache-from: |
+            type=gha,scope=runtime
+            type=gha,scope=sandbox
+            type=gha,scope=sandbox-rust
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
       # Built is not wired: run the image default and require the
       # honest refusal. This is the check that would have caught
@@ -231,7 +240,16 @@ jobs:
           push: true
           provenance: false
           tags: ${{ matrix.image }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.target }}
+          # Import every target's cache, export only our own
+          # scope: stages are shared (base/deps/sandbox-tools/
+          # rust-tools), so a layer another target cached last
+          # run is a hit here instead of a rebuild. Parallel
+          # jobs exporting one scope would clobber each other;
+          # importing many scopes cannot.
+          cache-from: |
+            type=gha,scope=runtime
+            type=gha,scope=sandbox
+            type=gha,scope=sandbox-rust
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
       - name: Deploy values
         env:

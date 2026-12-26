@@ -10,3 +10,7 @@ infra
 *.pem
 *.key
 .env
+scripts
+AGENTS.md
+.env.example
+.gitignore

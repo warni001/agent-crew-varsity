@@ -25,7 +25,8 @@ proves the spend landed exactly once.
 
 The unresolved-request flag (issue #4) also lives here: one row,
 own partition, created before a billable model request is issued
-and deleted only after its accrual and ledger record reconcile.
+and deleted only after its accrual and ledger record reconcile,
+except explicit rate-limit rejections, which clear with an audit row.
 Process death anywhere between leaves the row, so the next
 admission sees a blocked state rather than an undercount. The row
 carries no ``expires_at``: the sweep must never clear it. Creating
@@ -37,6 +38,7 @@ calls crew-wide until admission serialization lands separately.
 import asyncio
 import hashlib
 import random
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -75,6 +77,7 @@ __all__ = [
     "Spent",
     "UnresolvedRequest",
     "UnresolvedRequestStore",
+    "unresolved_clear_audit_row",
 ]
 
 PARTITION_KEY = "spend"
@@ -158,6 +161,26 @@ class UnresolvedRequest:
     created_at: datetime
 
 
+def unresolved_clear_audit_row(
+    flag: UnresolvedRequest, note: str
+) -> dict[str, Any]:
+    """Build the established audit row for clearing this exact flag."""
+    note = note.strip()
+    if not note:
+        raise ValueError("clear audit note must be non-empty")
+    return {
+        "PartitionKey": UNRESOLVED_PARTITION_KEY,
+        "RowKey": (
+            f"clear-{datetime.now(UTC).isoformat()}-{uuid.uuid4().hex[:8]}"
+        ),
+        "request_id": flag.request_id,
+        "admission_id": flag.admission_id,
+        "role": flag.role,
+        "flag_since": flag.created_at,
+        "note": note,
+    }
+
+
 class UnresolvedRequestStore(Protocol):
     """The single durable unresolved-request flag (issue #4).
 
@@ -167,6 +190,8 @@ class UnresolvedRequestStore(Protocol):
     overwriting any standing flag. ``clear`` deletes only the caller's
     own flag (request_id match), so a late clear can never unblock a
     successor's request; False means the flag present is not the caller's.
+    ``clear_with_audit`` atomically clears the caller's flag and records
+    the existing operator audit row.
     """
 
     async def mark(self, request: UnresolvedRequest) -> bool: ...
@@ -175,12 +200,17 @@ class UnresolvedRequestStore(Protocol):
 
     async def clear(self, request_id: str) -> bool: ...
 
+    async def clear_with_audit(
+        self, request_id: str, audit: Mapping[str, Any]
+    ) -> bool: ...
+
 
 class InMemoryUnresolvedRequestStore:
     """Local/test flag. The Table store is the durable one."""
 
     def __init__(self) -> None:
         self._current: UnresolvedRequest | None = None
+        self.audit_rows: list[dict[str, Any]] = []
 
     async def mark(self, request: UnresolvedRequest) -> bool:
         if self._current is not None:
@@ -199,15 +229,28 @@ class InMemoryUnresolvedRequestStore:
         self._current = None
         return True
 
+    async def clear_with_audit(
+        self, request_id: str, audit: Mapping[str, Any]
+    ) -> bool:
+        if audit.get("PartitionKey") != UNRESOLVED_PARTITION_KEY:
+            raise ValueError(
+                "audit row must be in the unresolved partition "
+                f"{UNRESOLVED_PARTITION_KEY!r} for an atomic clear"
+            )
+        if self._current is None or self._current.request_id != request_id:
+            return False
+        self.audit_rows.append(dict(audit))
+        self._current = None
+        return True
+
 
 class AzureTableUnresolvedRequestStore:
     """Unresolved-request flag in Azure Table storage. Not live-tested.
 
     Same table as the spend counters, own partition, one row:
     ``spend-unresolved`` / ``current``. An operator reconciling a
-    stuck flag reads that row (admission, role, since) and deletes
-    it by hand once the accounting is proven; nothing in code
-    clears another request's flag.
+    stuck flag reads that row (admission, role, since); nothing in
+    code clears another request's flag.
     """
 
     def __init__(self, client: TableClientLike) -> None:
@@ -277,7 +320,7 @@ class AzureTableUnresolvedRequestStore:
     async def clear_with_audit(
         self, request_id: str, audit: Mapping[str, Any]
     ) -> bool:
-        """Operator clear + audit row in one Table transaction (#87).
+        """Clear + audit row in one Table transaction (#87).
 
         The audit entity must live in the unresolved partition
         (Entity Group Transactions are single-partition): create
@@ -286,7 +329,8 @@ class AzureTableUnresolvedRequestStore:
         flag cleared with no audit evidence. False means the flag
         present is not ``request_id`` (or moved under us); other
         Table failures raise -- the transaction applied both
-        writes or neither, and the operator reruns to see which.
+        writes or neither; after an ambiguous failure, the caller
+        must re-read the flag and audit row before reconciliation.
         """
         from azure.data.tables import TransactionOperation
 

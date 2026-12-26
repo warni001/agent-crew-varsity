@@ -146,15 +146,15 @@ export VARSITY_GITHUB_APP_PEM_FILE="$HOME/.config/agent-crew-varsity/github-app-
 Images need no exports: `deploy.sh` auto-populates both
 `VARSITY_IMAGE` and `VARSITY_SANDBOX_IMAGE` digest-pinned
 (`<image>:<head-sha>@sha256:<digest>`), failing loud if it
-cannot. It selects the latest main images.yml run whose two
-publish jobs both succeeded (not the latest successful run: a
+cannot. It selects the latest main images.yml run whose
+publish job succeeded (not the latest successful run: a
 bootstrap run whose deploy job fails at azure/login concludes
 failure but its images are published and current, Dec 15), then
 resolves each digest **from the GHCR registry manifest by the
 run's head-SHA tag** (anonymous pull token + manifest HEAD,
 `Docker-Content-Digest`) — never by scraping run logs, which
 are unavailable until the whole run completes and echo stale
-rollback refs beside the new ones. Pin both images explicitly
+rollback refs beside the new ones. Pin the images explicitly
 digest-pinned to override; explicit pins are respected,
 tag-form values are replaced. Never deploy `:latest` — an
 unchanged image string mints no new Container Apps revision.
@@ -212,25 +212,28 @@ bootstrap, not an error in the template.
 ## Merge vs deploy.sh (what moves what)
 
 Merging to `main` does not apply bicep. The images workflow
-publishes both images (head-SHA tag, digest-pinned values) and
-its deploy job rolls the new image onto the receiver, task /
-reconcile / smoke / sandbox jobs, and task/sandbox apps, gated
-on the same commit's CI concluding success and a smoke-job
-watch that rolls the captured previous set back on failure.
+publishes all three images (runtime, sandbox, sandbox-rust;
+head-SHA tag, digest-pinned values) and its deploy job updates
+the Job templates immediately — the pending-release record —
+then `scripts/reconcile_apps.py` rolls the Container Apps only
+when no admission is live, deferring to the settlement
+`repository_dispatch` (`reconcile-apps.yml`) otherwise, gated
+on the same commit's CI concluding success and a smoke job
+that restores the previous release on failure.
 `infra/deploy.sh` (owner-run) is required for any bicep or env
 change — new resources, scale rules, env values, secrets — and
 for first bootstrap. CI itself is two workflows: `ci.yml`
 (`test`: mypy + pytest; `bicep`: compile-only
 `az bicep build`/`build-params`, no deploy) and `images.yml`
-(PR `build` matrix for the runtime and sandbox images, each
+(PR `build` matrix for the runtime, sandbox, and sandbox-rust images, each
 run and smoke-tested inside the image; publish + deploy only
 on push to `main`). Which of those checks branch protection
 marks required is a GitHub setting, not something in the repo.
 
 Azure shape this lands (per `infra/main.bicep`, westus3):
 Foundry account with `gpt-6.2-sol`, `gpt-6.3-astra`, and
-`gpt-6-luna` deployments (GlobalStandard, capacity 500 each);
-scale-to-zero receiver / task / sandbox Container Apps
+`gpt-6-luna` deployments (GlobalStandard, capacity 500 each declared; Luna 2000 live, bicep declaration pending in PR #187);
+scale-to-zero receiver / task / sandbox / rust-sandbox Container Apps
 (min 0 / max 1; task and sandbox internal ingress);
 reconcile (30-minute schedule) and smoke jobs, plus the
 rollback task/sandbox jobs; storage with the `VarsitySpend`

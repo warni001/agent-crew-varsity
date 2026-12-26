@@ -35,13 +35,13 @@ param deployAstra = true
 param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
-// 500 each. A capacity raised only live by CLI is reset by the
-// next deploy run; export the corresponding capacity variable to
-// keep a raised value. readEnvironmentVariable returns strings,
-// hence int() around string defaults.
+// Sol and Astra default to 500; Luna is 2000 (approved Dec 26,
+// 2026). Live-only portal changes are reset on the next deploy;
+// set the corresponding capacity variable to override. readEnvironmentVariable
+// returns strings, hence int() around string defaults.
 param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '500'))
 param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500'))
-param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '500'))
+param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '2000'))
 
 // GitHub App identity (docs/github-app-setup.md). Owner-supplied
 // after creating/installing the App; not secrets. Empty until

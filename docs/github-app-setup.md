@@ -232,7 +232,7 @@ marks required is a GitHub setting, not something in the repo.
 
 Azure shape this lands (per `infra/main.bicep`, westus3):
 Foundry account with `gpt-6.2-sol`, `gpt-6.3-astra`, and
-`gpt-6-luna` deployments (GlobalStandard, capacity 500 each declared; Luna 2000 live, bicep declaration pending in PR #187);
+`gpt-6-luna` deployments (GlobalStandard, capacity Sol/Astra 500, Luna 2000 declared in bicep, PR #187);
 scale-to-zero receiver / task / sandbox / rust-sandbox Container Apps
 (min 0 / max 1; task and sandbox internal ingress);
 reconcile (30-minute schedule) and smoke jobs, plus the

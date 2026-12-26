@@ -309,6 +309,7 @@ jobs:
       RG: rg-agent-crew-varsity
       RUNTIME_IMAGE: ghcr.io/warni001/agent-crew-varsity
       SANDBOX_IMAGE: ghcr.io/warni001/agent-crew-varsity-sandbox
+      SANDBOX_RUST_IMAGE: ghcr.io/warni001/agent-crew-varsity-sandbox-rust
     steps:
       # The `gh` CLI resolves the repo from the checkout; without
       # this step it fails with "not a git repository" (agent-crew
@@ -347,7 +348,7 @@ jobs:
       - name: Resolve digest-pinned images
         id: images
         run: |
-          for pair in "runtime $RUNTIME_IMAGE" "sandbox $SANDBOX_IMAGE"; do
+          for pair in "runtime $RUNTIME_IMAGE" "sandbox $SANDBOX_IMAGE" "sandbox-rust $SANDBOX_RUST_IMAGE"; do
             set -- $pair
             DIGEST=$(docker buildx imagetools inspect "$2:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
             if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -392,6 +393,7 @@ jobs:
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
           SANDBOX: ${{ steps.images.outputs.sandbox }}
+          SANDBOX_RUST: ${{ steps.images.outputs.sandbox-rust }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           # The suffix carries the run attempt: a re-run for the
@@ -456,6 +458,11 @@ jobs:
             "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
           launch ca-varsity-sandbox-app update_optional "" \
             ca-varsity-sandbox-app "$SANDBOX" ""
+          # Rust sandbox app too: missed here, it sat on the
+          # deploy.sh image and re-stalled drone-swarm#3 on the
+          # pre-#180 export code (Dec 25, 2026).
+          launch ca-varsity-sandbox-rust-app update_optional "" \
+            ca-varsity-sandbox-rust-app "$SANDBOX_RUST" ""
           failed=()
           for i in "${!pids[@]}"; do
             if ! wait "${pids[$i]}"; then

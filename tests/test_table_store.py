@@ -565,7 +565,10 @@ def _durable_gate(
     *,
     ledger: InMemorySpendLedger | None = None,
     unresolved: UnresolvedRequestStore | None = None,
-    deadline: datetime | None = datetime(2026, 12, 26, tzinfo=UTC),
+    # Relative, never a fixed date: a hard-coded deadline is a time
+    # bomb that starts refusing admissions when the calendar passes
+    # it (2026-12-26 fixture hung CI suite-wide that midnight UTC).
+    deadline: datetime | None = datetime.now(UTC) + timedelta(days=1),
 ) -> tuple[SpendGate, FakeTable]:
     fake = FakeTable(shared)
     gate = SpendGate(

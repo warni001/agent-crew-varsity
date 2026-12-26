@@ -845,6 +845,13 @@ def _git_checkout(tmp_path: Path) -> tuple[LocalGitWorkspace, Path]:
     (root / ".npmrc").write_text("registry=https://example.invalid\n")
     (root / "__pycache__").mkdir()
     (root / "__pycache__" / "app.pyc").write_bytes(b"bytecode")
+    # Generated dirs from other toolchains (cargo target,
+    # node_modules, dist): same archive-excluded treatment, or a
+    # Rust/JS builder tree blows the export message cap
+    # (drone-swarm#3 stall, Dec 25 2026).
+    for generated in ["target", "node_modules", "dist"]:
+        (root / generated).mkdir()
+        (root / generated / "artifact.bin").write_bytes(b"generated")
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "add", "-A", "-f"], cwd=root, check=True)
     subprocess.run(
@@ -873,15 +880,21 @@ def _git_checkout(tmp_path: Path) -> tuple[LocalGitWorkspace, Path]:
 async def test_apply_export_accepts_unchanged_workflows(tmp_path: Path) -> None:
     workspace, builder = _git_checkout(tmp_path)
     (builder / "src" / "app.py").write_text("print('changed')\n")
+    for generated in ["target", "node_modules", "dist"]:
+        (builder / generated / "artifact.bin").write_bytes(b"rebuilt")
     # The real exporter carries unchanged .github/workflows/* back
-    # and drops .npmrc/__pycache__; import must accept the former
-    # and preserve the latter.
+    # and drops .npmrc/__pycache__/target/node_modules/dist; import
+    # must accept the former and preserve the latter untouched.
     changed = await workspace.apply_export(export_tree_archive(builder))
     assert changed == ["src/app.py"]
     # Unchanged .env.example travelled back and was accepted (#75).
     assert (workspace.root / ".env.example").read_text() == "KEY=placeholder\n"
     assert (workspace.root / ".npmrc").exists()
     assert (workspace.root / "__pycache__" / "app.pyc").exists()
+    for generated in ["target", "node_modules", "dist"]:
+        assert (
+            workspace.root / generated / "artifact.bin"
+        ).read_bytes() == b"generated"
     assert (
         workspace.root / ".github" / "workflows" / "ci.yml"
     ).read_text() == "name: ci\n"

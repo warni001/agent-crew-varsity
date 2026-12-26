@@ -72,6 +72,7 @@ WORKLOADS = (
     ("job", "ca-varsity-smoke", False),
     ("app", "ca-varsity-task-app", False),
     ("app", "ca-varsity-sandbox-app", False),
+    ("app", "ca-varsity-sandbox-rust-app", False),
 )
 
 # Workloads the deploy sets VARSITY_SANDBOX_IMAGE on (images.yml

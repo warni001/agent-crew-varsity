@@ -283,17 +283,16 @@ jobs:
   # infra/bicep/secrets changes and first bootstrap (it creates
   # the deploy SP, sets AZURE_DEPLOY_CREDENTIALS, and creates the
   # smoke Job; until it has run once with this code, this job
-  # fails loud at Azure login or the watch, and rolls nothing
-  # back). Guards, in order: publish must pass, the CI run for
-  # this commit must conclude success, both sha-tagged manifests
-  # must resolve, and the new revision must exist on the new
-  # image. It cannot report ready at scale-to-zero — the smoke
-  # Job in the watch step is the proof the new image works.
-  # Deploys serialize (concurrency, no cancel) so two pushes
-  # deploy in order instead of racing. A deploy restarts the
-  # receiver container, not a running Job — Jobs run to
-  # completion — so the cost is a cold receiver, not duplicated
-  # work. Fork rule: push-to-main only, never a PR, never fork
+  # fails loud at Azure login, and rolls nothing back). Guards,
+  # in order: publish must pass, the CI run for this commit must
+  # conclude success, and every sha-tagged manifest must resolve.
+  # Issue #183: Job templates update immediately; Container Apps
+  # roll only when no admission is live (scripts/reconcile_apps.py,
+  # inline here and on settlement dispatch), so a merge deploy
+  # never SIGTERMs live work. The smoke Job after a roll is the
+  # proof the new image works. Deploys serialize (concurrency,
+  # no cancel) so two pushes deploy in order instead of racing.
+  # Fork rule: push-to-main only, never a PR, never fork
   # code; pull_request runs above carry no secrets.
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -382,56 +381,44 @@ jobs:
           cat previous-state.json
 
       # Receiver and Jobs are independent updates; run them
-      # concurrently (serial measured 17s + 111s, Dec 21, 2026).
-      # Capture already recorded the whole pre-deploy set, and
-      # any failure here skips the watch and triggers the
-      # rollback-only step below, exactly as serial failure did.
-      # Each update logs to its own file, printed in order after
-      # all finish; every failure is named and fails the step.
-      - name: Update the receiver and Jobs
-        id: update-workloads
+      # Issue #183: Jobs update immediately (running executions
+      # untouched); Container Apps roll only via the reconciler
+      # below, which defers while an admission is live. The Job
+      # templates are the pending record: runtime on the task
+      # Job, sandbox on the sandbox Job, rust in the task Job's
+      # VARSITY_SANDBOX_RUST_IMAGE env. A deferred roll completes
+      # on the settlement repository_dispatch
+      # (.github/workflows/reconcile-apps.yml).
+      # Task, reconcile, and smoke also carry
+      # VARSITY_SANDBOX_IMAGE: the sandbox digest they launch
+      # must move with the sandbox Job's own image, or the
+      # builder runs stale. Smoke was missed here and sat on
+      # ff49323 (pre-GPG-fix) until the Dec 15 canary failed
+      # on the stale sandbox refusing GPG_KEY.
+      # Optional smoke Job is created by deploy.sh (bicep);
+      # before the first deploy.sh with it there is nothing to
+      # update -- warn, and the reconciler smoke fails loud
+      # unverifiable instead of rolling back. Only an explicit
+      # ResourceNotFound means absent (issue #93): any other az
+      # error fails this step (and the failure rollback restores
+      # the captured set), never silently leaves a Job on the
+      # old release.
+      - name: Update the Jobs (pending app roll recorded)
+        id: update-jobs
         env:
           IMAGE: ${{ steps.images.outputs.runtime }}
           SANDBOX: ${{ steps.images.outputs.sandbox }}
           SANDBOX_RUST: ${{ steps.images.outputs.sandbox-rust }}
         run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          # The suffix carries the run attempt: a re-run for the
-          # same sha must mint a new revision, not collide with
-          # the first attempt's (possibly rolled-back) one
-          # (agent-crew, Nov 27).
-          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
-          # Update every Job here so a merge alone moves
-          # everything; Jobs left on the deploy.sh image are how
-          # agent-crew's smoke Job tested old code (Dec 2, 2026).
-          # Task, reconcile, and smoke also carry
-          # VARSITY_SANDBOX_IMAGE: the sandbox digest they launch
-          # must move with the sandbox Job's own image, or the
-          # builder runs stale. Smoke was missed here and sat on
-          # ff49323 (pre-GPG-fix) until the Dec 15 canary failed
-          # on the stale sandbox refusing GPG_KEY.
-          # Optional workloads (smoke Job, scale-to-zero apps) are
-          # created by deploy.sh (bicep); before the first
-          # deploy.sh with them there is nothing to update — warn,
-          # and the watch below fails loud unverifiable instead of
-          # rolling back. Only an explicit ResourceNotFound means
-          # absent (issue #93): any other az error fails this step
-          # (and the failure rollback restores the captured set),
-          # never silently leaves a workload on the old release.
-          update_optional() {
-            # $1: "job" or "" (app); $2: name; $3: image; $4: env or ""
+          update_optional_job() {
             local out
-            if out=$(az containerapp $1 show -g "$RG" -n "$2" 2>&1 >/dev/null); then
-              if [ -n "$4" ]; then
-                az containerapp $1 update -g "$RG" -n "$2" \
-                  --image "$3" --set-env-vars "$4"
-              else
-                az containerapp $1 update -g "$RG" -n "$2" --image "$3"
-              fi
+            if out=$(az containerapp job show -g "$RG" -n "$1" 2>&1 >/dev/null); then
+              az containerapp job update -g "$RG" -n "$1" \
+                --image "$2" --set-env-vars "$3"
             elif [[ "$out" == *"(ResourceNotFound)"* ]]; then
-              echo "warning: $2 absent; run infra/deploy.sh." >&2
+              echo "warning: $1 absent; run infra/deploy.sh." >&2
             else
-              echo "error: cannot read $2: $out" >&2
+              echo "error: cannot read $1: $out" >&2
               return 1
             fi
           }
@@ -441,28 +428,17 @@ jobs:
             "$@" >"/tmp/update-$name.log" 2>&1 &
             names+=("$name"); pids+=("$!")
           }
-          launch ca-varsity-receiver az containerapp update -g "$RG" \
-            -n ca-varsity-receiver --image "$IMAGE" \
-            --revision-suffix "$SUFFIX"
           launch ca-varsity-task az containerapp job update -g "$RG" \
             -n ca-varsity-task --image "$IMAGE" \
-            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
+            --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX" \
+              "VARSITY_SANDBOX_RUST_IMAGE=$SANDBOX_RUST"
           launch ca-varsity-reconcile az containerapp job update -g "$RG" \
             -n ca-varsity-reconcile --image "$IMAGE" \
             --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
           launch ca-varsity-sandbox az containerapp job update -g "$RG" \
             -n ca-varsity-sandbox --image "$SANDBOX"
-          launch ca-varsity-smoke update_optional job ca-varsity-smoke \
+          launch ca-varsity-smoke update_optional_job ca-varsity-smoke \
             "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          launch ca-varsity-task-app update_optional "" ca-varsity-task-app \
-            "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          launch ca-varsity-sandbox-app update_optional "" \
-            ca-varsity-sandbox-app "$SANDBOX" ""
-          # Rust sandbox app too: missed here, it sat on the
-          # deploy.sh image and re-stalled drone-swarm#3 on the
-          # pre-#180 export code (Dec 25, 2026).
-          launch ca-varsity-sandbox-rust-app update_optional "" \
-            ca-varsity-sandbox-rust-app "$SANDBOX_RUST" ""
           failed=()
           for i in "${!pids[@]}"; do
             if ! wait "${pids[$i]}"; then
@@ -476,55 +452,28 @@ jobs:
             exit 1
           fi
 
-      - name: Verify the new revision landed
-        id: verify-revision
-        env:
-          IMAGE: ${{ steps.images.outputs.runtime }}
+      # Roll the apps now if idle; defer to the settlement
+      # dispatch if an admission is live. The reconciler smokes
+      # after rolling and restores the previous release on smoke
+      # failure (exit 1); exit 2 is cannot-verify, no rollback.
+      # Deferred is success: pending stays in the Job templates.
+      - name: Reconcile Container Apps (roll if idle)
+        id: reconcile
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
-          EXPECTED="ca-varsity-receiver--$SUFFIX"
-          # A revision cannot report ready at scale-to-zero, so
-          # this only checks it exists, is active, and runs the
-          # new image. The smoke Job below is the real proof.
-          for _ in $(seq 1 12); do
-            IMAGE_GOT=$(az containerapp revision show -g "$RG" -n ca-varsity-receiver --revision "$EXPECTED" --query properties.template.containers[0].image -o tsv 2>/dev/null)
-            ACTIVE_GOT=$(az containerapp revision show -g "$RG" -n ca-varsity-receiver --revision "$EXPECTED" --query properties.active -o tsv 2>/dev/null)
-            if [ "$IMAGE_GOT" = "$IMAGE" ] && [ "$ACTIVE_GOT" = "true" ]; then
-              echo "Revision $EXPECTED is active on the new image."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "Revision $EXPECTED did not land on the new image."
-          exit 1
-
-      # A bad change that passes tests still ships, and the crew
-      # cannot repair itself. The watch starts the smoke Job: a
-      # Succeeded execution means healthy; Failed/timed-out
-      # reactivates the last good revision, deactivates the new
-      # one, and fails this job loudly (exit 1). Exit 2 (cannot
-      # verify) also fails the job but rolls nothing back.
-      - name: Watch the new revision, roll back if unhealthy
-        id: watch
-        run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
-          python3 scripts/rollback_watch.py \
-            --new-revision "ca-varsity-receiver--$SUFFIX" \
-            --previous-revision "${{ steps.last-good.outputs.revision }}" \
-            --previous-state previous-state.json
-      # A deploy step failing partway (receiver updated, a Job
-      # update refused) skips the watch above and would leave a
-      # mixed deployment (issue #92). Roll the captured set back
-      # directly, without smoke. Only when capture succeeded and
-      # the watch never ran: a watch that ran already rolled back
-      # (or failed loud unverifiable, where rolling back on an
-      # unverifiable signal is wrong).
+          python3 scripts/reconcile_apps.py \
+            --revision-suffix "deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
+      # A deploy step failing before the reconciler ran (a Job
+      # update refused partway) would leave a mixed deployment
+      # (issue #92). Roll the captured set back directly,
+      # without smoke. Only when capture succeeded and the
+      # reconciler never ran: a reconciler that ran already
+      # rolled back on smoke failure (or failed loud
+      # unverifiable, where rolling back is wrong).
       - name: Roll back on deploy-step failure
         if: >-
           failure() && steps.last-good.outcome == 'success'
-          && steps.watch.outcome == 'skipped'
+          && steps.reconcile.outcome == 'skipped'
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"

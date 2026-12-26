@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -507,6 +508,63 @@ async def test_run_admission_settles_and_cleans_up() -> None:
     assert settled is not None
     assert settled.status is AdmissionStatus.SETTLED
     assert settled.claim_id is not None
+
+
+async def test_run_admission_dispatch_failure_does_not_fail_settlement(
+    caplog: Any,
+) -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+    dispatch_calls: list[str] = []
+
+    async def dispatch() -> None:
+        current = await rig.journal.get_admission("adm-1")
+        assert current is not None
+        assert current.status is AdmissionStatus.SETTLED
+        assert await rig.journal.get_outcome("adm-1") is not None
+        dispatch_calls.append("sent")
+        raise RuntimeError("Actions permission missing")
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        return _outcome()
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    with caplog.at_level(logging.WARNING, logger="varsity.failures"):
+        result = await run_admission(
+            context,
+            pipeline,
+            start_attempt="attempt-1",
+            execution_id="exec-1",
+            dispatch_reconciliation=dispatch,
+        )
+
+    assert dispatch_calls == ["sent"]
+    assert result.code == 0
+    assert result.disposition == "settled"
+    records = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "varsity.failures"
+    ]
+    assert records == [
+        {
+            "admission_id": "adm-1",
+            "error": "Actions permission missing",
+            "error_type": "RuntimeError",
+            "event": "stage_failure",
+            "stage": "repository_dispatch",
+        }
+    ]
+
 
 
 async def test_journal_stall_requires_exact_claim_and_running() -> None:

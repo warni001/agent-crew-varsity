@@ -91,9 +91,26 @@ _SANDBOX_ENV_WORKLOADS = frozenset(
 )
 
 _IMAGE_QUERY = "properties.template.containers[0].image"
-_SANDBOX_ENV_QUERY = (
-    "properties.template.containers[0].env"
-    "[?name=='VARSITY_SANDBOX_IMAGE'].value | [0]"
+
+
+def _env_query(var: str) -> str:
+    return (
+        "properties.template.containers[0].env"
+        f"[?name=='{var}'].value | [0]"
+    )
+
+
+# Env vars the deploy records on workloads (issue #183: the task
+# Job's rust env is the pending rust-app target). Capture/restore
+# must move them with the images or a rollback leaves the pending
+# record pointing at the failed release.
+_ENV_VARS = (
+    ("VARSITY_SANDBOX_IMAGE", "sandbox_image", _SANDBOX_ENV_WORKLOADS),
+    (
+        "VARSITY_SANDBOX_RUST_IMAGE",
+        "sandbox_rust_image",
+        frozenset({"ca-varsity-task"}),
+    ),
 )
 
 
@@ -134,10 +151,13 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
              "-o", "tsv"]
         ).strip()
 
-    def read_workload(kind: str, name: str) -> tuple[str, str]:
+    def read_workload(kind: str, name: str) -> tuple[str, dict]:
         return (
             _show(runner, resource_group, kind, name, _IMAGE_QUERY),
-            _show(runner, resource_group, kind, name, _SANDBOX_ENV_QUERY),
+            {
+                field: _show(runner, resource_group, kind, name, _env_query(var))
+                for var, field, _workloads in _ENV_VARS
+            },
         )
 
     with ThreadPoolExecutor(max_workers=1 + len(WORKLOADS)) as pool:
@@ -158,7 +178,7 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
             WORKLOADS, workload_futures, strict=True
         ):
             try:
-                image, sandbox_image = future.result()
+                image, env_values = future.result()
             except RuntimeError as exc:
                 # Only an explicit not-found means absent (issue #93):
                 # an auth/transient CLI failure must fail capture before
@@ -183,7 +203,7 @@ def capture_previous(runner, resource_group: str, app: str = DEFAULT_APP) -> dic
                     "image": image,
                     # az tsv prints an empty line for a missing env var;
                     # the sandbox workloads carry no sandbox env.
-                    "sandbox_image": sandbox_image,
+                    **env_values,
                 }
             )
     return {"receiver_revision": previous_revision, "workloads": workloads}
@@ -222,15 +242,23 @@ def _restore_workload(runner, resource_group: str, workload: dict) -> None:
         "update", "-g", resource_group, "-n", workload["name"],
         "--image", workload["image"],
     ]
-    if workload.get("sandbox_image"):
-        cmd += [
-            "--set-env-vars",
-            f"VARSITY_SANDBOX_IMAGE={workload['sandbox_image']}",
-        ]
-    elif workload["name"] in _SANDBOX_ENV_WORKLOADS:
-        # Absent before deploy, set by deploy: remove it, or the
-        # restored release still launches the failed sandbox.
-        cmd += ["--remove-env-vars", "VARSITY_SANDBOX_IMAGE"]
+    set_vars = [
+        f"{var}={workload[field]}"
+        for var, field, _workloads in _ENV_VARS
+        if workload.get(field)
+    ]
+    remove_vars = [
+        var
+        for var, field, workloads in _ENV_VARS
+        if not workload.get(field) and workload["name"] in workloads
+    ]
+    # Absent before deploy, set by deploy: remove it, or the
+    # restored release still launches the failed sandbox / keeps
+    # the failed pending rust target.
+    if set_vars:
+        cmd += ["--set-env-vars", *set_vars]
+    if remove_vars:
+        cmd += ["--remove-env-vars", *remove_vars]
     runner(cmd)
 
 
@@ -243,23 +271,22 @@ def _verify_workload(runner, resource_group: str, workload: dict) -> None:
             f"rollback verify: {workload['name']} image {image!r} "
             f"!= previous {workload['image']!r}"
         )
-    if workload.get("sandbox_image") or (
-        workload["name"] in _SANDBOX_ENV_WORKLOADS
-    ):
-        # Exact env, including absent: a leftover new sandbox env
-        # on a restored workload is a mixed deployment.
-        sandbox_image = _show(
+    for var, field, workloads in _ENV_VARS:
+        if not (workload.get(field) or workload["name"] in workloads):
+            continue
+        # Exact env, including absent: a leftover new env on a
+        # restored workload is a mixed deployment.
+        got = _show(
             runner,
             resource_group,
             workload["kind"],
             workload["name"],
-            _SANDBOX_ENV_QUERY,
+            _env_query(var),
         )
-        if sandbox_image != (workload.get("sandbox_image") or ""):
+        if got != (workload.get(field) or ""):
             raise RuntimeError(
-                f"rollback verify: {workload['name']} "
-                f"VARSITY_SANDBOX_IMAGE {sandbox_image!r} "
-                f"!= previous {workload['sandbox_image']!r}"
+                f"rollback verify: {workload['name']} {var} {got!r} "
+                f"!= previous {workload.get(field)!r}"
             )
 
 

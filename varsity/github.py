@@ -928,6 +928,28 @@ class GitHubClient:
         )
         return Issue.model_validate(response.json())
 
+    async def repository_dispatch(self, repo: str, *, event_type: str) -> None:
+        """Send a repository-dispatch wake-up without authoritative claims.
+
+        The consumer derives image identity and liveness from trusted
+        state; duplicate wake-ups are safe, so this non-idempotent HTTP
+        write is not blindly retried after an ambiguous response.
+        """
+        _split_repo(repo)
+        if (
+            not isinstance(event_type, str)
+            or not event_type.strip()
+            or len(event_type) > 100
+        ):
+            raise ValueError("event_type must contain 1 to 100 characters")
+        await self._request(
+            "POST",
+            f"/repos/{repo}/dispatches",
+            json_body={"event_type": event_type},
+            idempotent=False,
+            context=f"repository dispatch {repo}",
+        )
+
     # -- pull requests ----------------------------------------------------
 
     async def create_pull_request(

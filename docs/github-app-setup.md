@@ -42,14 +42,24 @@ Repository permissions — set exactly these, everything else
 | Contents | Read and write | branches, commits, pushes |
 | Pull requests | Read and write | draft/ready PRs, reviews, auto-merge, direct merge |
 | Issues | Read and write | admission labels, comments, settlement |
+| Actions | Read and write | `repository_dispatch` wake-up for Container Apps image reconciliation |
 | Metadata | Read-only | mandatory for every App; collaborator-permission reads (approval verification, issue #10) |
 
-No organization permissions. No account permissions.
+No organization permissions. No account permissions. If this App is
+already installed, approve the pending Actions: write permission update
+on the installation before relying on dispatch.
+
+The `container-app-reconcile` `repository_dispatch` carries only its
+event type: it is a reconciliation wake-up, not trusted image-SHA or
+liveness state. Its workflow must derive pending image identity and
+active work from Table/Azure state. Dispatch uses the existing
+short-lived installation token; no PAT or static token is used.
 
 **Workflows stays No access** — deliberate, same as the
-agent-crew App. Consequence: the crew cannot push changes to
-`.github/workflows/*` through the App token; workflow edits are
-owner hand work. Do not grant it to make a failing push pass.
+agent-crew App. Actions write is only for dispatch and does not let
+the crew push changes to `.github/workflows/*` through the App token;
+workflow edits are owner hand work. Do not grant it to make a failing
+push pass.
 
 "Where can this GitHub App be installed?" →
 **Only on this account**. Then **Create GitHub App**.

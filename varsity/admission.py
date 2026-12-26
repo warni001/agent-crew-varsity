@@ -69,6 +69,7 @@ __all__ = [
     "Reconciler",
     "TaskRunResult",
     "TaskStarter",
+    "TASK_APP_ROLLOVER_REASON",
     "WebhookResult",
     "journal_stall",
     "run_admission",
@@ -90,6 +91,9 @@ _STARTING_STALE_AFTER = timedelta(minutes=5)
 # pipeline fence checks and the coroutine within one poll.
 # Upgrade to a push signal if 30s of extra spend ever matters.
 _CANCELLATION_POLL_SECONDS = 30.0
+# Task-app SIGTERM is infrastructure churn, not a pipeline failure.
+# Keep this exact marker shared with the shutdown handler.
+TASK_APP_ROLLOVER_REASON = "task app SIGTERM (scale-in/rollover) mid-run"
 
 
 def _slot_stealable(holder: AdmissionRecord | None, now: datetime) -> bool:
@@ -1219,6 +1223,22 @@ async def _recorded_subtotal(
         return Decimal(0), {}, {}
 
 
+async def _dispatch_reconciliation_after_settlement(
+    dispatch: Callable[[], Awaitable[None]] | None,
+    admission_id: str,
+) -> None:
+    """Best-effort wake-up after the durable settlement has completed."""
+    if dispatch is None:
+        return
+    try:
+        await dispatch()
+    except Exception as exc:
+        # Dispatch is a reconciliation wake-up, never part of the
+        # settlement transaction. A failed delivery must not turn a
+        # durable settlement into a task failure or receiver error.
+        log_failure("repository_dispatch", exc, admission_id=admission_id)
+
+
 async def run_admission(
     context: AdmissionContext,
     pipeline_runner: PipelineRunner,
@@ -1229,6 +1249,7 @@ async def run_admission(
     now: Callable[[], datetime] | None = None,
     on_claim: Callable[[str], None] | None = None,
     cancel_poll_seconds: float = _CANCELLATION_POLL_SECONDS,
+    dispatch_reconciliation: Callable[[], Awaitable[None]] | None = None,
 ) -> TaskRunResult:
     """Claim, run, settle, clean up. One admission, end to end.
 
@@ -1239,7 +1260,8 @@ async def run_admission(
     settlement sweep's operator hold, not a replay (issue #81).
     ``on_claim`` fires synchronously with the exact claim ID the
     moment the CAS lands, so the queue consumer's SIGTERM path can
-    journal a stall for this runner's claim only (issue #80).
+    account for this runner's claim only (issue #80). A successful
+    settlement optionally sends a best-effort reconciliation wake-up.
     """
     clock = now or (lambda: datetime.now(UTC))
     admission = await context.journal.get_admission(context.admission_id)
@@ -1261,6 +1283,10 @@ async def run_admission(
     if existing_outcome is not None:
         try:
             result = await context.settlement.settle(existing_outcome)
+            if result.settled:
+                await _dispatch_reconciliation_after_settlement(
+                    dispatch_reconciliation, admission.admission_id
+                )
         finally:
             await _cleanup(context, sandbox_job_name)
         return TaskRunResult(
@@ -1298,6 +1324,10 @@ async def run_admission(
         existing_outcome = await context.journal.get_outcome(admission.admission_id)
         if existing_outcome is not None:
             result = await context.settlement.settle(existing_outcome)
+            if result.settled:
+                await _dispatch_reconciliation_after_settlement(
+                    dispatch_reconciliation, admission.admission_id
+                )
             return TaskRunResult(
                 code=0 if result.settled else 1,
                 disposition="settled" if result.settled else "settlement_pending",
@@ -1404,6 +1434,10 @@ async def run_admission(
                 estimated_by_role=estimated,
             )
         result = await context.settlement.record_and_settle(outcome)
+        if result.settled:
+            await _dispatch_reconciliation_after_settlement(
+                dispatch_reconciliation, admission.admission_id
+            )
         if cancelled_by_fence and result.settled:
             disposition = "cancelled"
         else:
@@ -1446,15 +1480,21 @@ async def journal_stall(
 
     SIGTERM path of the scale-to-zero task app (design section 4),
     called only after the runner is cancelled and awaited (issue
-    #80): journal the stall and settle if no outcome exists yet,
-    so the hold tag lands instead of the admission dangling
-    RUNNING until claim staleness. The outcome write is
-    conditional on the fresh row still being RUNNING under exactly
-    ``claim_id`` -- a duplicate delivery or rollover runner's
-    admission is never settled by this path. Returns False when
-    an outcome already exists (the pipeline beat the signal) or
-    the claim check fails; never raises for either.
+    #80). The known Container Apps scale-in/rollover reason is
+    infrastructure churn, not a task failure, so it is logged but
+    not written as a stalled outcome. Other failures still settle a
+    # claim-conditional stalled outcome. A later stale-running hold
+    # remains the conservative no-replay fallback if work actually
+    # dies before settlement; the deployment guard must keep this
+    # rollover path away from live work.
     """
+    if reason == TASK_APP_ROLLOVER_REASON:
+        _LOG.warning(
+            "admission %s interrupted by task-app scale-in/rollover; "
+            "not recording a task stall",
+            context.admission_id,
+        )
+        return False
     if await context.journal.get_outcome(context.admission_id) is not None:
         return False
     try:

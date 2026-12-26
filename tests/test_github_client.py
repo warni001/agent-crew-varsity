@@ -493,6 +493,33 @@ async def test_review_and_checks_and_merge_payloads() -> None:
     assert result.merged
 
 
+async def test_repository_dispatch_uses_installation_token_and_event_only() -> None:
+    event_type = "container-app-reconcile"
+
+    def handler(call: Call) -> HttpResponse:
+        assert call.method == "POST"
+        assert call.url == f"https://api.github.com/repos/{REPO}/dispatches"
+        assert call.json_body == {"event_type": event_type}
+        assert call.headers["Authorization"] == f"Bearer {TOKEN}"
+        return HttpResponse(status=204, headers={}, body=b"")
+
+    client, transport = _client(_with_mint(handler))
+    await client.repository_dispatch(REPO, event_type=event_type)
+
+    dispatches = [call for call in transport.calls if call.url.endswith("/dispatches")]
+    assert len(dispatches) == 1
+    # The POST uses the existing App token path: one mint, then dispatch.
+    assert len(transport.calls) == 2
+
+
+async def test_repository_dispatch_rejects_invalid_event_type_before_auth() -> None:
+    client, transport = _client(_with_mint(lambda call: _json(204, {})))
+    for event_type in ("", "   ", "x" * 101):
+        with pytest.raises(ValueError, match="event_type"):
+            await client.repository_dispatch(REPO, event_type=event_type)
+    assert transport.calls == []
+
+
 async def test_repo_shape_validated_before_any_call() -> None:
     client, transport = _client(_with_mint(lambda call: _json(200, {})))
     with pytest.raises(ValueError, match="owner/name"):

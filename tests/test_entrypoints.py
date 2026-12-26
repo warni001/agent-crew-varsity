@@ -41,6 +41,23 @@ def _configured(names: tuple[str, ...]) -> dict[str, str]:
     return env
 
 
+async def test_app_reconciliation_dispatch_targets_this_repository() -> None:
+    from typing import Any, cast
+
+    from varsity import entrypoints
+
+    seen: list[tuple[str, str]] = []
+
+    class FakeGitHub:
+        async def repository_dispatch(self, repo: str, *, event_type: str) -> None:
+            seen.append((repo, event_type))
+
+    await entrypoints._dispatch_app_reconciliation(cast(Any, FakeGitHub()))
+    assert seen == [
+        ("warni001/agent-crew-varsity", "container-app-reconcile")
+    ]
+
+
 def test_receiver_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> None:
     assert receiver_main({}) == 2
     err = capsys.readouterr().err

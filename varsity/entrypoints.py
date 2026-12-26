@@ -71,6 +71,7 @@ from varsity.control import (
     ControlJournal,
 )
 from varsity.fence import AzureTableFenceStore, KillFence
+from varsity.failures import ROLLOVER_SIGTERM_REASON
 from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
 from varsity.isolation import (
@@ -1066,11 +1067,12 @@ async def _run_queued_admission(
 async def _journal_stall_from_env(
     env: Mapping[str, str], admission_id: str, claim_id: str
 ) -> None:
-    """SIGTERM best effort: stall-journal this runner's exact claim.
+    """Classify the consumer's SIGTERM for this runner's exact claim.
 
     Called by the consumer only after the runner is cancelled and
-    awaited; ``journal_stall`` re-checks RUNNING + exact claim ID
-    atomically with the outcome write (issue #80).
+    awaited. ``journal_stall`` keeps genuine task failures claim-
+    conditional, while the known scale-in/rollover reason is logged
+    as infrastructure churn rather than a task stall (issue #80).
     """
     services = _build_services(env)
     try:
@@ -1087,7 +1089,7 @@ async def _journal_stall_from_env(
         )
         await journal_stall(
             context,
-            "task app SIGTERM (scale-in/rollover) mid-run",
+            ROLLOVER_SIGTERM_REASON,
             claim_id=claim_id,
         )
     finally:

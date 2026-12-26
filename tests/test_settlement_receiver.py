@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from decimal import Decimal
 from http import HTTPStatus
 from typing import Any
 
+import pytest
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
 from varsity.admission import (
@@ -31,6 +33,7 @@ from varsity.control import (
     InMemoryControlStore,
     generation_digest,
 )
+from varsity.failures import ROLLOVER_SIGTERM_REASON
 from varsity.fence import (
     FenceRecord,
     FenceState,
@@ -63,6 +66,8 @@ class FakeGitHub:
     pr_armed: bool = False
     pr_merged: bool = False
     revoked: bool = False
+    dispatches: list[tuple[str, str]] = field(default_factory=list)
+    dispatch_error: Exception | None = None
 
     def _issue(self, number: int) -> Issue:
         return Issue(
@@ -132,6 +137,11 @@ class FakeGitHub:
 
     async def revoke_token(self) -> None:
         self.revoked = True
+
+    async def repository_dispatch(self, repo: str, event_type: str) -> None:
+        self.dispatches.append((repo, event_type))
+        if self.dispatch_error is not None:
+            raise self.dispatch_error
 
 
 @dataclass
@@ -400,6 +410,7 @@ async def test_settlement_success_comment_close_verified_by_read() -> None:
     await _seed_admission(rig)
     result = await rig.settlement.record_and_settle(_outcome())
     assert result.settled
+    assert rig.github.dispatches == [(REPO, "varsity-admission-settled")]
     assert rig.github.state == "closed"
     assert "stalled" not in rig.github.labels
     assert len(rig.github.comments) == 1
@@ -411,6 +422,25 @@ async def test_settlement_success_comment_close_verified_by_read() -> None:
     again = await rig.settlement.reconcile_all()
     assert again == []  # settled outcomes leave the sweep
     assert len(rig.github.comments) == 1
+
+
+async def test_dispatch_failure_does_not_fail_settlement(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    rig.github.dispatch_error = RuntimeError("Actions permission denied")
+
+    with caplog.at_level(logging.ERROR, logger="varsity.settlement"):
+        result = await rig.settlement.record_and_settle(_outcome())
+
+    assert result.settled
+    assert rig.github.dispatches == [(REPO, "varsity-admission-settled")]
+    assert "repository_dispatch failed after settlement" in caplog.text
+    assert "Actions permission denied" in caplog.text
+    admission = await rig.journal.get_admission("adm-1")
+    assert admission is not None
+    assert admission.status is AdmissionStatus.SETTLED
 
 
 async def test_settlement_lost_comment_response_does_not_duplicate() -> None:
@@ -540,6 +570,33 @@ async def test_journal_stall_requires_exact_claim_and_running() -> None:
     assert "stalled" in rig.github.labels
     # Outcome already journaled: a repeat is a no-op, not an error.
     assert not await journal_stall(context, "SIGTERM", claim_id="claim-ours")
+
+
+async def test_rollover_sigterm_is_not_recorded_as_a_task_stall() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1",
+        status=AdmissionStatus.RUNNING,
+        start_attempt="attempt-1",
+        claim_id="claim-ours",
+    )
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+
+    assert not await journal_stall(
+        context, ROLLOVER_SIGTERM_REASON, claim_id="claim-ours"
+    )
+    assert await rig.journal.get_outcome("adm-1") is None
+    assert "stalled" not in rig.github.labels
+    current = await rig.journal.get_admission("adm-1")
+    assert current is not None
+    assert current.status is AdmissionStatus.RUNNING
 
 
 async def test_run_admission_reports_claim_via_on_claim() -> None:

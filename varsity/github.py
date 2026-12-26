@@ -928,6 +928,25 @@ class GitHubClient:
         )
         return Issue.model_validate(response.json())
 
+    async def repository_dispatch(self, repo: str, event_type: str) -> None:
+        """Send a state-only repository event using the App token.
+
+        No client payload is sent: the receiving workflow must derive
+        image identity and liveness from trusted state. This write is
+        not retried after an ambiguous response; a later event can
+        reconcile the same state.
+        """
+        _split_repo(repo)
+        if not isinstance(event_type, str) or not event_type or len(event_type) > 100:
+            raise ValueError("repository dispatch event_type must be 1-100 characters")
+        await self._request(
+            "POST",
+            f"/repos/{repo}/dispatches",
+            json_body={"event_type": event_type},
+            idempotent=False,
+            context=f"repository dispatch {repo} event={event_type}",
+        )
+
     # -- pull requests ----------------------------------------------------
 
     async def create_pull_request(

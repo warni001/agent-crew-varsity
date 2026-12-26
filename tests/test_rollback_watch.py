@@ -166,6 +166,17 @@ def test_capture_and_rollback_restore_every_workload() -> None:
     runner = _workload_runner(state, calls)
     previous = rollback_watch.capture_previous(runner, "rg-agent-crew-varsity")
     assert previous["receiver_revision"] == "rev-old"
+    assert rollback_watch.DEFAULT_APP == "ca-varsity-receiver"
+    captured_apps = {
+        workload["name"]
+        for workload in previous["workloads"]
+        if workload["kind"] == "app"
+    }
+    assert captured_apps == {
+        "ca-varsity-task-app",
+        "ca-varsity-sandbox-app",
+        "ca-varsity-sandbox-rust-app",
+    }
     assert {w["name"] for w in previous["workloads"]} == set(_OLD_STATE)
 
     # Deploy moves everything to the failed release.

@@ -46,7 +46,7 @@ from varsity.control import (
     generation_digest,
     validate_outcome_payload,
 )
-from varsity.failures import log_failure
+from varsity.failures import is_infrastructure_termination, log_failure
 from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
 from varsity.gate import (
     AdmissionsBlockedError,
@@ -1456,6 +1456,12 @@ async def journal_stall(
     the claim check fails; never raises for either.
     """
     if await context.journal.get_outcome(context.admission_id) is not None:
+        return False
+    if is_infrastructure_termination(reason):
+        _LOG.info(
+            "infrastructure termination for %s; not recording a task stall",
+            context.admission_id,
+        )
         return False
     try:
         total, by_role, estimated = await _recorded_subtotal(context)

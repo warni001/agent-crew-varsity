@@ -479,6 +479,54 @@ async def test_services_close_attempts_all_resources_after_close_errors() -> Non
     assert closed == ["table", "credential", "queue"]
 
 
+async def test_task_app_sigterm_uses_infrastructure_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from varsity import entrypoints
+    from varsity.control import AdmissionRecord, AdmissionStatus
+    from varsity.failures import ROLLOVER_SIGTERM_REASON
+
+    record = AdmissionRecord(
+        admission_id="adm-1",
+        repo="warni001/agent-crew-varsity",
+        issue_number=7,
+        delivery_id="delivery-1",
+        generation="generation-1",
+        status=AdmissionStatus.RUNNING,
+        claim_id="claim-1",
+    )
+    reasons: list[tuple[str, str]] = []
+
+    class FakeJournal:
+        async def get_admission(self, _admission_id: str) -> AdmissionRecord:
+            return record
+
+    class FakeServices:
+        journal = FakeJournal()
+        github = object()
+        settlement = object()
+        gate = SimpleNamespace(cost_report=None)
+
+        async def close(self) -> None:
+            return None
+
+    async def capture_reason(
+        _context: object, reason: str, *, claim_id: str
+    ) -> bool:
+        reasons.append((reason, claim_id))
+        return False
+
+    services = FakeServices()
+    monkeypatch.setattr(entrypoints, "_build_services", lambda _env: services)
+    monkeypatch.setattr(entrypoints, "journal_stall", capture_reason)
+
+    await entrypoints._journal_stall_from_env({}, "adm-1", "claim-1")
+
+    assert reasons == [(ROLLOVER_SIGTERM_REASON, "claim-1")]
+
+
 async def test_entrypoint_services_close_azure_clients_without_session_warnings(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

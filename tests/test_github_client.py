@@ -500,6 +500,29 @@ async def test_repo_shape_validated_before_any_call() -> None:
     assert transport.calls == []
 
 
+async def test_repository_dispatch_uses_app_token_without_payload() -> None:
+    def handler(call: Call) -> HttpResponse:
+        assert call.method == "POST"
+        assert call.url == f"https://api.github.com/repos/{REPO}/dispatches"
+        assert call.json_body == {"event_type": "varsity-admission-settled"}
+        assert call.headers["Authorization"] == f"Bearer {TOKEN}"
+        return HttpResponse(status=204, headers={}, body=b"")
+
+    client, transport = _client(_with_mint(handler))
+    await client.repository_dispatch(REPO, "varsity-admission-settled")
+    assert len(transport.calls) == 2  # installation token + one dispatch
+
+
+async def test_repository_dispatch_validates_before_minting_token() -> None:
+    client, transport = _client(_with_mint(lambda call: _json(204, {})))
+    with pytest.raises(ValueError, match="owner/name"):
+        await client.repository_dispatch("not-a-repo", "varsity-admission-settled")
+    for event_type in ("", "x" * 101):
+        with pytest.raises(ValueError, match="event_type"):
+            await client.repository_dispatch(REPO, event_type)
+    assert transport.calls == []
+
+
 async def test_graphql_errors_are_typed() -> None:
     def handler(call: Call) -> HttpResponse:
         if call.url.endswith("/graphql"):

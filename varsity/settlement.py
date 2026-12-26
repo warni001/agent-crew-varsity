@@ -34,7 +34,7 @@ from varsity.control import (
     SettlementStatus,
     desired_effects,
 )
-from varsity.failures import log_failure
+from varsity.failures import log_failure, redact
 from varsity.github import Comment, Issue
 from varsity.models import TaskOutcome, TaskStatus
 
@@ -51,6 +51,7 @@ _LOG = logging.getLogger(__name__)
 # over (the post is one 30s-timeout GitHub request, never retried);
 # upgrade to a heartbeat if comment posting ever grows multi-step.
 _COMMENT_CLAIM_STALE_AFTER = timedelta(minutes=5)
+_APP_ROLLOUT_EVENT_TYPE = "varsity-admission-settled"
 
 
 class SettlementGitHub(Protocol):
@@ -67,6 +68,8 @@ class SettlementGitHub(Protocol):
     async def remove_label(self, repo: str, number: int, label: str) -> None: ...
 
     async def close_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def repository_dispatch(self, repo: str, event_type: str) -> None: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -274,6 +277,21 @@ class SettlementService:
         # settled: mark_settled is idempotent and repairs an
         # admission a crash left behind the outcome row.
         await self._journal.mark_settled(record)
+        try:
+            # The event is only a wake-up; no image or liveness claims
+            # cross this boundary. The consumer derives them from state.
+            await self._github.repository_dispatch(
+                record.outcome["repo"], _APP_ROLLOUT_EVENT_TYPE
+            )
+        except Exception as exc:
+            # Settlement is already durable. Dispatch is best-effort,
+            # and failures must not turn a completed settlement into a
+            # failed admission or receiver response.
+            _LOG.error(
+                "repository_dispatch failed after settlement for admission %s: %s",
+                record.admission_id,
+                redact(str(exc)),
+            )
         return SettlementResult(
             admission_id=record.admission_id,
             settled=True,

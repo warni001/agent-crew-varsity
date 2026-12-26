@@ -58,6 +58,18 @@ def redact(text: str, *, max_message: int | None = _MAX_MESSAGE) -> str:
     return text if max_message is None else text[:max_message]
 
 
+ROLLOVER_SIGTERM_REASON = "task app SIGTERM (scale-in/rollover) mid-run"
+
+
+def is_infrastructure_termination(reason: str) -> bool:
+    """Identify only the task app's known platform-stop reason.
+
+    Exact matching keeps arbitrary task failures mentioning SIGTERM
+    in the existing task-failure classification.
+    """
+    return reason == ROLLOVER_SIGTERM_REASON
+
+
 def log_failure(
     stage: str, exc: BaseException, *, admission_id: str | None = None
 ) -> None:

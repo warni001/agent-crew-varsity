@@ -60,7 +60,9 @@ DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or
 DEFAULT_POLL_SECONDS = 10
 
 # Every workload the images.yml deploy updates besides the receiver
-# revision itself: (kind, name, required). Required workloads are
+# revision itself (captured separately): (kind, name, required).
+# Keep the task app and both HTTP sandbox app variants in this set.
+# Required workloads are
 # updated unconditionally, so capture must read them or fail before
 # the deploy moves anything; optional ones are warn-skipped by the
 # deploy when absent, so capture records them absent and rollback

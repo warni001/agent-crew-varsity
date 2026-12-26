@@ -42,14 +42,20 @@ Repository permissions — set exactly these, everything else
 | Contents | Read and write | branches, commits, pushes |
 | Pull requests | Read and write | draft/ready PRs, reviews, auto-merge, direct merge |
 | Issues | Read and write | admission labels, comments, settlement |
+| Actions | Read and write | send the `repository_dispatch` event that wakes rollout reconciliation after settlement |
 | Metadata | Read-only | mandatory for every App; collaborator-permission reads (approval verification, issue #10) |
 
 No organization permissions. No account permissions.
 
 **Workflows stays No access** — deliberate, same as the
-agent-crew App. Consequence: the crew cannot push changes to
-`.github/workflows/*` through the App token; workflow edits are
-owner hand work. Do not grant it to make a failing push pass.
+agent-crew App. The separate Actions write permission is used only
+to emit the `repository_dispatch` event type
+`varsity-admission-settled`; no `client_payload` is sent. The
+receiving workflow must derive pending image identity and liveness
+from trusted Table/Azure state, never from event claims. The App
+still cannot push changes to `.github/workflows/*`; workflow edits
+are owner hand work. Do not grant Workflows permission to make a
+failing push pass.
 
 "Where can this GitHub App be installed?" →
 **Only on this account**. Then **Create GitHub App**.

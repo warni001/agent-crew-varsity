@@ -48,7 +48,7 @@ def deps(role: Role, admission: str = "issue-1") -> AdmissionDeps:
 
 
 async def test_shared_3_cap_across_role_runs() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls)
     await agent.run("plan", deps=deps(Role.PLANNER))    # $1.50

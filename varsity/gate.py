@@ -80,7 +80,7 @@ _RATE_LIMIT_AUDIT_NOTE = (
     "no usage billed."
 )
 
-TASK_CAP_USD = Decimal("3")
+TASK_CAP_USD = Decimal("10")
 # Owner numbers (AGENTS.md): defaults, preserved unless the
 # operator configures VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT.
 TOTAL_STOP_USD = Decimal("190")

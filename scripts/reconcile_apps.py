@@ -13,10 +13,14 @@ payload, so duplicate or lost wake-ups are safe: a lost dispatch
 self-heals on the next settlement or merge.
 
 Liveness is the admission journal (control partition, admission:*
-rows): any active status blocks the roll, except STARTING older
+rows): STARTING/RUNNING/OUTCOME_RECORDED block the roll (an
+execution exists a roll could SIGTERM), except STARTING older
 than 5 minutes and RUNNING past the 65-minute claim-stale bound
 (the same bounds admission.py uses to presume a start/claim
-dead). The spend-unresolved flag alone does not block: it marks
+dead). Queued statuses (PENDING_FENCE/ADMITTED/START_FAILED) do
+not block: nothing has started, the journal survives the roll,
+and blocking on them deadlocks queue against roll. The
+spend-unresolved flag alone does not block: it marks
 a model request, and a wedged flag with no live admission must
 not freeze deploys. If liveness cannot be read, the roll defers
 -- never roll blind.
@@ -65,16 +69,13 @@ APPS = (
 )
 RECEIVER = "ca-varsity-receiver"
 
-_ACTIVE = frozenset(
-    {
-        "pending_fence",
-        "admitted",
-        "starting",
-        "running",
-        "start_failed",
-        "outcome_recorded",
-    }
-)
+# Only statuses with an execution a roll could SIGTERM block.
+# pending_fence/admitted/start_failed are durable journal queue
+# state with nothing started; the journal survives the roll and
+# the new consumer drives them (control.py AdmissionStatus).
+# Counting queued work as live would deadlock: the queue waits
+# for the roll, the roll waits for the queue.
+_ACTIVE = frozenset({"starting", "running", "outcome_recorded"})
 _STARTING_STALE = timedelta(minutes=5)
 _CLAIM_STALE = timedelta(minutes=65)
 _IMAGE_RE = re.compile(r"^[\w./-]+(?::[\w.-]+)?@sha256:[0-9a-f]{64}$")
@@ -206,7 +207,7 @@ def _admission_payloads(runner, rg: str) -> list[str]:
         "--filter",
         "PartitionKey eq 'control' and RowKey ge 'admission:' "
         "and RowKey lt 'admission;'",
-        "--query", "items[].payload",
+        "--query", "items",
         "-o", "json",
     ]
     try:
@@ -232,10 +233,19 @@ def _admission_payloads(runner, rg: str) -> list[str]:
         if not key:
             raise RuntimeError("storage account key list returned nothing")
         out = runner(base, env={"AZURE_STORAGE_KEY": key})
-    payloads = json.loads(out)
-    if not isinstance(payloads, list):
-        raise RuntimeError(f"admission query returned {type(payloads).__name__}")
-    return [str(p) for p in payloads]
+    entities = json.loads(out)
+    if not isinstance(entities, list):
+        raise RuntimeError(f"admission query returned {type(entities).__name__}")
+    # Journal payloads are 30k-char PayloadNN chunks (control.py
+    # _entity/_from_entity); legacy rows carry a single "payload".
+    return [
+        "".join(
+            str(entity[k]) for k in sorted(entity) if k.startswith("Payload")
+        )
+        or str(entity.get("payload") or "")
+        for entity in entities
+        if isinstance(entity, dict)
+    ]
 
 
 def _receiver_revision(runner, rg: str) -> str:

@@ -63,8 +63,9 @@ def _runner(state: dict[str, Any]) -> Any:
         state["calls"].append(cmd)
         joined = " ".join(cmd)
         if "storage entity query" in joined:
+            # Real journal shape: PayloadNN chunks (control.py).
             return json.dumps(
-                [json.dumps(a) for a in state["admissions"]]
+                [{"Payload00": json.dumps(a)} for a in state["admissions"]]
             )
         if "revision list" in joined:
             return "ca-varsity-receiver--old\n"
@@ -120,6 +121,19 @@ def test_live_admission_defers_without_touching_apps() -> None:
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert all(OLD in image for image in state["apps"].values())
     assert not any("update" in cmd for cmd in state["calls"])
+
+
+def test_queued_admission_does_not_block() -> None:
+    # admitted = journaled, not started; nothing to SIGTERM, and
+    # blocking on it deadlocks queue against roll.
+    state = _state()
+    state["admissions"] = [{
+        "admission_id": "adm-queued",
+        "status": "admitted",
+        "updated_at": NOW.isoformat(),
+    }]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(NEW in image for image in state["apps"].values())
 
 
 def test_stale_running_admission_does_not_block() -> None:

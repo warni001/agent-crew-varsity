@@ -16,16 +16,25 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_runtime_image_creates_writable_workspace() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
-    runtime = dockerfile.split("FROM base AS runtime", 1)[1].split(
-        "FROM base AS sandbox", 1
+    base = dockerfile.split("FROM python:3.12-slim AS base", 1)[1].split(
+        "FROM base AS deps", 1
     )[0]
-    sandbox = dockerfile.split("FROM base AS sandbox", 1)[1]
-    # Created and chowned before dropping to the varsity user in
-    # both final targets; sandbox no longer inherits from runtime.
+    # /workspace created varsity-owned once, in the stable base
+    # layer every target inherits (issue #74); no final target
+    # re-creates it or pays a recursive chown over the venv.
+    assert "mkdir -p /app /workspace" in base
+    assert "chown varsity:varsity /app /workspace" in base
+    assert not any(
+        "chown -R" in line and not line.lstrip().startswith("#")
+        for line in dockerfile.splitlines()
+    )
+    runtime = dockerfile.split("FROM base AS runtime", 1)[1].split(
+        "FROM base AS sandbox-tools", 1
+    )[0]
+    sandbox = dockerfile.split("FROM sandbox-tools AS sandbox", 1)[1].split(
+        "FROM sandbox-tools AS rust-tools", 1
+    )[0]
     for target in (runtime, sandbox):
-        assert "mkdir -p /workspace" in target
-        assert "chown -R varsity:varsity /app /home/varsity /workspace" in target
-        assert target.index("mkdir -p /workspace") < target.index("USER varsity")
         # Both ponytail files load verbatim at runtime; a missing
         # copy only fails when a role is constructed in production.
         assert "ponytail.md ponytail-review.md" in target
@@ -42,9 +51,33 @@ def test_dockerfile_layers_stable_first_code_last() -> None:
     assert "COPY varsity" not in deps
     assert "uv sync --frozen --no-dev --no-install-project" in deps
     assert "uv sync --frozen --no-install-project" in deps
-    # Sandbox apt layer sits above the code copy, not below it.
-    sandbox = dockerfile.split("FROM base AS sandbox", 1)[1]
-    assert sandbox.index("apt-get install") < sandbox.index("COPY --chown")
+    # Toolchain stages carry no code, so no apt/toolchain layer
+    # sits downstream of a code copy in any target. In
+    # particular sandbox-rust builds on rust-tools, never on
+    # sandbox (that reinstalled rustup per code change, #180).
+    assert "FROM sandbox AS sandbox-rust" not in dockerfile
+    for stage in ("sandbox-tools", "rust-tools"):
+        section = dockerfile.split(f"AS {stage}", 1)[1].split("\nFROM ", 1)[0]
+        assert "COPY --chown=varsity:varsity varsity" not in section, stage
+    tools = dockerfile.split("FROM base AS sandbox-tools", 1)[1].split(
+        "\nFROM ", 1
+    )[0]
+    assert tools.index("apt-get install") < tools.index("COPY --from=dev-deps")
+    # Final targets: code copy, then install; no apt below code.
+    for header in (
+        "FROM base AS runtime",
+        "FROM sandbox-tools AS sandbox",
+        "FROM rust-tools AS sandbox-rust",
+    ):
+        section = dockerfile.split(header, 1)[1].split("\nFROM ", 1)[0]
+        # Leading comments of the next stage ride along in the
+        # split; only instruction lines count.
+        instructions = "\n".join(
+            line for line in section.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert "apt-get" not in instructions, header
+        assert "sh.rustup.rs" not in instructions, header
 
 
 def test_runtime_smoke_attaches_stdin_and_probes_workspace() -> None:
@@ -100,10 +133,17 @@ def test_sandbox_smoke_uses_baked_venv_no_download() -> None:
 
 def test_rust_sandbox_target_and_conditional_app() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
-    rust = dockerfile.split("FROM sandbox AS sandbox-rust", 1)[1]
-    # Toolchain + clippy present, boundary user restored.
-    assert "--component clippy" in rust
-    assert rust.rstrip().endswith("USER varsity")
+    rust_tools = dockerfile.split("FROM sandbox-tools AS rust-tools", 1)[1].split(
+        "\nFROM ", 1
+    )[0]
+    rust = dockerfile.split("FROM rust-tools AS sandbox-rust", 1)[1]
+    # Toolchain + clippy in the code-free rust-tools stage,
+    # installed as the boundary user (no root + chown -R).
+    assert "--component clippy" in rust_tools
+    assert "USER varsity" in rust_tools
+    assert rust_tools.index("USER varsity") < rust_tools.index("sh.rustup.rs")
+    # Final target inherits varsity and the boundary-shell CMD.
+    assert 'CMD ["varsity-sandbox"]' in rust
     bicep = (ROOT / "infra" / "main.bicep").read_text()
     # Rust app absent until owner flips the switch: creating a
     # billed app is never a merge side effect.

@@ -57,9 +57,11 @@ label alone, never its "substance" paraphrased.
   (`VARSITY_REPO_CONFIGS` central allowlist; no in-repo config) is
   admission; an untagged issue is a record only. Resume a stalled
   task by editing its body (the receiver clears `stalled` itself);
-  label removal alone does nothing. Wait for a deploy to settle
-  before tagging the next issue — rollover SIGTERM kills
-  in-flight admissions.
+  label removal alone does nothing. Merge deploys update Job
+  templates immediately and roll Container Apps only when no
+  admission is live (issue #183 app-roll: pending images in Job
+  templates, settlement repository_dispatch wakes the
+  reconciler); no SIGTERM-accommodation code for deploy rollover.
 - Test guards (`tests/conftest.py`): `ALLOW_MODEL_REQUESTS=False`
   and `HarnessDeprecationWarning` as error — tests stay offline and
   deprecated harness usage fails the suite.

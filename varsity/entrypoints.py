@@ -144,9 +144,17 @@ _WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
 _DEFAULT_SANDBOX_APP = "ca-varsity-sandbox-app"
+_APP_RECONCILIATION_EVENT = "container-app-reconcile"
 _DEFAULT_REPO_CONFIGS = {
     _DEFAULT_REPO: RepoConfig(sandbox_app=_DEFAULT_SANDBOX_APP),
 }
+
+
+async def _dispatch_app_reconciliation(github: GitHubClient) -> None:
+    """Wake this repository's state-derived Container Apps reconciler."""
+    await github.repository_dispatch(
+        _DEFAULT_REPO, event_type=_APP_RECONCILIATION_EVENT
+    )
 
 
 def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
@@ -948,6 +956,9 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             start_attempt=env["VARSITY_START_ATTEMPT"],
             execution_id=env.get("CONTAINER_APP_JOB_EXECUTION_NAME"),
             sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
+            dispatch_reconciliation=lambda: _dispatch_app_reconciliation(
+                services.github
+            ),
         )
         _LOG.info("task %s: %s", result.admission_id, result.disposition)
         return result.code
@@ -1057,6 +1068,9 @@ async def _run_queued_admission(
             execution_id=f"queue:{message_id}",
             sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
             on_claim=on_claim,
+            dispatch_reconciliation=lambda: _dispatch_app_reconciliation(
+                services.github
+            ),
         )
         return result.disposition
     finally:

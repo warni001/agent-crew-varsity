@@ -25,14 +25,12 @@ import argparse
 import asyncio
 import os
 import sys
-import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 from varsity.store import (
-    UNRESOLVED_PARTITION_KEY,
     AzureTableUnresolvedRequestStore,
+    unresolved_clear_audit_row,
 )
 
 
@@ -67,17 +65,7 @@ async def clear_unresolved(
     # Table transaction as the ETag-guarded flag delete (issue
     # #87): both commit or neither, so a failure between them can
     # no longer unblock accounting with no audit evidence.
-    audit = {
-        "PartitionKey": UNRESOLVED_PARTITION_KEY,
-        "RowKey": (
-            f"clear-{datetime.now(UTC).isoformat()}-{uuid.uuid4().hex[:8]}"
-        ),
-        "request_id": flag.request_id,
-        "admission_id": flag.admission_id,
-        "role": flag.role,
-        "flag_since": flag.created_at,
-        "note": note.strip(),
-    }
+    audit = unresolved_clear_audit_row(flag, note)
     try:
         cleared = await store.clear_with_audit(flag.request_id, audit)
     except Exception as exc:

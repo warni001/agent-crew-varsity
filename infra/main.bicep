@@ -133,8 +133,8 @@ param solCapacity int = 500
 @description('GlobalStandard capacity (thousands of TPM) for gpt-6.3-astra. Owner number: 500 (John, Dec 13).')
 param astraCapacity int = 500
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-luna. Owner number: 500 (Dec 16).')
-param lunaCapacity int = 500
+@description('GlobalStandard capacity (thousands of TPM) for gpt-6-luna. Owner number: 2000 (approved Dec 26, 2026).')
+param lunaCapacity int = 2000
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''

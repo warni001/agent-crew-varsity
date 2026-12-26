@@ -636,6 +636,12 @@ az bicep build-params --file main.bicepparam --stdout >/dev/null
 
 echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
+# Explicit model capacities (thousands of TPM) keep portal-only
+# changes from becoming the configuration on a later deploy.
+DEPLOY_ARGS+=(--parameters \
+  "solCapacity=${VARSITY_SOL_CAPACITY:-500}" \
+  "astraCapacity=${VARSITY_ASTRA_CAPACITY:-500}" \
+  "lunaCapacity=${VARSITY_LUNA_CAPACITY:-2000}")
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."

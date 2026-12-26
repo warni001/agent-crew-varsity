@@ -201,10 +201,31 @@ async def test_table_and_blob_clients_disable_sdk_retries(
     assert blob_client._config.retry_policy.total_retries == 0
 
 
+@pytest.mark.parametrize(
+    ("resource", "capacity_param", "capacity"),
+    [
+        ("solDeployment", "solCapacity", 500),
+        ("astraDeployment", "astraCapacity", 500),
+        ("lunaDeployment", "lunaCapacity", 2000),
+    ],
+)
+def test_model_deployment_capacities_are_explicit(
+    resource: str, capacity_param: str, capacity: int
+) -> None:
+    bicep = _BICEP.read_text()
+    assert re.search(
+        rf"^param {capacity_param} int = {capacity}$", bicep, re.MULTILINE
+    )
+    block = bicep.split(f"resource {resource} ", 1)[1].split("\n}", 1)[0]
+    assert re.search(
+        rf"sku: \{{\s+name: 'GlobalStandard'\s+capacity: {capacity_param}\s+\}}",
+        block,
+    )
+
+
 def test_luna_deployment_is_serialized_after_astra() -> None:
     bicep = _BICEP.read_text()
     assert "param deployLuna bool = true" in bicep
-    assert "param lunaCapacity int = 500" in bicep
     block = bicep.split("resource lunaDeployment ", 1)[1].split("\n}", 1)[0]
     assert "'Microsoft.CognitiveServices/accounts/deployments@" in block
     assert "if (deployModels && deployLuna)" in block

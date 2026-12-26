@@ -69,7 +69,6 @@ __all__ = [
     "Reconciler",
     "TaskRunResult",
     "TaskStarter",
-    "TASK_APP_ROLLOVER_REASON",
     "WebhookResult",
     "journal_stall",
     "run_admission",
@@ -91,9 +90,6 @@ _STARTING_STALE_AFTER = timedelta(minutes=5)
 # pipeline fence checks and the coroutine within one poll.
 # Upgrade to a push signal if 30s of extra spend ever matters.
 _CANCELLATION_POLL_SECONDS = 30.0
-# Task-app SIGTERM is infrastructure churn, not a pipeline failure.
-# Keep this exact marker shared with the shutdown handler.
-TASK_APP_ROLLOVER_REASON = "task app SIGTERM (scale-in/rollover) mid-run"
 
 
 def _slot_stealable(holder: AdmissionRecord | None, now: datetime) -> bool:
@@ -1260,8 +1256,9 @@ async def run_admission(
     settlement sweep's operator hold, not a replay (issue #81).
     ``on_claim`` fires synchronously with the exact claim ID the
     moment the CAS lands, so the queue consumer's SIGTERM path can
-    account for this runner's claim only (issue #80). A successful
-    settlement optionally sends a best-effort reconciliation wake-up.
+    journal a stall for this runner's claim only (issue #80). A
+    successful settlement optionally sends a best-effort
+    reconciliation wake-up.
     """
     clock = now or (lambda: datetime.now(UTC))
     admission = await context.journal.get_admission(context.admission_id)
@@ -1480,21 +1477,15 @@ async def journal_stall(
 
     SIGTERM path of the scale-to-zero task app (design section 4),
     called only after the runner is cancelled and awaited (issue
-    #80). The known Container Apps scale-in/rollover reason is
-    infrastructure churn, not a task failure, so it is logged but
-    not written as a stalled outcome. Other failures still settle a
-    # claim-conditional stalled outcome. A later stale-running hold
-    # remains the conservative no-replay fallback if work actually
-    # dies before settlement; the deployment guard must keep this
-    # rollover path away from live work.
+    #80): journal the stall and settle if no outcome exists yet,
+    so the hold tag lands instead of the admission dangling
+    RUNNING until claim staleness. The outcome write is
+    conditional on the fresh row still being RUNNING under exactly
+    ``claim_id`` -- a duplicate delivery or rollover runner's
+    admission is never settled by this path. Returns False when
+    an outcome already exists (the pipeline beat the signal) or
+    the claim check fails; never raises for either.
     """
-    if reason == TASK_APP_ROLLOVER_REASON:
-        _LOG.warning(
-            "admission %s interrupted by task-app scale-in/rollover; "
-            "not recording a task stall",
-            context.admission_id,
-        )
-        return False
     if await context.journal.get_outcome(context.admission_id) is not None:
         return False
     try:

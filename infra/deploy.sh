@@ -682,6 +682,27 @@ ensure_webhook_secret "$KEY_VAULT_NAME"
 ensure_github_app_pem "$KEY_VAULT_NAME"
 ensure_session_signing "$KEY_VAULT_NAME"
 
+# App-roll reconciler (issue #183) reads admission liveness from
+# the spend table as the deploy SP. Contributor is management
+# plane only; grant the data-plane read on the table alone.
+# Idempotent, like the Contributor ensure above. Until this has
+# run, reconcile_apps.py falls back to the account key.
+if [ -n "${DEPLOY_SP_APP_ID:-}" ]; then
+  STORAGE_ACCOUNT_NAME="$(printf '%s' "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["storageAccountName"]["value"])' 2>/dev/null || true)"
+  SPEND_TABLE_NAME="$(printf '%s' "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spendTableName"]["value"])' 2>/dev/null || true)"
+  if [ -n "$STORAGE_ACCOUNT_NAME" ] && [ -n "$SPEND_TABLE_NAME" ]; then
+    TABLE_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT_NAME/tableServices/default/tables/$SPEND_TABLE_NAME"
+    if [ -z "$(az role assignment list --assignee "$DEPLOY_SP_APP_ID" --role "Storage Table Data Reader" --scope "$TABLE_SCOPE" --query "[0].id" -o tsv 2>/dev/null)" ]; then
+      az role assignment create --assignee "$DEPLOY_SP_APP_ID" --role "Storage Table Data Reader" --scope "$TABLE_SCOPE" -o none
+      echo "Granted Storage Table Data Reader on $SPEND_TABLE_NAME to '$DEPLOY_SP_NAME'."
+    else
+      echo "Storage Table Data Reader on $SPEND_TABLE_NAME already assigned to '$DEPLOY_SP_NAME'."
+    fi
+  else
+    echo "warning: deployment outputs missing storage/table names; Storage Table Data Reader not granted." >&2
+  fi
+fi
+
 # Register/update the webhook (issues events only) against the
 # receiver FQDN. Best-effort: warn + manual steps, never fail
 # the deploy here. The secret value is never printed.

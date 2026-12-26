@@ -130,6 +130,8 @@ def _workload_runner(
             return "Failed"
         if "show" in cmd:
             image, sandbox = state[name]
+            if "VARSITY_SANDBOX_RUST_IMAGE" in cmd[-3]:
+                return ""
             return sandbox if "VARSITY_SANDBOX_IMAGE" in cmd[-3] else image
         if "update" in cmd:
             if stuck and name in stuck:
@@ -318,7 +320,7 @@ def test_images_workflow_rolls_back_on_deploy_step_failure() -> None:
         Path(__file__).parents[1] / ".github" / "workflows" / "images.yml"
     ).read_text()
     assert "--rollback-only" in workflow
-    assert "steps.watch.outcome == 'skipped'" in workflow
+    assert "steps.reconcile.outcome == 'skipped'" in workflow
     assert "steps.last-good.outcome == 'success'" in workflow
     # Optional-workload checks distinguish not-found from other errors.
     assert '"(ResourceNotFound)"' in workflow

@@ -18,7 +18,6 @@ from varsity.admission import (
     AdmissionContext,
     ArmJobClient,
     ReceiverService,
-    TASK_APP_ROLLOVER_REASON,
     Reconciler,
     journal_stall,
     run_admission,
@@ -567,44 +566,12 @@ async def test_run_admission_dispatch_failure_does_not_fail_settlement(
     ]
 
 
-async def test_task_app_rollover_sigterm_is_not_a_task_stall(
-    caplog: Any,
-) -> None:
-    rig = _rig()
-    await _seed_admission(rig)
-    admission = await rig.journal.update_admission_retry(
-        "adm-1",
-        status=AdmissionStatus.RUNNING,
-        start_attempt="attempt-1",
-        claim_id="claim-rollover",
-    )
-    context = AdmissionContext(
-        admission=admission,
-        journal=rig.journal,
-        github=rig.github,
-        settlement=rig.settlement,
-        arm=None,
-    )
-
-    with caplog.at_level(logging.WARNING, logger="varsity.admission"):
-        recorded = await journal_stall(
-            context, TASK_APP_ROLLOVER_REASON, claim_id="claim-rollover"
-        )
-
-    assert not recorded
-    assert await rig.journal.get_outcome("adm-1") is None
-    current = await rig.journal.get_admission("adm-1")
-    assert current is not None
-    assert current.status is AdmissionStatus.RUNNING
-    assert current.claim_id == "claim-rollover"
-    assert "stalled" not in rig.github.labels
-    assert "not recording a task stall" in caplog.text
-
 
 async def test_journal_stall_requires_exact_claim_and_running() -> None:
-    # Issue #80: genuine failures still journal a claim-conditional
-    # stall for this runner only. A wrong claim or moved status is
-    # left alone; deployment SIGTERM has its own non-failure path.
+    # Issue #80: the SIGTERM stall journal settles only this
+    # runner's exact claim while RUNNING -- a wrong claim (another
+    # runner on duplicate delivery/rollover) or a moved status
+    # journals nothing.
     rig = _rig()
     await _seed_admission(rig)
     admission = await rig.journal.update_admission_retry(

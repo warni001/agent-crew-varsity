@@ -60,7 +60,6 @@ from varsity.admission import (
     PipelineRunner,
     ReceiverService,
     Reconciler,
-    TASK_APP_ROLLOVER_REASON,
     journal_stall,
     run_admission,
     verify_signature,
@@ -1081,12 +1080,11 @@ async def _run_queued_admission(
 async def _journal_stall_from_env(
     env: Mapping[str, str], admission_id: str, claim_id: str
 ) -> None:
-    """Account for task-app SIGTERM without widening the claim scope.
+    """SIGTERM best effort: stall-journal this runner's exact claim.
 
     Called by the consumer only after the runner is cancelled and
     awaited; ``journal_stall`` re-checks RUNNING + exact claim ID
-    atomically for genuine failures. Container Apps scale-in/rollover
-    is logged as infrastructure churn, not a task stall (issue #183).
+    atomically with the outcome write (issue #80).
     """
     services = _build_services(env)
     try:
@@ -1103,7 +1101,7 @@ async def _journal_stall_from_env(
         )
         await journal_stall(
             context,
-            TASK_APP_ROLLOVER_REASON,
+            "task app SIGTERM (scale-in/rollover) mid-run",
             claim_id=claim_id,
         )
     finally:

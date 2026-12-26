@@ -71,3 +71,17 @@ def log_failure(
     if admission_id is not None:
         record["admission_id"] = admission_id
     _LOG.warning("%s", json.dumps(record, sort_keys=True))
+
+
+def log_infrastructure_churn(
+    stage: str, reason: str, *, admission_id: str | None = None
+) -> None:
+    """Record infrastructure termination separately from task failure."""
+    record: dict[str, str] = {
+        "event": "infrastructure_churn",
+        "stage": stage,
+        "reason": redact(reason),
+    }
+    if admission_id is not None:
+        record["admission_id"] = admission_id
+    _LOG.warning("%s", json.dumps(record, sort_keys=True))

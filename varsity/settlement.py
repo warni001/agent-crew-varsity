@@ -114,6 +114,11 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         lines.append("Crew task PR closed unmerged; tagged `stalled`.")
     elif status == "refused":
         lines.append("Crew task refused before running; tagged `stalled`.")
+    elif status == "interrupted":
+        lines.append(
+            "Crew admission was interrupted by infrastructure termination; "
+            "this is not a task failure and was not automatically replayed."
+        )
     else:
         lines.append("Crew task stalled; tagged `stalled` for explicit re-admission.")
     if outcome.get("pr_number") is not None:
@@ -399,19 +404,33 @@ class SettlementService:
                 continue
             if await self._journal.get_outcome(admission.admission_id) is not None:
                 continue  # outcome sweep above owns it
-            outcome = TaskOutcome(
-                status=TaskStatus.STALLED,
-                admission_id=admission.admission_id,
-                repo=admission.repo,
-                issue_number=admission.issue_number,
-                task_branch=f"crew/task-{admission.issue_number}",
-                cost_unknown=True,
-                stall_reason=(
-                    "task execution died without journaling an outcome "
-                    f"(RUNNING past the {CLAIM_STALE_AFTER} claim window); "
-                    "held for explicit re-admission, not replayed"
-                ),
-            ).model_dump(mode="json")
+            if admission.infrastructure_churn:
+                outcome = TaskOutcome(
+                    status=TaskStatus.INTERRUPTED,
+                    admission_id=admission.admission_id,
+                    repo=admission.repo,
+                    issue_number=admission.issue_number,
+                    task_branch=f"crew/task-{admission.issue_number}",
+                    cost_unknown=True,
+                    findings=[
+                        "Infrastructure termination interrupted this admission; "
+                        "it is not a task failure and was not automatically replayed."
+                    ],
+                ).model_dump(mode="json")
+            else:
+                outcome = TaskOutcome(
+                    status=TaskStatus.STALLED,
+                    admission_id=admission.admission_id,
+                    repo=admission.repo,
+                    issue_number=admission.issue_number,
+                    task_branch=f"crew/task-{admission.issue_number}",
+                    cost_unknown=True,
+                    stall_reason=(
+                        "task execution died without journaling an outcome "
+                        f"(RUNNING past the {CLAIM_STALE_AFTER} claim window); "
+                        "held for explicit re-admission, not replayed"
+                    ),
+                ).model_dump(mode="json")
             try:
                 # Condition re-checked on the fresh row inside
                 # record_outcome: a task that recorded (or refreshed

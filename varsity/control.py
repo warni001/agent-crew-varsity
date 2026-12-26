@@ -115,6 +115,9 @@ class AdmissionRecord(_Model):
     claim_id: str | None = None
     claimed_at: datetime | None = None
     refusal_reason: str | None = None
+    # Set before best-effort interruption settlement so the stale
+    # RUNNING sweep can distinguish platform churn from task failure.
+    infrastructure_churn: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     version: int = 0
@@ -242,7 +245,7 @@ def desired_effects(outcome: Mapping[str, Any]) -> list[EffectKind]:
     status = outcome["status"]
     if status in ("merged", "already_merged"):
         return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED, EffectKind.CLOSE_ISSUE]
-    if status in ("armed", "ready"):
+    if status in ("armed", "ready", "interrupted"):
         return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED]
     return [EffectKind.COMMENT, EffectKind.ADD_STALLED]
 

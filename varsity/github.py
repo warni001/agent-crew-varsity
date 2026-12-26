@@ -1135,6 +1135,24 @@ class GitHubClient:
         )
         return MergeResult.model_validate(response.json())
 
+    async def repository_dispatch(self, repo: str, event_type: str) -> None:
+        """Send a repository event without trusting or carrying payload state.
+
+        This is a non-idempotent GitHub write: a lost response may
+        mean the event was accepted, so callers derive the action from
+        durable state and tolerate duplicate workflow runs.
+        """
+        _split_repo(repo)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", event_type):
+            raise ValueError("repository dispatch event_type is malformed")
+        await self._request(
+            "POST",
+            f"/repos/{repo}/dispatches",
+            json_body={"event_type": event_type},
+            idempotent=False,
+            context=f"repository dispatch {repo} event={event_type}",
+        )
+
     async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]:
         """Check runs (GitHub Actions) for a commit; CI-wait input.
 

@@ -260,6 +260,7 @@ class TaskStatus(StrEnum):
     CLOSED_UNMERGED = "closed_unmerged"
     STALLED = "stalled"
     REFUSED = "refused"
+    INTERRUPTED = "interrupted"
 
 
 class TaskOutcome(_Contract):

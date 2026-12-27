@@ -30,8 +30,8 @@ param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.c
 param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 
 param deployModels = true
-param deploySol = true
-param deployAstra = true
+param deploySol = bool(readEnvironmentVariable('DEPLOY_SOL', 'true'))
+param deployAstra = bool(readEnvironmentVariable('DEPLOY_ASTRA', 'true'))
 param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.

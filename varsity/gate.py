@@ -31,10 +31,10 @@ The total stop and cutoff are operator-configurable (issue #13):
 ``VARSITY_BUDGET_USD`` / ``VARSITY_CUTOFF_AT``, each optional.
 Unset means that knob is not enforced; set means admission refuses
 past it, naming the configured value; invalid refuses startup,
-never silently disables. infra/main.bicep sets both explicitly
-(defaults: the owner's $190 stop and 2026-12-26T20:08:36Z cutoff),
-so a deploy cannot silently drop either. Direct construction
-without arguments keeps those same defaults.
+never silently disables. infra/main.bicep sets the $190 stop explicitly so a deploy cannot
+silently drop it. The cutoff has no code default (owner, Dec 27,
+2026): a date tied to a credit grant is config, set via
+VARSITY_CUTOFF_AT at deploy; unset means not enforced.
 """
 
 import logging
@@ -81,10 +81,10 @@ _RATE_LIMIT_AUDIT_NOTE = (
 )
 
 TASK_CAP_USD = Decimal("10")
-# Owner numbers (AGENTS.md): defaults, preserved unless the
-# operator configures VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT.
+# Owner number (AGENTS.md): default stop, preserved unless the
+# operator configures VARSITY_BUDGET_USD. No deadline default:
+# cutoff is deploy config (VARSITY_CUTOFF_AT), unset = unenforced.
 TOTAL_STOP_USD = Decimal("190")
-DEADLINE = datetime(2026, 12, 26, 20, 8, 36, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -399,7 +399,7 @@ class SpendGate:
         unresolved: UnresolvedRequestStore | None = None,
         task_cap_usd: Decimal = TASK_CAP_USD,
         total_stop_usd: Decimal | None = TOTAL_STOP_USD,
-        deadline: datetime | None = DEADLINE,
+        deadline: datetime | None = None,
     ) -> None:
         # None disables that knob (issue #13); a configured value
         # is validated here too, so no caller can install a stop
@@ -903,8 +903,7 @@ class SpendGate:
     def check_deadline(self, *, now: datetime | None = None) -> None:
         """Refuse past the configured cutoff, if one is configured.
 
-        Unconfigured (None) means not enforced (issue #13); the
-        deployed default is the absolute hard deadline.
+        Unconfigured (None) means not enforced (issue #13).
         """
         moment = now or datetime.now(UTC)
         if self._deadline is not None and moment >= self._deadline:

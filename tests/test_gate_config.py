@@ -2,9 +2,9 @@
 
 Each knob optional: unset = not enforced, set = admission refuses
 past it naming the configured value, invalid = refuse, never
-silently disable. Bicep sets both explicitly with the owner's
-current defaults ($190 / 2026-12-26T20:08:36Z) so a deploy cannot
-silently drop either. Offline, in-memory store, zero spend.
+silently disable. Bicep sets the $190 stop explicitly so a deploy
+cannot silently drop it; cutoff is deploy config, unset = not
+enforced. Offline, in-memory store, zero spend.
 """
 
 import logging
@@ -165,23 +165,20 @@ def test_gate_rejects_unenforceable_configured_values() -> None:
         SpendGate(store, prices, deadline=datetime(2026, 12, 26, 20, 8, 36))
 
 
-def test_bicep_sets_both_knobs_explicitly_with_owner_defaults() -> None:
-    # Acceptance (issue #13): a deploy without the exports cannot
-    # silently drop the stop/cutoff -- template wires both env
-    # names and the parameter file defaults preserve $190 /
-    # 2026-12-26T20:08:36Z.
+def test_bicep_sets_stop_explicitly_cutoff_is_deploy_config() -> None:
+    # Acceptance (issue #13, revised Dec 27, 2026): a deploy
+    # without the exports cannot silently drop the $190 stop;
+    # cutoff has no default date anywhere -- unset means the env
+    # var is omitted and the knob is not enforced.
     infra = Path(__file__).parents[1] / "infra"
     bicep = (infra / "main.bicep").read_text()
     bicepparam = (infra / "main.bicepparam").read_text()
     assert "name: 'VARSITY_BUDGET_USD'" in bicep
     assert "name: 'VARSITY_CUTOFF_AT'" in bicep
     assert "param budgetUsd string = '190'" in bicep
-    assert "param cutoffAt string = '2026-12-26T20:08:36Z'" in bicep
+    assert "param cutoffAt string = ''" in bicep
     assert "readEnvironmentVariable('VARSITY_BUDGET_USD', '190')" in bicepparam
-    assert (
-        "readEnvironmentVariable('VARSITY_CUTOFF_AT', '2026-12-26T20:08:36Z')"
-        in bicepparam
-    )
+    assert "readEnvironmentVariable('VARSITY_CUTOFF_AT', '')" in bicepparam
 
 
 async def test_no_deprecation_warning_and_warn_at_still_logs(

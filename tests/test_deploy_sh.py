@@ -622,6 +622,7 @@ def test_dotenv_example_and_loader_audit() -> None:
     example = (root / ".env.example").read_text()
     for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
+                "DEPLOY_SOL=true", "DEPLOY_ASTRA=true",
                 "DEPLOY_LUNA=true", "VARSITY_LUNA_CAPACITY=2000"):
         assert key in example.splitlines()
     assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
@@ -651,6 +652,8 @@ def test_deploy_passes_explicit_model_capacity_defaults() -> None:
 
 def test_luna_deploy_values_from_dotenv(tmp_path: Path) -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "param deploySol = bool(readEnvironmentVariable('DEPLOY_SOL', 'true'))" in param
+    assert "param deployAstra = bool(readEnvironmentVariable('DEPLOY_ASTRA', 'true'))" in param
     assert "param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))" in param
     assert "param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '2000'))" in param
     (tmp_path / ".env").write_text("DEPLOY_LUNA=false\nVARSITY_LUNA_CAPACITY=321\n")

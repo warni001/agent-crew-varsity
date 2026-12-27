@@ -19,10 +19,10 @@ label alone, never its "substance" paraphrased.
 - mypy strict and the full pytest suite green before any merge.
 - No number that can spend, delete, kill, or shut anything down goes
   live without the owner's explicit word on that number. Owner
-  numbers: region westus3, model capacity 500 each (Sol, Astra,
-  and Luna), App Insights / Log Analytics cap 0.1 GB/day, $190
-  stop line, $3 admission cap,
-  hard deadline 2026-12-26.
+  numbers: region westus3, model capacity Sol/Astra 500, Luna
+  2000, App Insights / Log Analytics cap 0.1 GB/day, $190
+  stop line, $3 admission cap. Cutoff is deploy config
+  (VARSITY_CUTOFF_AT, tied to credit expiry), no code default.
 - Hand PR merges need the owner's word. Crew ship is distinct: with
   auto-merge arming on, the ship step arms after collaborator
   approval at the reviewed head (approval poll, CI green, kill

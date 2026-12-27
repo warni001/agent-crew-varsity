@@ -21,9 +21,9 @@
 //     later, so no registry credentials / AcrPull anywhere).
 //   Storage account (LRS) with the VarsitySpend table for the
 //     spend counters ($3 admission cap; total stop line + cutoff
-//     operator-configurable via budgetUsd/cutoffAt, defaults
-//     $190 / 2026-12-26T20:08:36Z — enforced in code, counters
-//     durable here).
+//     operator-configurable via budgetUsd/cutoffAt; $190 stop
+//     default, cutoff deploy config unset = unenforced —
+//     enforced in code, counters durable here).
 //   Separate mailbox storage account (LRS) with one private blob
 //     container for the sandbox RPC mailbox. Separate from the
 //     spend account, as in agent-crew: user-delegation SAS
@@ -103,8 +103,8 @@ param sessionPublicKey string = ''
 @description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
 param budgetUsd string = '190'
 
-@description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task. Admission refuses at/after it. OWNER NUMBER: default 2026-12-26T20:08:36Z preserves the current hard deadline; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the cutoff; invalid values refuse startup in code.')
-param cutoffAt string = '2026-12-26T20:08:36Z'
+@description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task when set. Admission refuses at/after it. Deploy config tied to credit expiry (owner, Dec 27, 2026): empty default = not enforced and the env var is omitted; setting one needs the owner word on that date. Invalid values refuse startup in code.')
+param cutoffAt string = ''
 
 @description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
 param reconcileCron string = '*/30 * * * *'
@@ -494,7 +494,7 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
 // Shared non-secret env for receiver and task job. The App
 // Insights connection string rides as a config secret (below),
 // not a plain env value, and is never an output.
-var sharedEnv = [
+var sharedEnvBase = [
   {
     name: 'KEY_VAULT_URL'
     value: vault.properties.vaultUri
@@ -548,15 +548,12 @@ var sharedEnv = [
     value: autoMergeArming
   }
   {
-    // Stop line + cutoff (issue #13), always explicit: unset in
-    // code means not enforced, so the template must never omit
-    // these and silently drop the owner's stop/cutoff on deploy.
+    // Stop line (issue #13), always explicit: unset in code
+    // means not enforced, so the template must never omit it
+    // and silently drop the owner's stop on deploy. Cutoff env
+    // is appended below only when configured.
     name: 'VARSITY_BUDGET_USD'
     value: budgetUsd
-  }
-  {
-    name: 'VARSITY_CUTOFF_AT'
-    value: cutoffAt
   }
   {
     name: 'VARSITY_TASK_TRANSPORT'
@@ -575,6 +572,20 @@ var sharedEnv = [
     value: repoConfigs
   }
 ]
+
+// Cutoff (issue #13): omitted entirely when unconfigured —
+// code refuses a blank VARSITY_CUTOFF_AT rather than guessing.
+var sharedEnv = concat(
+  sharedEnvBase,
+  empty(cutoffAt)
+    ? []
+    : [
+        {
+          name: 'VARSITY_CUTOFF_AT'
+          value: cutoffAt
+        }
+      ]
+)
 
 // Receiver: webhook ingress, scales to zero, wakes on delivery.
 // Listens on 8080 (non-root container cannot bind 80).

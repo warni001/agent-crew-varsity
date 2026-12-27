@@ -250,7 +250,7 @@ def test_deployed_task_inherits_planner_default_and_uses_luna_for_builder_and_re
     assert depends_on is not None
     assert "lunaDeployment" in depends_on[1].split()
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
-    shared_env = bicep.split("var sharedEnv = [", 1)[1].split("\n]", 1)[0]
+    shared_env = bicep.split("var sharedEnvBase = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
     # These per-workload env declarations intentionally omit planner
     # overrides, so the image's Python default applies on image-only deploy.

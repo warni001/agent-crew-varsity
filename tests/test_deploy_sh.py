@@ -622,7 +622,7 @@ def test_dotenv_example_and_loader_audit() -> None:
     example = (root / ".env.example").read_text()
     for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
-                "DEPLOY_LUNA=true", "VARSITY_LUNA_CAPACITY=500"):
+                "DEPLOY_LUNA=true", "VARSITY_LUNA_CAPACITY=2000"):
         assert key in example.splitlines()
     assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
     assert ".env\n" in (root / ".gitignore").read_text()

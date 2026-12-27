@@ -106,9 +106,9 @@
 #   ROTATE_DEPLOY_CREDENTIAL. Owner numbers (region, capacities,
 #   daily ingestion cap, image, budget stop, cutoff) need his
 #   explicit word before they go live — the defaults in
-#   main.bicepparam preserve the current $190 stop and
-#   2026-12-26T20:08:36Z cutoff and are always wired explicitly,
-#   so a deploy without the exports cannot drop them.
+#   main.bicepparam preserves the $190 stop, always wired
+#   explicitly so a deploy without the export cannot drop it;
+#   cutoff is deploy config, unset = not enforced.
 #
 # Re-running is safe: the deployment is incremental, existing
 # secrets are reused, and the webhook is updated, not duplicated.

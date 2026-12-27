@@ -18,8 +18,8 @@ infra/deploy.sh, created per docs/github-app-setup.md):
   ``python -m varsity.task_app`` (healthz/wake + queue consumer).
 - Optional operator knobs ``VARSITY_BUDGET_USD`` /
   ``VARSITY_CUTOFF_AT`` (issue #13): unset = not enforced, set =
-  enforced, invalid = startup refusal. Bicep sets both explicitly
-  (owner defaults $190 / 2026-12-26T20:08:36Z).
+  enforced, invalid = startup refusal. Bicep sets the $190 stop
+  explicitly; cutoff is deploy config, unset = not enforced.
 - Operator kill path (issue #7): ``POST /cancel`` with JSON
   ``{"admission_id": "..."}`` and ``POST /global-stop`` with
   ``{}``, HMAC-signed exactly like ``/reconcile``

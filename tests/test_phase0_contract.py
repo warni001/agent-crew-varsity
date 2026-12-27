@@ -5,7 +5,7 @@ Fake model + fake/in-memory spend store. Zero live calls, zero spend.
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -249,6 +249,10 @@ async def test_ambiguous_write_failure_blocks_admissions() -> None:
 
 
 async def test_deadline_refuses_admission() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    deadline = datetime(2027, 1, 15, 12, 0, tzinfo=UTC)
+    gate = SpendGate(
+        InMemorySpendStore(), PriceTable.load_default(), deadline=deadline
+    )
+    await gate.check_admission(now=deadline - timedelta(seconds=1))
     with pytest.raises(AdmissionsBlockedError):
-        await gate.check_admission(now=datetime(2026, 12, 26, 20, 8, 36, tzinfo=UTC))
+        await gate.check_admission(now=deadline)

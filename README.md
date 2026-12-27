@@ -128,6 +128,38 @@ The reconciler reads the journal with `--auth-mode login` first. `deploy.sh` ide
 
 Two bootstrap defects bit Dec 15 and are fixed in `deploy.sh`: (1) the script git-pulls itself, and bash reading it incrementally skipped the SP/secret block while new bicep landed — it now re-execs the pulled script once when HEAD moves (`VARSITY_DEPLOY_REEXEC` guard); (2) image auto-fetch selected the latest *successful* `images.yml` run, so a bootstrap run whose deploy job failed at `azure/login` hid its published images and the previous `ff49323` set landed — fetch now selects the latest main run whose publish jobs both succeeded. Bootstrap sequence: merge, images publish (deploy job fails loud, expected), owner runs `./infra/deploy.sh` once (SP + secret + smoke job + current images), next merge auto-deploys and smoke proves it.
 
+### New-subscription rebuild prerequisites (operator grant)
+
+Operator (assistant) access is a manual prerequisite, not declared in bicep and not checked by `deploy.sh` (John, Dec 27, 2026). Bicep grants the operator principal Cognitive Services User on the Foundry account only (`operatorPrincipalId`, default in `infra/main.bicepparam` / `.env.example` — update both, plus the pinning test, if the operator service principal changes). Everything else the operator needs must be granted by the owner in the target subscription, matching the old subscription's manual grants: Reader on the resource group, Log Analytics Reader on the workspace, Storage Table Data Contributor on the spend storage account, and the custom Varsity Log Reader role (container app/job read, `getAuthToken` exec, job start/stop; no write/delete/listSecrets).
+
+Sequence for a fresh subscription (example: the Dec 27, 2026 rebuild into `ccc93c61-2b28-4ff6-8b93-b1d74f9e9f4e`):
+
+1. `az login --use-device-code` under the identity that owns the new subscription; confirm `az account show` prints the intended subscription. No subscription ID is hardcoded anywhere in this repo; workflows consume only the `AZURE_DEPLOY_CREDENTIALS` repo secret (plus `GITHUB_TOKEN`).
+2. Run `./infra/deploy.sh` once. It creates the resource group, the `github-varsity-deploy` deploy SP with Contributor on the resource group, and sets `AZURE_DEPLOY_CREDENTIALS` via `gh secret set` (value never printed). Caveat: if a `github-varsity-deploy` SP already exists in the tenant from a previous subscription, `deploy.sh` leaves its credential alone and the repo secret still points at the old subscription — run with `ROTATE_DEPLOY_CREDENTIAL=true` so the secret is re-minted against the new subscription, or main merges will deploy to the old one.
+3. Grant the operator principal (object ID below is the current operator SP; substitute if it changes):
+
+```bash
+SUB=ccc93c61-2b28-4ff6-8b93-b1d74f9e9f4e
+RG=rg-agent-crew-varsity
+OPERATOR=a37a7577-76c3-4ed1-a0e7-5f41bbd695bc
+az role assignment create --assignee-object-id "$OPERATOR" --assignee-principal-type ServicePrincipal --role Reader --scope "/subscriptions/$SUB/resourceGroups/$RG"
+az role assignment create --assignee-object-id "$OPERATOR" --assignee-principal-type ServicePrincipal --role "Log Analytics Reader" --scope "/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.OperationalInsights/workspaces/log-varsity"
+STORAGE=$(az storage account list -g "$RG" --query "[?starts_with(name,'stvarsity') && !contains(name,'mb')].name | [0]" -o tsv)
+az role assignment create --assignee-object-id "$OPERATOR" --assignee-principal-type ServicePrincipal --role "Storage Table Data Contributor" --scope "/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.Storage/storageAccounts/$STORAGE"
+```
+
+4. Create and assign the custom log/exec role (skip creation if it already exists in the subscription):
+
+```bash
+cat > /tmp/varsity-log-reader.json <<JSON
+{"Name":"Varsity Log Reader","Description":"Read container apps/jobs, getAuthToken exec, start/stop jobs. No write, no delete, no listSecrets.","Actions":["Microsoft.App/containerApps/read","Microsoft.App/containerApps/getAuthToken/action","Microsoft.App/jobs/read","Microsoft.App/jobs/executions/read","Microsoft.App/jobs/getAuthToken/action","Microsoft.App/jobs/start/action","Microsoft.App/jobs/stop/action"],"NotActions":[],"DataActions":[],"NotDataActions":[],"AssignableScopes":["/subscriptions/$SUB/resourceGroups/$RG"]}
+JSON
+az role definition create --role-definition @/tmp/varsity-log-reader.json
+az role assignment create --assignee-object-id "$OPERATOR" --assignee-principal-type ServicePrincipal --role "Varsity Log Reader" --scope "/subscriptions/$SUB/resourceGroups/$RG"
+```
+
+5. Verify before the first crew run: operator can read the resource group, query `log-varsity`, read/write the `VarsitySpend` table, and exec into a running container app; a merge to `main` deploys into the new subscription (check the deploy job's `azure/login` subscription), not the old one.
+
 ## Repo rules
 
 Rules source: [AGENTS.md](AGENTS.md) for repo operation and [ponytail.md](ponytail.md) for coding rules — read and followed as written, never paraphrased from memory; briefs to coding subagents carry ponytail verbatim from the file.

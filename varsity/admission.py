@@ -50,7 +50,6 @@ from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
 from varsity.gate import (
     AdmissionsBlockedError,
-    AdmissionsTemporarilyBlockedError,
     SpendGate,
 )
 from varsity.github import Issue
@@ -659,23 +658,13 @@ class ReceiverService:
                     return admission.status.value
                 if self._starting_is_fresh(admission):
                     return "starting"
-        # Spend/deadline gate before ARM start (issue #8: deadline, $190 total,
-        # one task at a time). Deadline/total-stop blocked is terminal for
-        # this admission, same as a fence refusal. A temporary
-        # accounting block (unresolved flag standing during a
-        # healthy model request, issue #78) is NOT a refusal:
-        # leave the admission pending for reconcile, never start
-        # unchecked and never terminally refuse unrelated work.
-        # A store failure likewise defers, fail-closed.
+        # Spend/deadline gate before ARM start (issue #8: deadline,
+        # $190 total). Deadline/total-stop blocked is terminal for
+        # this admission, same as a fence refusal. A standing
+        # unresolved-request record does not defer admission (D4).
+        # A store failure defers, fail-closed.
         try:
             await self._gate.check_admission(now=self._now())
-        except AdmissionsTemporarilyBlockedError:
-            _LOG.info(
-                "admission %s deferred: accounting temporarily "
-                "unresolved; reconcile re-drives",
-                admission.admission_id,
-            )
-            return "pending_unresolved_request"
         except AdmissionsBlockedError as exc:
             await self._refuse(admission.admission_id, str(exc))
             return "refused"

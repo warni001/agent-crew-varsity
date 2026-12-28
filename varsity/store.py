@@ -184,11 +184,10 @@ def unresolved_clear_audit_row(
 class UnresolvedRequestStore(Protocol):
     """The single durable unresolved-request flag (issue #4).
 
-    ``mark`` is create-or-conflict: False means a request is already
-    unresolved and the caller must not issue another. After an ambiguous
-    write error, ``mark`` can be used again to leave a block without
-    overwriting any standing flag. ``clear`` deletes only the caller's
-    own flag (request_id match), so a late clear can never unblock a
+    ``mark`` is create-or-conflict: False means a record already
+    stands; the caller proceeds regardless (D4: record, not block).
+    ``clear`` deletes only the caller's
+    own flag (request_id match), so a late clear can never erase a
     successor's request; False means the flag present is not the caller's.
     ``clear_with_audit`` atomically clears the caller's flag and records
     the existing operator audit row.

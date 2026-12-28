@@ -70,7 +70,12 @@ async def test_rollups_by_admission_role_model() -> None:
 def test_empty_report() -> None:
     report = CostReport.from_events([])
     assert report.total.usd == Decimal(0)
-    assert report.snapshot() == {"usd": "0", "by_model": {}, "by_role": {}}
+    assert report.snapshot() == {
+        "usd": "0",
+        "malformed_events": 0,
+        "by_model": {},
+        "by_role": {},
+    }
 
 
 class FakeTableClient:
@@ -101,6 +106,40 @@ class FakeTableClient:
                 yield row
 
         return gen()
+
+
+async def test_table_ledger_malformed_rows_counted_not_raised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeTableClient()
+    ledger = AzureTableSpendLedger(client)
+    await ledger.append(event("issue-1", Role.PLANNER, "gpt-6.2-sol", "1.5"))
+    bad_rows: list[dict[str, Any]] = [
+        # Missing payload.
+        {"PartitionKey": "spend-events", "RowKey": "bad-missing",
+         "admission_id": "issue-1"},
+        # Non-string payload.
+        {"PartitionKey": "spend-events", "RowKey": "bad-type",
+         "admission_id": "issue-1", "payload": 42},
+        # Invalid JSON.
+        {"PartitionKey": "spend-events", "RowKey": "bad-json",
+         "admission_id": "issue-1", "payload": "{not json"},
+        # Valid JSON, invalid schema.
+        {"PartitionKey": "spend-events", "RowKey": "bad-schema",
+         "admission_id": "issue-1", "payload": '{"admission_id": "issue-1"}'},
+    ]
+    client.entities.extend(bad_rows)
+
+    with caplog.at_level("WARNING", logger="varsity.ledger"):
+        report = await ledger.report("issue-1")
+    assert report.total.usd == Decimal("1.5")
+    assert report.malformed_events == 4
+    assert report.snapshot()["malformed_events"] == 4
+    for row in bad_rows:
+        assert str(row["RowKey"]) in caplog.text
+
+    # events() keeps its signature and also never raises.
+    assert [e.admission_id for e in await ledger.events()] == ["issue-1"]
 
 
 async def test_table_ledger_round_trip() -> None:

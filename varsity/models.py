@@ -289,6 +289,10 @@ class TaskOutcome(_Contract):
     # spend (issue #126). Absent in old journaled outcomes, which
     # render unmarked -- no compatibility machinery.
     estimated_by_role: dict[str, bool] = Field(default_factory=dict)
+    # Malformed spend-ledger rows skipped building the cost
+    # report: totals are floors when nonzero. Absent in old
+    # journaled outcomes, which render unmarked.
+    malformed_events: int = 0
     cost_unknown: bool = False
     total_cost_usd: Decimal = Decimal(0)
     findings: list[str] = Field(default_factory=list)

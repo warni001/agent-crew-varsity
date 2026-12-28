@@ -1122,6 +1122,7 @@ def _stalled_outcome(
     total_cost_usd: Decimal = Decimal(0),
     cost_by_role: dict[str, Decimal] | None = None,
     estimated_by_role: dict[str, bool] | None = None,
+    malformed_events: int = 0,
 ) -> dict[str, Any]:
     """Exact models.TaskOutcome payload for a pipeline that crashed.
 
@@ -1140,6 +1141,7 @@ def _stalled_outcome(
         total_cost_usd=total_cost_usd,
         cost_by_role=cost_by_role or {},
         estimated_by_role=estimated_by_role or {},
+        malformed_events=malformed_events,
         stall_reason=reason[:1000],
     ).model_dump(mode="json")
 
@@ -1150,6 +1152,7 @@ def _cancelled_outcome(
     total_cost_usd: Decimal = Decimal(0),
     cost_by_role: dict[str, Decimal] | None = None,
     estimated_by_role: dict[str, bool] | None = None,
+    malformed_events: int = 0,
 ) -> dict[str, Any]:
     """REFUSED outcome for a pipeline cancelled by operator fence.
 
@@ -1168,14 +1171,15 @@ def _cancelled_outcome(
         total_cost_usd=total_cost_usd,
         cost_by_role=cost_by_role or {},
         estimated_by_role=estimated_by_role or {},
+        malformed_events=malformed_events,
         stall_reason="operator cancellation; pipeline terminated by fence monitor",
     ).model_dump(mode="json")
 
 
 async def _recorded_subtotal(
     context: AdmissionContext,
-) -> tuple[Decimal, dict[str, Decimal], dict[str, bool]]:
-    """Ledger subtotal for this admission; (0, {}, {}) when unreadable.
+) -> tuple[Decimal, dict[str, Decimal], dict[str, bool], int]:
+    """Ledger subtotal for this admission; (0, {}, {}, 0) unreadable.
 
     Enrichment only (issue #94): a report-read failure or a
     missing admission entry keeps the unknown/no-subtotal outcome
@@ -1183,12 +1187,12 @@ async def _recorded_subtotal(
     because accounting enrichment failed.
     """
     if context.cost_report is None:
-        return Decimal(0), {}, {}
+        return Decimal(0), {}, {}, 0
     try:
         report = await context.cost_report(context.admission_id)
         admission_cost = report.by_admission.get(context.admission_id)
         if admission_cost is None:
-            return Decimal(0), {}, {}
+            return Decimal(0), {}, {}, report.malformed_events
         return (
             admission_cost.usd,
             {
@@ -1199,13 +1203,14 @@ async def _recorded_subtotal(
                 role: bucket.estimated
                 for role, bucket in sorted(admission_cost.by_role.items())
             },
+            report.malformed_events,
         )
     except Exception:
         _LOG.exception(
             "cost subtotal unreadable for %s; reporting unknown only",
             context.admission_id,
         )
-        return Decimal(0), {}, {}
+        return Decimal(0), {}, {}, 0
 
 
 async def _dispatch_reconciliation_after_settlement(
@@ -1384,12 +1389,13 @@ async def run_admission(
             except asyncio.CancelledError:
                 if not cancelled_by_fence:
                     raise  # outer shutdown (SIGTERM), not operator cancel
-                total, by_role, estimated = await _recorded_subtotal(context)
+                total, by_role, estimated, malformed = await _recorded_subtotal(context)
                 outcome = _cancelled_outcome(
                     admission,
                     total_cost_usd=total,
                     cost_by_role=by_role,
                     estimated_by_role=estimated,
+                    malformed_events=malformed,
                 )
             else:
                 outcome = _outcome_payload(raw_outcome)
@@ -1411,13 +1417,14 @@ async def run_admission(
             # Attempt returned (badly) is still an outcome: journal it
             # and let settlement tag the hold. Never vanish silently.
             _LOG.exception("pipeline failed for %s", admission.admission_id)
-            total, by_role, estimated = await _recorded_subtotal(context)
+            total, by_role, estimated, malformed = await _recorded_subtotal(context)
             outcome = _stalled_outcome(
                 admission,
                 f"{type(exc).__name__}: {exc}",
                 total_cost_usd=total,
                 cost_by_role=by_role,
                 estimated_by_role=estimated,
+                malformed_events=malformed,
             )
         result = await context.settlement.record_and_settle(outcome)
         if result.settled:
@@ -1478,7 +1485,7 @@ async def journal_stall(
     if await context.journal.get_outcome(context.admission_id) is not None:
         return False
     try:
-        total, by_role, estimated = await _recorded_subtotal(context)
+        total, by_role, estimated, malformed = await _recorded_subtotal(context)
         await context.settlement.record_and_settle(
             _stalled_outcome(
                 context.admission,
@@ -1486,6 +1493,7 @@ async def journal_stall(
                 total_cost_usd=total,
                 cost_by_role=by_role,
                 estimated_by_role=estimated,
+                malformed_events=malformed,
             ),
             admission_condition=lambda current: (
                 current.status is AdmissionStatus.RUNNING

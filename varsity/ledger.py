@@ -22,6 +22,7 @@ forensics. Upgrade when an event id exists to key on.
 """
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Iterable
@@ -35,6 +36,8 @@ from pydantic import BaseModel, Field
 from varsity.models import Role
 
 PARTITION_KEY = "spend-events"
+
+_LOG = logging.getLogger(__name__)
 
 
 def _int64_billionths(usd: Decimal) -> EntityProperty:
@@ -99,6 +102,10 @@ class AdmissionCost(CostBucket):
 class CostReport(BaseModel):
     """Queryable totals: overall, per admission, per role, per model."""
 
+    # Malformed Table rows skipped while building this report:
+    # totals are floors whenever this is nonzero. Forensics
+    # degrades loudly, never blocks settlement.
+    malformed_events: int = 0
     total: CostBucket = Field(default_factory=CostBucket)
     by_admission: dict[str, AdmissionCost] = Field(default_factory=dict)
     by_role: dict[str, CostBucket] = Field(default_factory=dict)
@@ -130,6 +137,7 @@ class CostReport(BaseModel):
 
         return {
             "usd": format(self.total.usd.normalize(), "f"),
+            "malformed_events": self.malformed_events,
             "by_model": {
                 model: bucket_json(bucket)
                 for model, bucket in sorted(self.by_model.items())
@@ -217,21 +225,46 @@ class AzureTableSpendLedger:
         )
 
     async def events(self, admission_id: str | None = None) -> list[SpendEvent]:
+        found, _malformed = await self._events_with_malformed(admission_id)
+        return found
+
+    async def _events_with_malformed(
+        self, admission_id: str | None = None
+    ) -> tuple[list[SpendEvent], int]:
         query = "PartitionKey eq @partition"
         parameters: dict[str, Any] = {"partition": PARTITION_KEY}
         if admission_id is not None:
             query += " and admission_id eq @admission"
             parameters["admission"] = admission_id
         found: list[SpendEvent] = []
+        malformed = 0
         async for entity in self._client.query_entities(query, parameters=parameters):
             payload = entity.get("payload")
-            if isinstance(payload, str):
+            try:
+                if not isinstance(payload, str):
+                    raise TypeError(
+                        f"payload is {type(payload).__name__}, not str"
+                    )
                 found.append(SpendEvent.model_validate(json.loads(payload)))
+            except Exception as exc:
+                # Count and log, never raise: a malformed forensic
+                # row must not fail settlement. RowKey is the
+                # pointer to investigate if this ever fires.
+                malformed += 1
+                _LOG.warning(
+                    "malformed spend-ledger row %s skipped: %s: %s",
+                    entity.get("RowKey"),
+                    type(exc).__name__,
+                    exc,
+                )
         found.sort(key=lambda e: e.ts)
-        return found
+        return found, malformed
 
     async def report(self, admission_id: str | None = None) -> CostReport:
-        return CostReport.from_events(await self.events(admission_id))
+        found, malformed = await self._events_with_malformed(admission_id)
+        report = CostReport.from_events(found)
+        report.malformed_events = malformed
+        return report
 
 
 __all__ = [

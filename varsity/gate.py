@@ -11,21 +11,17 @@ estimate (request-sized input bound, estimate output bound), labels the
 ledger row estimated, and keeps the work (owner decision, Dec 20,
 2026). Unknown deployment still fails loud and blocks.
 
-The block is durable (issue #4): before a billable model request
-is issued, the gate creates the unresolved-request flag in the
-spend table and refuses the request if the flag cannot be written
-or one already exists. On a mark error, the gate latches and tries
-another conditional create solely to leave a flag for reconciliation.
-After issuance, the flag clears only when counter accrual and
-ledger recording both succeed. Process death, a failed accrual,
-or a failed ledger write leave it standing; the
-next admission -- in any process -- refuses rather than proceeding
-on an undercount. No dollars are reserved; the flag tracks uncertainty
-only. An ambiguous model-request failure leaves the flag: without
-usage evidence the gate cannot prove the provider did not bill
-it, and clearing on a guess is the silent-undercount path. An
-explicit rate-limit rejection is different: the provider refused
-it before processing, so the gate clears it only with an audit row.
+The unresolved-request flag is a record, not a block (owner D4,
+Dec 27, 2026: lose the blocking flag, keep the record and labelled
+estimates). Before a billable model request is issued, the gate
+best-effort creates the flag in the spend table; a standing flag or
+a failed mark is logged and the request proceeds. After issuance,
+the flag clears when counter accrual and ledger recording both
+succeed. Process death or an ambiguous model-request failure leave
+it standing as the uncertainty record (cost_unknown stays visible
+in the outcome); nothing parks on it. No dollars are reserved. An
+explicit rate-limit rejection clears it with an audit row: the
+provider refused it before processing, so no usage accrued.
 
 The total stop and cutoff are operator-configurable (issue #13):
 ``VARSITY_BUDGET_USD`` / ``VARSITY_CUTOFF_AT``, each optional.
@@ -190,17 +186,6 @@ def _parse_cutoff_at(raw: str | None) -> datetime | None:
 
 class AdmissionsBlockedError(Exception):
     """Admissions are blocked: deadline, stop line, or accounting failure."""
-
-
-class AdmissionsTemporarilyBlockedError(AdmissionsBlockedError):
-    """Accounting is temporarily unresolved; retry, do not refuse.
-
-    The unresolved-request flag stands during every healthy model
-    request, so an admission arriving then is not refused work --
-    it is work that must wait for the flag to clear (issue #78).
-    Deadline and total-stop blocks stay plain
-    AdmissionsBlockedError: those are terminal for the admission.
-    """
 
 
 class _BlockingStore:
@@ -694,16 +679,16 @@ class SpendGate:
             f"(admission {request.admission_id}, role {request.role}, "
             f"since {request.created_at.isoformat()}); accounting is "
             "not reconciled -- reconcile it and clear the "
-            "spend-unresolved/current flag before admitting work"
+            "spend-unresolved/current flag"
         )
 
     async def _begin_request(self, deps: AdmissionDeps) -> str:
-        """Durably mark this request unresolved, or refuse to issue it.
+        """Best-effort mark this request unresolved; never refuse it.
 
-        Runs at the top of wrap_model_request, before the handler
-        lifecycle (which encloses the harness before_model_request
-        budget check and the model attempt): a request refused
-        here was never issued and spends nothing.
+        D4: the flag is the uncertainty record, not a parking brake.
+        A standing flag (concurrent or unreconciled request) or a
+        failed mark is logged and the request proceeds; the record
+        that exists stays visible via unresolved_for/cost_unknown.
         """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(
@@ -719,24 +704,13 @@ class SpendGate:
         try:
             marked = await self._unresolved.mark(request)
         except Exception as exc:
-            self.block(f"unresolved-request flag mark failed: {exc!r}")
-            try:
-                # Create-or-conflict: leave a durable block if absent,
-                # without changing an existing flag or issuing the request.
-                await self._unresolved.mark(request)
-            except Exception as recovery_exc:
-                # shortcut: only the local latch is guaranteed if neither
-                # write lands; use an independent durable stop if fresh
-                # gates must fail closed during Table write outages.
-                _LOG.error(
-                    "could not confirm shared accounting block for request %s: %s",
-                    request.request_id,
-                    redact(str(recovery_exc)),
-                )
-            raise AdmissionsBlockedError(
-                f"cannot durably mark model request unresolved, "
-                f"refusing to issue it: {exc!r}"
-            ) from exc
+            _LOG.warning(
+                "unresolved-request flag mark failed role=%s admission=%s: %s",
+                deps.role.value,
+                deps.admission_id,
+                redact(str(exc)),
+            )
+            return request.request_id
         if marked:
             _LOG.info(
                 "model request start role=%s admission=%s request=%s",
@@ -744,41 +718,33 @@ class SpendGate:
                 deps.admission_id,
                 request.request_id,
             )
-        if not marked:
-            try:
-                current = await self._unresolved.current()
-            except Exception:
-                current = None  # detail is best-effort; refusal stands
-            detail = (
-                self._unresolved_detail(current)
-                if current is not None
-                else "unresolved model request already in flight"
-            )
-            raise AdmissionsTemporarilyBlockedError(
-                f"admissions blocked: {detail}"
+        else:
+            _LOG.warning(
+                "unresolved-request flag already standing; proceeding "
+                "role=%s admission=%s request=%s",
+                deps.role.value,
+                deps.admission_id,
+                request.request_id,
             )
         return request.request_id
 
     async def _finish_request(self, request_id: str) -> None:
         """Clear the flag after accrual + ledger reconciled.
 
-        A clear that fails or finds a successor's flag does not
-        fail the completed response -- its accounting is already
-        reconciled -- but it blocks this gate, and the standing
-        flag blocks every later admission and billable request
-        until a human reconciles it.
+        A clear that fails or finds another request's flag is
+        logged only (D4): the response's accounting is reconciled
+        and the standing record stays visible, never blocking.
         """
         try:
             cleared = await self._unresolved.clear(request_id)
         except Exception as exc:
-            self.block(f"unresolved-request flag clear failed: {exc!r}")
-            _LOG.exception("could not clear unresolved-request flag %s", request_id)
+            _LOG.warning(
+                "could not clear unresolved-request flag %s: %s",
+                request_id,
+                redact(str(exc)),
+            )
             return
         if not cleared:
-            self.block(
-                "unresolved-request flag was replaced before it could "
-                f"be cleared (request {request_id})"
-            )
             _LOG.warning(
                 "unresolved-request flag %s was replaced before clear",
                 request_id,
@@ -791,10 +757,6 @@ class SpendGate:
             if current is None:
                 return
             if current.request_id != request_id:
-                self.block(
-                    "unresolved-request flag was replaced before its "
-                    f"rate-limit clear (request {request_id})"
-                )
                 _LOG.warning(
                     "unresolved-request flag %s was replaced before rate-limit clear",
                     request_id,
@@ -803,19 +765,14 @@ class SpendGate:
             audit = unresolved_clear_audit_row(current, _RATE_LIMIT_AUDIT_NOTE)
             cleared = await self._unresolved.clear_with_audit(request_id, audit)
         except Exception as exc:
-            self.block(
-                f"unresolved-request rate-limit clear+audit failed: {exc!r}"
-            )
-            _LOG.exception(
-                "could not clear and audit rate-limited unresolved request %s",
+            _LOG.warning(
+                "could not clear and audit rate-limited unresolved "
+                "request %s: %s",
                 request_id,
+                redact(str(exc)),
             )
             return
         if not cleared:
-            self.block(
-                "unresolved-request flag changed before audited rate-limit "
-                f"clear (request {request_id})"
-            )
             _LOG.warning(
                 "unresolved-request flag %s changed before audited rate-limit clear",
                 request_id,
@@ -914,22 +871,28 @@ class SpendGate:
             )
 
     async def check_admission(self, *, now: datetime | None = None) -> None:
-        """Refuse before admitting work: blocked, cutoff, flag, total.
+        """Refuse before admitting work: blocked latch, cutoff, total.
 
-        The unresolved-request flag is read from durable storage on
-        every check, so a fresh gate in a fresh process refuses
-        work a dead process left unreconciled (issue #4). A flag
-        read that fails propagates: refuse, never read as clear.
-        A knob configured None is not enforced (issue #13); a
+        A standing unresolved-request flag is logged and admission
+        proceeds (D4): the record stays visible, nothing parks on
+        it. A knob configured None is not enforced (issue #13); a
         configured knob refuses past it, naming its value.
         """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(f"admissions blocked: {self._blocked_reason}")
         self.check_deadline(now=now)
-        unresolved = await self._unresolved.current()
+        try:
+            unresolved = await self._unresolved.current()
+        except Exception as exc:
+            _LOG.warning(
+                "unresolved-request flag unreadable at admission: %s",
+                redact(str(exc)),
+            )
+            unresolved = None
         if unresolved is not None:
-            raise AdmissionsTemporarilyBlockedError(
-                f"admissions blocked: {self._unresolved_detail(unresolved)}"
+            _LOG.warning(
+                "admitting with unresolved-request record standing: %s",
+                self._unresolved_detail(unresolved),
             )
         if self._total_stop is not None:
             totals = await self._store.get_many([self._total_key()])

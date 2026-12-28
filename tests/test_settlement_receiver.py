@@ -1263,8 +1263,8 @@ async def test_operator_cancel_stop_failure_reported_not_hidden() -> None:
 # -- Astra 6.3 admission fixes (#77 #78 #81 #88, #82 render) ----------
 
 
-async def test_unresolved_flag_defers_admission_not_refuses() -> None:
-    """#78: flag standing during a healthy request != terminal REFUSED."""
+async def test_unresolved_flag_does_not_defer_admission() -> None:
+    """D4: flag standing is a record, not a parking brake."""
     unresolved = InMemoryUnresolvedRequestStore()
     await unresolved.mark(
         UnresolvedRequest(
@@ -1282,16 +1282,11 @@ async def test_unresolved_flag_defers_admission_not_refuses() -> None:
     result = await rig.receiver.handle_delivery(
         body, signature=signature, event="issues", delivery_id=delivery
     )
-    assert result.disposition == "pending_unresolved_request"
-    assert rig.starter.starts == []
-    admission = await rig.journal.get_admission(result.admission_id or "")
-    assert admission is not None
-    assert admission.status is AdmissionStatus.ADMITTED  # pending, not REFUSED
-    # Flag clears when the in-flight request reconciles; reconcile
-    # re-drives the same admission to a start.
-    assert await unresolved.clear("req-other")
-    assert await rig.receiver.reconcile_pending() == ["started"]
+    assert result.disposition == "started"
     assert rig.starter.starts == [result.admission_id]
+    # The record is untouched: still visible for reconciliation.
+    current = await unresolved.current()
+    assert current is not None and current.request_id == "req-other"
 
 
 async def test_deferred_pull_generation_admits_after_terminal() -> None:

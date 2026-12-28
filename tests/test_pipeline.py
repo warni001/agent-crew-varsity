@@ -1483,13 +1483,9 @@ async def test_builder_exception_preserves_sandbox_tree_as_evidence(
     assert events.index("sandbox-close") < events.index(
         "evidence:stall/1-adm1"
     )
-    # The dead builder request leaves the unresolved flag, so the
-    # auditor is gate-blocked; that is recorded, not silent.
-    assert "auditor" not in calls
-    assert any(
-        "auditor failed, no prescription" in f and "unresolved" in f
-        for f in outcome.findings
-    )
+    # D4: the dead builder request leaves a record, not a block;
+    # the auditor still runs.
+    assert "auditor" in calls
 
 
 async def test_builder_exception_capture_failure_never_masks(
@@ -1821,8 +1817,8 @@ async def test_ambiguous_model_failures_keep_unresolved_flag(
     assert await unresolved.current() is not None
     assert unresolved.audit_rows == []
     assert await gate.ledger.events() == []
-    with pytest.raises(AdmissionsBlockedError, match="unresolved model request"):
-        await gate.check_admission()
+    # D4: the record stands, admission proceeds -- nothing parks.
+    await gate.check_admission()
 
 
 async def test_connection_retries_exhausted_preserve_original_error(

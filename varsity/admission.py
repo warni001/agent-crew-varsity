@@ -1291,9 +1291,10 @@ async def run_admission(
             admission_id=admission.admission_id,
         )
     claimed_at = clock()
-    claimed = await context.journal.transition_admission(
+    claimed = await context.journal.claim_execution(
         admission.admission_id,
-        # Only an unclaimed admission may be claimed. RUNNING with
+        # Only an unclaimed admission may be claimed, and only
+        # while the crew slot still names it (slot-bound claim). RUNNING with
         # a claim_id is a live or dead execution, never a takeover
         # candidate: stale no-outcome RUNNING routes to the
         # settlement dead-running hold for explicit re-admission,

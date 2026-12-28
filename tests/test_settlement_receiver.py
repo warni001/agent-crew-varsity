@@ -511,6 +511,42 @@ async def test_run_admission_settles_and_cleans_up() -> None:
     assert settled.claim_id is not None
 
 
+async def test_stolen_slot_blocks_execution_claim() -> None:
+    """Slot stolen while STARTING: original consumer must not run."""
+    rig = _rig()
+    await _seed_admission(rig)
+    admission = await rig.journal.update_admission_retry(
+        "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
+    )
+    # Another admission holds the crew slot now.
+    assert await rig.journal.claim_crew_slot(
+        "adm-thief", can_steal=lambda holder: True
+    )
+    calls = 0
+
+    async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _outcome()
+
+    context = AdmissionContext(
+        admission=admission,
+        journal=rig.journal,
+        github=rig.github,
+        settlement=rig.settlement,
+        arm=None,
+    )
+    result = await run_admission(
+        context, pipeline, start_attempt="attempt-1", execution_id="exec-1"
+    )
+    assert result.disposition == "duplicate_execution"
+    assert calls == 0
+    current = await rig.journal.get_admission("adm-1")
+    assert current is not None
+    assert current.claim_id is None
+    assert current.status is AdmissionStatus.STARTING
+
+
 async def test_run_admission_dispatch_failure_does_not_fail_settlement(
     caplog: Any,
 ) -> None:

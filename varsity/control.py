@@ -731,6 +731,54 @@ class ControlJournal:
                 continue
         raise JournalConflictError(f"admission {admission_id} kept moving")
 
+    async def claim_execution(
+        self,
+        admission_id: str,
+        condition: Callable[[AdmissionRecord], bool],
+        **changes: Any,
+    ) -> AdmissionRecord | None:
+        """Slot-bound execution claim: admission CAS + slot row, one txn.
+
+        The claim lands only while the crew slot names this
+        admission (or no slot row exists yet, in which case the
+        claim creates it naming this admission). Admission row,
+        issue mirror, and slot rewrite commit in one transaction:
+        a slot stolen while this execution was slow to claim makes
+        the claim fail instead of double-running beside the thief.
+        Returns None when the condition does not hold or the slot
+        names another admission; retries only on version conflicts,
+        re-checking both each time.
+        """
+        for _ in range(5):
+            current = await self.get_admission(admission_id)
+            if current is None or not condition(current):
+                return None
+            slot = await self._store.get_row(_CREW_SLOT_KEY)
+            if slot is not None and str(
+                slot.payload.get("admission_id") or ""
+            ) != admission_id:
+                return None
+            try:
+                updated, operations = await self._admission_operations(
+                    current, **changes
+                )
+            except JournalConflictError:
+                continue
+            operations.append(
+                RowOperation(
+                    key=_CREW_SLOT_KEY,
+                    payload={"admission_id": admission_id},
+                    expected_version=slot.version if slot else None,
+                    etag=slot.etag if slot else None,
+                )
+            )
+            try:
+                stored = await self._store.transact(operations)
+            except JournalConflictError:
+                continue
+            return updated.model_copy(update={"version": stored[0].version})
+        raise JournalConflictError(f"admission {admission_id} kept moving")
+
     # outcomes / effects
 
     async def get_outcome(self, admission_id: str) -> SettlementRecord | None:

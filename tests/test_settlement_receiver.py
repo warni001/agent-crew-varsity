@@ -361,6 +361,7 @@ def _outcome(status: str = "merged") -> dict[str, Any]:
         "tested_fingerprint": "f" * 64,
         "cost_by_role": {"planner": "0.4226", "builder": "0.5569"},
         "estimated_by_role": {"planner": False, "builder": False},
+        "malformed_events": 0,
         "cost_unknown": False,
         "total_cost_usd": "0.9795",
         "findings": ["one finding"],
@@ -1614,3 +1615,19 @@ def test_estimated_spend_labeled_per_role_amounts_unchanged() -> None:
     assert "- total: $0.9795" in actuals
     # Toggling only the flag changes nothing but the marker.
     assert mixed.replace(" (includes estimated spend)", "") == actuals
+
+
+def test_malformed_events_floor_label_in_settlement() -> None:
+    outcome = _outcome()
+    outcome["malformed_events"] = 2
+    body = render_outcome_comment(outcome, "marker")
+    assert "- total: $0.9795 (floor; 2 malformed ledger rows skipped)" in body
+
+    outcome["malformed_events"] = 1
+    assert "(floor; 1 malformed ledger row skipped)" in render_outcome_comment(
+        outcome, "marker"
+    )
+
+    # Old journaled outcomes lack the field: render unmarked.
+    del outcome["malformed_events"]
+    assert "malformed" not in render_outcome_comment(outcome, "marker")

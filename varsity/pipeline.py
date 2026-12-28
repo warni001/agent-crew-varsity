@@ -2056,6 +2056,7 @@ class Pipeline:
     ) -> TaskOutcome:
         cost_by_role: dict[str, Decimal] = {}
         estimated_by_role: dict[str, bool] = {}
+        malformed_events = 0
         total = Decimal(0)
         cost_unknown = False
         if self.config.queue_canary:
@@ -2079,6 +2080,7 @@ class Pipeline:
         else:
             try:
                 report = await self.gate.cost_report(state.admission.admission_id)
+                malformed_events = report.malformed_events
                 admission_cost = report.by_admission.get(state.admission.admission_id)
                 if admission_cost is None:
                     cost_unknown = True
@@ -2156,6 +2158,7 @@ class Pipeline:
             tested_fingerprint=state.tested_fingerprint,
             cost_by_role=cost_by_role,
             estimated_by_role=estimated_by_role,
+            malformed_events=malformed_events,
             cost_unknown=cost_unknown,
             total_cost_usd=total,
             findings=state.findings,

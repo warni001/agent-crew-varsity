@@ -183,6 +183,14 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         return f"- {role}: ${_money(cost_by_role[role])}{marker}"
 
     total = Decimal(str(outcome.get("total_cost_usd") or 0))
+    # Absent in old journaled outcomes: renders unmarked.
+    malformed = outcome.get("malformed_events") or 0
+    floor_note = (
+        f" (floor; {malformed} malformed ledger "
+        f"row{'s' if malformed != 1 else ''} skipped)"
+        if malformed
+        else ""
+    )
     lines.append("")
     if outcome.get("cost_unknown") and (cost_by_role or total):
         # Recorded entries are a subtotal (issue #82): show them,
@@ -192,7 +200,7 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
             for role in sorted(cost_by_role):
                 lines.append(_role_line(role))
         lines.append(
-            f"Cost: unknown; recorded subtotal ${_money(total)} "
+            f"Cost: unknown; recorded subtotal ${_money(total)}{floor_note} "
             "excludes any unresolved request that may have billed."
         )
     elif outcome.get("cost_unknown"):
@@ -201,9 +209,11 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
         lines.append("Cost by role:")
         for role in sorted(cost_by_role):
             lines.append(_role_line(role))
-        lines.append(f"- total: ${_money(total)}")
+        lines.append(f"- total: ${_money(total)}{floor_note}")
     else:
-        lines.append(f"Cost total: ${_money(total)} (no per-role report).")
+        lines.append(
+            f"Cost total: ${_money(total)}{floor_note} (no per-role report)."
+        )
     lines.append("")
     lines.append(f"Admission `{outcome['admission_id']}`.")
     lines.append(marker)

@@ -80,7 +80,9 @@ _RATE_LIMIT_AUDIT_NOTE = (
     "no usage billed."
 )
 
-TASK_CAP_USD = Decimal("10")
+# Owner number (AGENTS.md): $3 admission cap (John, Dec 27, 2026;
+# the Dec 26 raise to $10 was for the Astra slices only).
+TASK_CAP_USD = Decimal("3")
 # Owner number (AGENTS.md): default stop, preserved unless the
 # operator configures VARSITY_BUDGET_USD. No deadline default:
 # cutoff is deploy config (VARSITY_CUTOFF_AT), unset = unenforced.

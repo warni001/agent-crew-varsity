@@ -82,6 +82,7 @@ def test_role_agents_request_reasoning_summaries() -> None:
             "VARSITY_BUILDER_REASONING_EFFORT": "high",
             "VARSITY_REVIEWER_REASONING_EFFORT": "medium",
             "VARSITY_AUDITOR_REASONING_EFFORT": "max",
+            "VARSITY_JUDGE": "on",
             "VARSITY_JUDGE_REASONING_EFFORT": "minimal",
         }
     )

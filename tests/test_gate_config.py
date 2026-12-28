@@ -20,7 +20,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
-from varsity.gate import AdmissionsBlockedError, GateConfig, SpendGate
+from varsity.gate import TASK_CAP_USD, AdmissionsBlockedError, GateConfig, SpendGate
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
 
@@ -42,6 +42,11 @@ async def _seed(store: InMemorySpendStore, usd: str) -> None:
     await store.add_many(
         [SpendEntry(key=_TOTAL_KEY, usd=Decimal(usd), requests=1)]
     )
+
+
+def test_admission_cap_default_is_owner_number() -> None:
+    # Owner number (AGENTS.md): $3, back from the Dec 26 $10 raise.
+    assert TASK_CAP_USD == Decimal("3")
 
 
 def test_unset_knobs_parse_to_none() -> None:

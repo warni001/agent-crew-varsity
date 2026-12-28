@@ -217,6 +217,9 @@ class AgentConfig:
         deployment=JUDGE_DEFAULT_DEPLOYMENT,
         reasoning_effort=JUDGE_DEFAULT_EFFORT,
     )
+    # Owner decision D3 (Dec 27, 2026): trajectory judge off by
+    # default; it re-earns its place via A/B (VARSITY_JUDGE=on).
+    judge_enabled: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentConfig":
@@ -257,6 +260,9 @@ class AgentConfig:
                 "VARSITY_JUDGE_REASONING_EFFORT must be one of "
                 f"{sorted(_EFFORTS)}"
             )
+        judge_switch = values.get("VARSITY_JUDGE", "off").strip().lower()
+        if judge_switch not in ("on", "off"):
+            raise ValueError("VARSITY_JUDGE must be on or off")
 
         return cls(
             foundry_endpoint=endpoint,
@@ -268,6 +274,7 @@ class AgentConfig:
                 deployment=judge_deployment,
                 reasoning_effort=cast(ReasoningEffort, judge_effort),
             ),
+            judge_enabled=judge_switch == "on",
         )
 
     def for_role(self, role: Role) -> RoleModelConfig:
@@ -772,7 +779,7 @@ def build_role_agents(
         )
 
     judge_model: Model | None = None
-    if gate is not None:
+    if gate is not None and config.judge_enabled:
         reviewer_model = resolved[Role.REVIEWER]
         if isinstance(reviewer_model, OpenAIResponsesModel):
             # Reuse the reviewer's authenticated client but bind the

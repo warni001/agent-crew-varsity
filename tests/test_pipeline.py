@@ -1643,7 +1643,7 @@ async def test_connection_errors_retry_for_each_role(
     )
     agents = build_role_agents(
         gate,
-        AgentConfig(foundry_endpoint="https://example.invalid"),
+        AgentConfig(foundry_endpoint="https://example.invalid", judge_enabled=True),
         models=models,
     )
 

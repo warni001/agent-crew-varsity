@@ -27,7 +27,7 @@ starts unchecked. Only then is a start attempt CAS-claimed
 to `ADMITTED` for reconcile to re-drive, re-checking the gate).
 Default transport is now the queue (`VARSITY_TASK_TRANSPORT=queue`
 in `infra/main.bicepparam`/`infra/deploy.sh`): the starter
-enqueues `{admission_id, generation}` to `varsity-admissions`
+enqueues `{admission_id, generation, start_attempt}` to `varsity-admissions`
 and the admission stays `STARTING` — enqueue is not a claim —
 until the scale-to-zero task app's consumer dequeues it and
 CAS-claims it in `run_admission` (below). A stale `STARTING`
@@ -165,7 +165,7 @@ refuses the start, not merely the eventual arm.
 ## Start: queue (default) and ARM job (rollback)
 
 Queue: `QueueTaskStarter.start_task` enqueues only
-`{admission_id, generation}` (retried a few times; failure is
+`{admission_id, generation, start_attempt}` (retried a few times; failure is
 `start_failed`, never a rejection) and returns `queue:<id>`;
 the admission stays `STARTING` until the consumer claims it
 (above). Rollback ARM: `ArmJobClient.start_task` copies the

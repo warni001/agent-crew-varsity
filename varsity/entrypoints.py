@@ -1025,6 +1025,7 @@ async def _run_queued_admission(
     env: Mapping[str, str],
     admission_id: str,
     generation: str,
+    start_attempt: str,
     message_id: str,
     on_claim: Callable[[str], None],
 ) -> str:
@@ -1045,11 +1046,10 @@ async def _run_queued_admission(
             return "generation_mismatch"
         if admission.status in (AdmissionStatus.REFUSED, AdmissionStatus.SETTLED):
             return admission.status.value
-        if not admission.start_attempt:
-            # Enqueue happens only after the start-attempt CAS, so a
-            # message with no attempt is a reverted/racing drive;
-            # leave it for redelivery/reconcile, never invent one.
-            return "not_started"
+        if admission.start_attempt != start_attempt:
+            # Stale/redelivered message for a superseded attempt:
+            # run nothing; reconcile drives the current attempt.
+            return "duplicate_execution"
         sandbox_executions: list[str] = []
         context = AdmissionContext(
             admission=admission,
@@ -1064,7 +1064,7 @@ async def _run_queued_admission(
         result = await run_admission(
             context,
             _build_pipeline_runner(env, services, sandbox_executions),
-            start_attempt=admission.start_attempt,
+            start_attempt=start_attempt,
             execution_id=f"queue:{message_id}",
             sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
             on_claim=on_claim,
@@ -1112,9 +1112,14 @@ async def _task_app_from_env(env: Mapping[str, str]) -> int:
     queue = AzureAdmissionQueue(env["VARSITY_ADMISSION_QUEUE_URL"])
     consumer = TaskQueueConsumer(
         queue,
-        lambda admission_id, generation, message_id, on_claim: (
+        lambda admission_id, generation, start_attempt, message_id, on_claim: (
             _run_queued_admission(
-                env, admission_id, generation, message_id, on_claim
+                env,
+                admission_id,
+                generation,
+                start_attempt,
+                message_id,
+                on_claim,
             )
         ),
         # Design section 6 wipe roots: the workspace area and $HOME.

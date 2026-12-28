@@ -132,6 +132,10 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
         "VARSITY_REVIEWER_MODEL": "gpt-6-luna",
     }
     default = AgentConfig.from_env(env)
+    assert default.judge_enabled is False
+    assert AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"}).judge_enabled is True
+    with pytest.raises(ValueError, match="VARSITY_JUDGE must be on or off"):
+        AgentConfig.from_env({**env, "VARSITY_JUDGE": "yes"})
     assert default.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.3-astra"
     assert default.judge.reasoning_effort == JUDGE_DEFAULT_EFFORT == "medium"
 
@@ -161,6 +165,21 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
         AgentConfig.from_env({**env, "VARSITY_JUDGE_REASONING_EFFORT": " "})
 
     gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    # Judge off by default (D3): no capability until opted in.
+    off_agents = build_role_agents(gate, default)
+    assert not any(
+        type(capability).__name__ == "_ChargedTrajectoryJudge"
+        for capability in off_agents.builder.root_capability.capabilities
+    )
+    default = AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"})
+    override = AgentConfig.from_env(
+        {**env, "VARSITY_JUDGE": "on",
+         "VARSITY_JUDGE_MODEL": "gpt-6.2-sol",
+         "VARSITY_JUDGE_REASONING_EFFORT": "HIGH"}
+    )
+    reviewer_override = AgentConfig.from_env(
+        {**env, "VARSITY_JUDGE": "on", "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"}
+    )
     for config, deployment, effort, reviewer_deployment in (
         (default, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6-luna"),
         (override, "gpt-6.2-sol", "high", "gpt-6-luna"),

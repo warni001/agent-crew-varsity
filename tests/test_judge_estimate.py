@@ -83,7 +83,7 @@ async def test_judge_reasoning_effort_reaches_model_request(
         request_efforts.append(info.model_settings.get("openai_reasoning_effort"))
         return ModelResponse(parts=[TextPart("ok")])
 
-    env = {"FOUNDRY_ENDPOINT": "https://example.invalid"}
+    env = {"FOUNDRY_ENDPOINT": "https://example.invalid", "VARSITY_JUDGE": "on"}
     if effort_override is not None:
         env["VARSITY_JUDGE_REASONING_EFFORT"] = effort_override
     config = AgentConfig.from_env(env)

@@ -255,11 +255,12 @@ def test_deployed_task_inherits_planner_default_and_uses_luna_for_builder_and_re
     # These per-workload env declarations intentionally omit planner
     # overrides, so the image's Python default applies on image-only deploy.
     assert re.findall(
-        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
         declared_env,
     ) == [
         "VARSITY_BUILDER_MODEL",
         "VARSITY_REVIEWER_MODEL",
+        "VARSITY_JUDGE",
         "VARSITY_JUDGE_MODEL",
         "VARSITY_JUDGE_REASONING_EFFORT",
     ]
@@ -279,6 +280,9 @@ def test_deployed_task_inherits_planner_default_and_uses_luna_for_builder_and_re
     )
     assert judge_effort_setting is not None
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
+    judge_switch = re.search(r"^param judge string = '([^']+)'$", bicep, re.MULTILINE)
+    assert judge_switch is not None
+    literals["VARSITY_JUDGE"] = judge_switch[1]
     literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
     literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
@@ -289,6 +293,7 @@ def test_deployed_task_inherits_planner_default_and_uses_luna_for_builder_and_re
         Role.AUDITOR: "gpt-6-luna",
     }
     # Effort defaults: max pipeline roles, medium trajectory judge.
+    assert config.judge_enabled is False
     assert config.judge.deployment == "gpt-6.3-astra"
     assert config.judge.reasoning_effort == "medium"
     expected_effort = {

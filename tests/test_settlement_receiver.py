@@ -1212,6 +1212,50 @@ async def test_drive_rechecks_fence_after_direct_cancel() -> None:
     assert admission.status is AdmissionStatus.REFUSED
 
 
+async def test_drive_rechecks_fence_for_stale_starting() -> None:
+    """Cancel landing while STARTING goes stale refuses the retry."""
+    rig = _rig()
+    await rig.journal.claim_admission(
+        AdmissionRecord(
+            admission_id="adm-stale",
+            repo=REPO,
+            issue_number=7,
+            delivery_id="d-stale",
+            generation="gen",
+            status=AdmissionStatus.STARTING,
+            start_attempt="attempt-x",
+        ),
+        DeliveryRecord(
+            delivery_id="d-stale",
+            repo=REPO,
+            issue_number=7,
+            generation="gen",
+            disposition="admitted",
+            admission_id="adm-stale",
+        ),
+        expected_issue=None,
+    )
+    await rig.fence.admit("adm-stale")
+    await rig.fence.request_cancel("adm-stale")
+    later = ReceiverService(
+        rig.journal,
+        rig.fence,
+        rig.github,
+        rig.starter,
+        gate=rig.gate,
+        repo=REPO,
+        webhook_secret="s3cret",
+        now=lambda: datetime.now(UTC) + timedelta(minutes=10),
+    )
+    admission = await rig.journal.get_admission("adm-stale")
+    assert admission is not None
+    assert await later.drive_admission(admission) == "refused"
+    assert rig.starter.starts == []
+    refused = await rig.journal.get_admission("adm-stale")
+    assert refused is not None
+    assert refused.status is AdmissionStatus.REFUSED
+
+
 async def test_operator_global_stop_disarms_refuses_and_stops() -> None:
     rig = _rig()
     await _seed_admission(rig)

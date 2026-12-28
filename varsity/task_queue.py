@@ -2,7 +2,8 @@
 
 Design: docs/scale-to-zero-apps-design.md sections 3.1, 4, 5.1, 6, 9
 (branch docs/scale-to-zero-apps-design). The receiver enqueues
-``{admission_id, generation}`` -- nothing else: no issue body, no
+``{admission_id, generation, start_attempt}`` -- nothing else: no
+issue body, no
 secrets, no env override -- and the task app reads the admission
 from the journal, exactly as task main reads it today. The message
 stays in the queue for the whole run (visibility renewed, deleted
@@ -187,14 +188,17 @@ class QueueTaskStarter:
         self._sleep = sleep
 
     async def start_task(self, admission: AdmissionRecord) -> str:
-        # Only admission_id + generation cross the queue (design
-        # 3.1). The start attempt is read back from the journal by
-        # the consumer, so a re-driven attempt supersedes a queued
-        # message instead of racing it.
+        # admission_id + generation + start_attempt cross the
+        # queue. The attempt binds the message to the start that
+        # minted it: a stale/redelivered message must not adopt a
+        # newer attempt from the journal row.
+        if not admission.start_attempt:
+            raise ValueError("enqueue requires a start attempt")
         content = json.dumps(
             {
                 "admission_id": admission.admission_id,
                 "generation": admission.generation,
+                "start_attempt": admission.start_attempt,
             }
         )
         last_error: Exception | None = None
@@ -218,8 +222,8 @@ class QueueTaskStarter:
         raise last_error
 
 
-def _parse_message(content: str) -> tuple[str, str] | None:
-    """Strict trust-boundary check: exactly {admission_id, generation}.
+def _parse_message(content: str) -> tuple[str, str, str] | None:
+    """Strict trust-boundary check: exactly the three bound fields.
 
     Anything else is poison -- it can never become runnable -- so
     the consumer deletes it loud rather than redelivering forever.
@@ -231,15 +235,17 @@ def _parse_message(content: str) -> tuple[str, str] | None:
     if not isinstance(payload, dict) or set(payload) != {
         "admission_id",
         "generation",
+        "start_attempt",
     }:
         return None
-    admission_id = payload["admission_id"]
-    generation = payload["generation"]
-    if not isinstance(admission_id, str) or not admission_id.strip():
+    values = (
+        payload["admission_id"],
+        payload["generation"],
+        payload["start_attempt"],
+    )
+    if not all(isinstance(v, str) and v.strip() for v in values):
         return None
-    if not isinstance(generation, str) or not generation.strip():
-        return None
-    return admission_id, generation
+    return values
 
 
 # Roots the wipe must never touch, whatever the caller passes: the
@@ -277,12 +283,12 @@ def wipe_and_verify(roots: Sequence[Path]) -> bool:
     return True
 
 
-# (admission_id, generation, message_id, on_claim) -> disposition.
+# (admission_id, generation, start_attempt, message_id, on_claim).
 # on_claim is called synchronously with the exact claim ID the
 # moment run_admission's CAS claim lands (issue #80), so the
 # SIGTERM path can journal a stall for this runner's claim only --
 # never another runner's admission on duplicate delivery/rollover.
-RunOne = Callable[[str, str, str, Callable[[str], None]], Awaitable[str]]
+RunOne = Callable[[str, str, str, str, Callable[[str], None]], Awaitable[str]]
 # Best-effort stall journal for the in-flight admission on SIGTERM,
 # conditional on the exact claim ID + RUNNING (issue #80).
 JournalStall = Callable[[str, str], Awaitable[None]]
@@ -361,7 +367,7 @@ class TaskQueueConsumer:
             )
             await self._delete_quietly(message)
             return
-        admission_id, generation = parsed
+        admission_id, generation, start_attempt = parsed
         _LOG.info(
             "%s",
             format_marker(
@@ -383,7 +389,11 @@ class TaskQueueConsumer:
 
         async def run_coro() -> str:
             return await self._run_one(
-                admission_id, generation, message.message_id, claim.append
+                admission_id,
+                generation,
+                start_attempt,
+                message.message_id,
+                claim.append,
             )
 
         run: asyncio.Task[str] = asyncio.create_task(run_coro())

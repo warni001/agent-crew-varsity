@@ -521,8 +521,8 @@ async def test_both_task_paths_use_scripted_runner(
     }
     if path == "queue":
         disposition = await entrypoints._run_queued_admission(
-            env, record.admission_id, record.generation, "msg-1",
-            lambda claim: None,
+            env, record.admission_id, record.generation, "attempt-1",
+            "msg-1", lambda claim: None,
         )
         assert disposition == "settled"
     else:
@@ -638,6 +638,7 @@ async def test_consumer_markers_in_order(
         content=json.dumps({
             "admission_id": "adm-canary",
             "generation": QUEUE_CANARY_GENERATION,
+            "start_attempt": "attempt-1",
         }),
     )
 
@@ -853,3 +854,21 @@ def test_queue_canary_script_preflight_refuses_mailbox(
     assert result.returncode == 1
     assert "FAILED stage=preflight" in result.stderr
     assert not (tmp_path / "state" / "issue.json").exists()
+
+
+async def test_stale_attempt_message_runs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Message bound to attempt A must not adopt attempt B from the row."""
+    import varsity.entrypoints as entrypoints
+
+    record = _record(QUEUE_CANARY_GENERATION)  # row attempt-1
+    services = _fake_services(record)
+    services.close = lambda: _noop()
+    monkeypatch.setattr(entrypoints, "_build_services", lambda env: services)
+    env = {"VARSITY_SANDBOX_JOB_NAME": "ca-varsity-sandbox"}
+    disposition = await entrypoints._run_queued_admission(
+        env, record.admission_id, record.generation, "attempt-stale",
+        "msg-1", lambda claim: None,
+    )
+    assert disposition == "duplicate_execution"

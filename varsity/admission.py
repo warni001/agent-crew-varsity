@@ -622,6 +622,11 @@ class ReceiverService:
             AdmissionStatus.PENDING_FENCE,
             AdmissionStatus.ADMITTED,
             AdmissionStatus.START_FAILED,
+        ) or (
+            # Stale STARTING is start-eligible in _start, so it is
+            # fence-checked too; fresh STARTING returned above.
+            admission.status is AdmissionStatus.STARTING
+            and not self._starting_is_fresh(admission)
         ):
             # Fence is re-checked on every pre-start drive, not only
             # the first: an operator cancel or global stop landing

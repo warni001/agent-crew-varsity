@@ -15,7 +15,7 @@ docs/sandbox-backend.md, docs/settlement-receiver.md.
 
 | Design item | Outcome in code/infra |
 |---|---|
-| Task wake/handoff (§3.1, §4, §5.1) | Implemented: receiver enqueues `{admission_id, generation}` to `varsity-admissions`; KEDA `azure-queue` rule (pollingInterval 30s, queueLength 1) wakes the internal-ingress task app (min 0 / max 1, cooldown 300s, 0.5 CPU / 1 GiB); message held (visibility 600s, renewed every 240s) for the whole run, deleted after settlement is journaled. Admission stays `STARTING` until the consumer CAS-claims it. |
+| Task wake/handoff (§3.1, §4, §5.1) | Implemented: receiver enqueues `{admission_id, generation, start_attempt}` to `varsity-admissions`; KEDA `azure-queue` rule (pollingInterval 30s, queueLength 1) wakes the internal-ingress task app (min 0 / max 1, cooldown 300s, 0.5 CPU / 1 GiB); message held (visibility 600s, renewed every 240s) for the whole run, deleted after settlement is journaled. Admission stays `STARTING` until the consumer CAS-claims it. |
 | Task HTTP scale rule (§11 #6) | **Not implemented, deliberately:** no HTTP rule on the task app, so unauthenticated `/healthz`/`/wake` cannot hold the privileged task awake; the queue message is the sole wake/scale-in signal. |
 | Sandbox HTTP session/RPC (§3.2, §5.1, §6) | Implemented: internal-ingress FastAPI sandbox app (min 0 / max 1, cooldown 300s, HTTP `concurrentRequests 1`), Ed25519-signed session-create (300s signature expiry, 180s client timeout), bearer RPC (120s timeout), async shell start/poll (2s poll, 1800s shell cap), keepalive every 60s (3 failures latch unavailable), absolute session TTL 3600s, checkout still via single-blob SAS. No identity, no secrets, public key only. |
 | Sandbox sizing (§11 #14) | **Changed:** 2 vCPU / 4 GiB, not the proposed carried 0.5 / 1 GiB — strict mypy peaks ~1.25 GiB RSS (measured Dec 16) and 1 GiB OOM-killed it. Task app stayed 0.5 / 1 GiB. |
@@ -188,7 +188,7 @@ sequenceDiagram
     participant TASK as task app replica
     GH->>RX: issues delivery (HMAC verified)
     RX->>TBL: journal delivery + admission + issue pointer (atomic, as today)
-    RX->>Q: enqueue {admission_id, generation}
+    RX->>Q: enqueue {admission_id, generation, start_attempt}
     RX-->>GH: 202 (recorded and due to run)
     KEDA->>Q: poll depth (pollingInterval)
     KEDA->>TASK: scale 0 to 1

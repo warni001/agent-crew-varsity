@@ -76,12 +76,20 @@ class FakeQueue:
         return None
 
 
-def _message(admission_id: str = "adm-1", generation: str = "gen") -> QueueMessage:
+def _message(
+    admission_id: str = "adm-1",
+    generation: str = "gen",
+    start_attempt: str = "attempt-1",
+) -> QueueMessage:
     return QueueMessage(
         message_id=f"msg-{admission_id}",
         pop_receipt="receipt-0",
         content=json.dumps(
-            {"admission_id": admission_id, "generation": generation}
+            {
+                "admission_id": admission_id,
+                "generation": generation,
+                "start_attempt": start_attempt,
+            }
         ),
     )
 
@@ -102,7 +110,7 @@ def _consumer(
     )
 
 
-async def test_starter_enqueues_only_admission_and_generation() -> None:
+async def test_starter_enqueues_bound_attempt_fields() -> None:
     queue = FakeQueue(fail_enqueues=2)
     starter = QueueTaskStarter(queue, sleep=lambda _: asyncio.sleep(0))
     admission = AdmissionRecord(
@@ -114,10 +122,11 @@ async def test_starter_enqueues_only_admission_and_generation() -> None:
         start_attempt="attempt-secret-ish",
     )
     assert await starter.start_task(admission) == "queue:msg-1"
-    # Exactly the two design fields: no attempt, repo, or issue body.
+    # Exactly the three bound fields: no repo or issue body.
     assert json.loads(queue.enqueued[0]) == {
         "admission_id": "adm-1",
         "generation": "gen",
+        "start_attempt": "attempt-secret-ish",
     }
 
 
@@ -130,6 +139,7 @@ async def test_starter_raises_after_retries() -> None:
         issue_number=7,
         delivery_id="d-1",
         generation="gen",
+        start_attempt="attempt-1",
     )
     with pytest.raises(RuntimeError, match="queue unavailable"):
         await starter.start_task(admission)
@@ -142,10 +152,10 @@ async def test_consumer_wipes_runs_and_deletes_after_settle(
     root.mkdir()
     (root / "residue.txt").write_text("previous admission")
     queue = FakeQueue(messages=[_message()])
-    seen: list[tuple[str, str, str]] = []
+    seen: list[tuple[str, str, str, str]] = []
 
-    async def run_one(admission_id: str, generation: str, message_id: str, on_claim: object) -> str:
-        seen.append((admission_id, generation, message_id))
+    async def run_one(admission_id: str, generation: str, start_attempt: str, message_id: str, on_claim: object) -> str:
+        seen.append((admission_id, generation, start_attempt, message_id))
         assert list(root.iterdir()) == []  # pre-wipe verified
         (root / "checkout").mkdir()
         return "settled"
@@ -155,7 +165,7 @@ async def test_consumer_wipes_runs_and_deletes_after_settle(
     await asyncio.sleep(0.05)
     consumer.request_stop()
     await asyncio.wait_for(task, 1)
-    assert seen == [("adm-1", "gen", "msg-adm-1")]
+    assert seen == [("adm-1", "gen", "attempt-1", "msg-adm-1")]
     assert queue.deleted == [("msg-adm-1", "receipt-0")]
     assert list(root.iterdir()) == []  # post-wipe verified
 
@@ -170,7 +180,6 @@ async def test_consumer_wipes_runs_and_deletes_after_settle(
         ("unknown_admission", True),
         ("generation_mismatch", True),
         ("refused", True),
-        ("not_started", False),  # leave for redelivery/reconcile
     ],
 )
 async def test_consumer_delete_dispositions(
@@ -194,10 +203,25 @@ async def test_consumer_delete_dispositions(
     [
         "not json",
         json.dumps({"admission_id": "adm-1"}),
+        # Two-key (pre-binding) message: malformed, deleted.
+        json.dumps({"admission_id": "adm-1", "generation": "gen"}),
         json.dumps(
-            {"admission_id": "adm-1", "generation": "gen", "env": {"X": "y"}}
+            {
+                "admission_id": "adm-1",
+                "generation": "gen",
+                "start_attempt": "attempt-1",
+                "env": {"X": "y"},
+            }
         ),
-        json.dumps({"admission_id": "", "generation": "gen"}),
+        json.dumps(
+            {"admission_id": "", "generation": "gen", "start_attempt": "a"}
+        ),
+        json.dumps(
+            {"admission_id": "adm-1", "generation": "gen", "start_attempt": ""}
+        ),
+        json.dumps(
+            {"admission_id": "adm-1", "generation": "gen", "start_attempt": 7}
+        ),
     ],
 )
 async def test_malformed_message_deleted_never_run(
@@ -286,6 +310,7 @@ async def test_stop_mid_run_cancels_before_claim_journal(
     async def run_one(
         admission_id: str,
         generation: str,
+        start_attempt: str,
         message_id: str,
         on_claim: object,
     ) -> str:
@@ -349,6 +374,7 @@ async def test_stop_grace_bounds_cancellation_ignoring_runner(
     async def run_one(
         admission_id: str,
         generation: str,
+        start_attempt: str,
         message_id: str,
         on_claim: object,
     ) -> str:
@@ -493,6 +519,7 @@ async def test_receiver_queue_mode_stays_starting_until_claim() -> None:
     assert json.loads(queue.enqueued[0]) == {
         "admission_id": "adm-1",
         "generation": "gen",
+        "start_attempt": after.start_attempt,
     }
 
 

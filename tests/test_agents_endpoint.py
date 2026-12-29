@@ -130,3 +130,21 @@ def test_builder_repo_context_only_checks_agents_md() -> None:
         if isinstance(capability, RepoContext)
     )
     assert repo_context.filenames == ("AGENTS.md",)
+
+
+def test_chat_model_uses_foundry_host() -> None:
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from varsity.agents import RoleModelConfig
+
+    flash = RoleModelConfig(deployment="deepseek-v4.1-flash-1017")
+    models = _azure_models(
+        AgentConfig(
+            foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/",
+            planner=flash, builder=flash, reviewer=flash, auditor=flash,
+        )
+    )
+    planner = cast(OpenAIChatModel, models[Role.PLANNER])
+    assert planner.provider is not None
+    assert str(planner.provider.client.base_url) == (
+        "https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/openai/v1/"
+    )

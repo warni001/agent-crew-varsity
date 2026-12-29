@@ -145,6 +145,11 @@ def test_chat_model_uses_foundry_host() -> None:
     )
     planner = cast(OpenAIChatModel, models[Role.PLANNER])
     assert planner.provider is not None
+    # Plain client, not AsyncAzureOpenAI: the Azure client rewrites
+    # chat paths to /deployments/{model}/chat/completions (404).
+    from openai import AsyncAzureOpenAI
+
+    assert not isinstance(planner.provider.client, AsyncAzureOpenAI)
     assert str(planner.provider.client.base_url) == (
         "https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/openai/v1/"
     )

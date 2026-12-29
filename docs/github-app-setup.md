@@ -13,7 +13,7 @@ var. It goes from GitHub's download straight into Key Vault via
 `deploy.sh`, which uploads it with `--file` and `-o none` and
 never prints it.
 
-Multi-repo: the App must be installed on every allowlisted repo (`VARSITY_REPO_CONFIGS`), each repo needs its own issues webhook to the receiver (`deploy.sh` registers all allowlisted repos), branch protection in the same shape, and muse-code-agent as collaborator so its approval counts. Onboarded Dec 24, 2026: `warni001/agent-crew-varsity`, `warni001/crowsglass`.
+Multi-repo: the App must be installed on every allowlisted repo (`VARSITY_REPO_CONFIGS`), each repo needs its own issues webhook to the receiver (`deploy.sh` registers all allowlisted repos), branch protection in the same shape, and an approver who is not the PR author (branch protection requires one approving review; crew PRs are App-authored, so the repo owner can approve directly — muse-code-agent as collaborator is our arrangement, optional). Onboarded Dec 24, 2026: `warni001/agent-crew-varsity`, `warni001/crowsglass`.
 
 ## 1. Create the App
 

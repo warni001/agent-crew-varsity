@@ -239,11 +239,11 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         "VARSITY_JUDGE_REASONING_EFFORT",
     ]
     assert re.search(
-        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeModel", task_env
+        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeModel", declared_env
     ) is not None
     assert re.search(
         r"name: 'VARSITY_JUDGE_REASONING_EFFORT',?\s+value: judgeReasoningEffort",
-        task_env,
+        declared_env,
     ) is not None
     judge_setting = re.search(
         r"^param judgeModel string = '([^']+)'$", bicep, re.MULTILINE

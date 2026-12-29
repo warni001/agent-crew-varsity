@@ -138,10 +138,7 @@ param judgeModel string = 'gpt-6.3-astra'
 param judgeReasoningEffort string = 'medium'
 
 @description('Distinct model deployments to create, resolved by deploy.sh from the registry + .env selections/capacities. Objects: name/format/model/version/capacity.')
-param modelDeployments array = [
-  { name: 'gpt-6-luna', format: 'OpenAI', model: 'gpt-6-luna', version: '2026-09-22', capacity: 2000 }
-  { name: 'gpt-6.3-astra', format: 'OpenAI', model: 'gpt-6.3-astra', version: '2026-12-11', capacity: 500 }
-]
+param modelDeployments array = []
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''

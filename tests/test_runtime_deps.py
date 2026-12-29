@@ -32,14 +32,6 @@ async def test_async_azure_clients_construct(
     table_client = _table_client("https://dummy.table.core.windows.net/T")
     await table_client.close()
 
-    from azure.identity.aio import DefaultAzureCredential
-    from azure.storage.blob.aio import BlobServiceClient
-
-    blob_client = BlobServiceClient(
-        "https://dummy.blob.core.windows.net", DefaultAzureCredential()
-    )
-    await blob_client.close()
-
     from varsity.task_queue import AzureAdmissionQueue
 
     queue = AzureAdmissionQueue(

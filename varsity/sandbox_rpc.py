@@ -1,15 +1,14 @@
 """Typed RPC boundary between pipeline and sandbox worker.
 
-Transport is a blob mailbox (see varsity/sandbox.py for why): the
-pipeline overwrites a request blob, the worker overwrites a response
-blob, ids correlate. Every payload crossing that boundary is one of
+Transport is HTTP RPC to the sandbox app (varsity/sandbox_http.py),
+ids correlate. Every payload crossing that boundary is one of
 these models -- external payloads parsed into models at the
 boundary, never ad-hoc dicts either side trusts.
 
 Paths are virtual absolute POSIX paths under ``VIRTUAL_ROOT``; the
 worker maps them onto its real checkout directory and refuses
 anything that escapes it. Bytes travel base64; messages are capped
-so a single blob overwrite stays a sane unit of work.
+so a single RPC stays a sane unit of work.
 """
 
 from typing import Literal

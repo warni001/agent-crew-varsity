@@ -14,7 +14,6 @@ from varsity.entrypoints import (
     _pipeline_config_for_repo,
     _read_webhook_body,
     _repo_configs,
-    _sandbox_env_source,
     _Services,
     receiver_main,
     sandbox_main,
@@ -22,7 +21,6 @@ from varsity.entrypoints import (
 )
 from varsity.models import RepoConfig
 from varsity.pipeline import PipelineConfig
-from varsity.sandbox import MailboxUrls, build_sandbox_spec
 
 # Exact deployment output format for the sandbox (images workflow
 # summary / deploy.sh): digest-pinned, never a commit-SHA tag.
@@ -69,8 +67,7 @@ def test_task_unconfigured_fails_loud(capsys: pytest.CaptureFixture[str]) -> Non
     assert task_main({}) == 2
     err = capsys.readouterr().err
     assert "FOUNDRY_ENDPOINT" in err
-    assert "VARSITY_MAILBOX_BLOB_URL" in err
-    assert "VARSITY_MAILBOX_CONTAINER" in err
+    assert "VARSITY_SANDBOX_IMAGE" in err
     assert "VARSITY_TASK_JOB_NAME" in err
     assert "VARSITY_ADMISSION_ID" in err
 
@@ -163,7 +160,6 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
     from varsity import sandbox_http
     from varsity.control import AdmissionRecord
     from varsity.models import Admission
-    from varsity.sandbox import MailboxUrls
 
     repo_config = RepoConfig(
         test_command=("uv", "run", "pytest", "-q", "tests/other"),
@@ -177,40 +173,16 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
         async def installation_token(self) -> str:
             return "test-token"
 
-    class FakeArm:
-        async def start_sandbox(self, _spec: object) -> str:
-            return "sandbox-execution"
-
-        async def stop_execution(
-            self, _job_name: str, _execution_id: str
-        ) -> None:
-            return None
-
-        async def execution_status(
-            self, _job_name: str, _execution_id: str
-        ) -> str:
-            return "Succeeded"
-
-    class FakeMailbox:
-        urls = MailboxUrls(request="request", response="response", checkout="checkout")
-
-        @classmethod
-        async def create(
-            cls, _service: object, _container: str, _archive: bytes
-        ) -> "FakeMailbox":
-            return cls()
-
-        async def delete(self) -> None:
-            return None
-
     class FakeTransport:
         async def close(self) -> None:
             return None
 
     async def create_http_session(
-        *, base_url: str, admission_id: str, checkout_url: str, private_key_pem: str
+        *, base_url: str, admission_id: str, checkout_archive: bytes,
+        private_key_pem: str
     ) -> FakeTransport:
         sandbox_urls.append(base_url)
+        assert checkout_archive == b"archive"
         return FakeTransport()
 
     async def capture_run_task(admission: Admission, pipeline: Any) -> None:
@@ -222,8 +194,6 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
         await session.close()
 
     monkeypatch.setattr(agents, "build_role_agents", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(entrypoints, "_blob_service_client", lambda _url: object())
-    monkeypatch.setattr(pipeline_module, "BlobMailbox", FakeMailbox)
     monkeypatch.setattr(
         pipeline_module, "make_checkout_archive", lambda _checkout: b"archive"
     )
@@ -233,11 +203,8 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
     env = {
         "FOUNDRY_ENDPOINT": "https://example.openai.azure.com",
         "VARSITY_TEST_COMMAND": "uv run pytest -q tests/default",
-        "VARSITY_MAILBOX_BLOB_URL": "https://storage.example.test",
-        "VARSITY_MAILBOX_CONTAINER": "mailbox",
         "VARSITY_SANDBOX_IMAGE": _SANDBOX_IMAGE,
         "VARSITY_SANDBOX_APP_URL": base_url,
-        "VARSITY_TRANSPORT": "http",
         "VARSITY_SESSION_SIGNING_KEY": "test-key",
         "VARSITY_WORKSPACE_PARENT": str(tmp_path),
     }
@@ -247,10 +214,10 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
             gate=object(),
             fence=object(),
             github=FakeGitHub(),
-            arm=FakeArm(),
+            arm=object(),
         ),
     )
-    runner = entrypoints._build_pipeline_runner(env, services, [])
+    runner = entrypoints._build_pipeline_runner(env, services)
     record = AdmissionRecord(
         admission_id="adm-other",
         repo="other/project",
@@ -349,23 +316,17 @@ def test_valid_gate_knobs_start(
     assert task_main(_configured(TASK_REQUIRED_ENV), _run=lambda _env: 0) == 0
 
 
-def test_sandbox_refuses_secret_env_and_missing_mailbox(
+def test_sandbox_refuses_secret_env_and_missing_public_key(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert sandbox_main({"GITHUB_TOKEN": "x"}) == 2
     assert "GITHUB_TOKEN" in capsys.readouterr().err
     # Base-image env (python:3.12-slim) is not a leak: GPG_KEY must
-    # not refuse startup; the missing-mailbox check fires instead.
+    # not refuse startup; the missing-public-key check fires instead.
     assert sandbox_main({"PATH": "/usr/bin", "GPG_KEY": "x", "PYTHON_VERSION": "3.12"}) == 2
-    assert "GPG_KEY" not in capsys.readouterr().err
-    assert sandbox_main({"PATH": "/usr/bin"}) == 2
-    assert "VARSITY_MAILBOX_REQUEST_URL" in capsys.readouterr().err
-    # Session public key is server-only public material, not a leak:
-    # missing-mailbox fires, not the secret-env refusal (Dec 16, 2026).
-    assert sandbox_main({"PATH": "/usr/bin", "VARSITY_SESSION_PUBLIC_KEY": "x"}) == 2
     err = capsys.readouterr().err
-    assert "VARSITY_SESSION_PUBLIC_KEY" not in err
-    assert "VARSITY_MAILBOX_REQUEST_URL" in err
+    assert "GPG_KEY" not in err
+    assert "VARSITY_SESSION_PUBLIC_KEY" in err
 
 
 def test_webhook_body_bounded_before_hmac() -> None:
@@ -656,42 +617,6 @@ def test_task_refuses_tag_form_sandbox_image_before_running(
     assert task_main(env, _run=run) == 2
     assert ran == []
     assert "VARSITY_SANDBOX_IMAGE" in capsys.readouterr().err
-
-
-def test_sandbox_spec_factory_from_task_env_with_secrets() -> None:
-    # Issue #5: the whole task env (GitHub App private key included)
-    # used to reach builder_env, which refuses KEY names -- every
-    # sandbox launch died. The entrypoint now constructs the env
-    # source from the allowlist; run the actual spec factory with
-    # synthetic task secret names and the deployment image format.
-    env = _configured(TASK_REQUIRED_ENV)
-    env.update(
-        {
-            "PATH": "/usr/bin:/bin",
-            "HOME": "/home/task",
-            "LANG": "C.UTF-8",
-            "AZURE_CLIENT_SECRET": "synthetic",
-            "GITHUB_TOKEN": "synthetic",
-            "APPLICATIONINSIGHTS_CONNECTION_STRING": "synthetic",
-        }
-    )
-    spec = build_sandbox_spec(
-        image=env["VARSITY_SANDBOX_IMAGE"],
-        admission_id=env["VARSITY_ADMISSION_ID"],
-        env_source=_sandbox_env_source(env),
-        urls=MailboxUrls(request="req", response="resp", checkout="co"),
-    )
-    assert spec.image == _SANDBOX_IMAGE
-    assert spec.env["PATH"] == "/usr/bin:/bin"
-    assert spec.env["VARSITY_MAILBOX_REQUEST_URL"] == "req"
-    for leaked in (
-        "VARSITY_GITHUB_APP_PRIVATE_KEY",
-        "AZURE_CLIENT_SECRET",
-        "GITHUB_TOKEN",
-        "APPLICATIONINSIGHTS_CONNECTION_STRING",
-        "FOUNDRY_ENDPOINT",
-    ):
-        assert leaked not in spec.env
 
 
 def test_operator_dispatch_auth_and_validation() -> None:

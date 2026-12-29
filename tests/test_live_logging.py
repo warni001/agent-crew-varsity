@@ -1,7 +1,6 @@
 """Live logging: stage/model/tool lines, redacted, INFO visible."""
 
 import logging
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,9 +23,7 @@ from varsity.sandbox_rpc import (
     RpcResponse,
     RunRequest,
     RunResult,
-    encode_request,
 )
-from varsity.sandbox_worker import MailboxServer, SandboxWorker
 
 
 class _Transport:
@@ -54,32 +51,6 @@ async def test_tool_line_redacts_command_and_hides_output(
     assert "sig=[redacted]" in caplog.text
     assert "supersecretvalue" not in caplog.text
     assert "secret-out" not in caplog.text
-
-
-class _Http:
-    def __init__(self, request: bytes) -> None:
-        self._request: bytes | None = request
-        self.puts: list[bytes] = []
-
-    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
-        data, self._request = self._request, None
-        return data
-
-    def put(self, url: str, data: bytes) -> None:
-        self.puts.append(data)
-
-
-def test_worker_op_line(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    http = _Http(encode_request(PingRequest(id="r1")))
-    server = MailboxServer(
-        SandboxWorker(tmp_path), http, "https://x/req?sig=a", "https://x/res?sig=b"
-    )
-    with caplog.at_level(logging.INFO):
-        assert server.serve_once() is True
-    assert "sandbox op=ping" in caplog.text
-    assert "sig=" not in caplog.text
 
 
 async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(

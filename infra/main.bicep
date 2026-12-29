@@ -120,27 +120,28 @@ param judge string = 'off'
 @description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Default Luna; set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
 param roleModel string = 'gpt-6-luna'
 
+@description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleModel.')
+param plannerModel string = ''
+param builderModel string = ''
+param reviewerModel string = ''
+param auditorModel string = ''
+
+var plannerDeployment = plannerModel != '' ? plannerModel : roleModel
+var builderDeployment = builderModel != '' ? builderModel : roleModel
+var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleModel
+var auditorDeployment = auditorModel != '' ? auditorModel : roleModel
+
 @description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
 param judgeModel string = 'gpt-6.3-astra'
 
 @description('Reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job.')
 param judgeReasoningEffort string = 'medium'
 
-@description('Registry identity for the role deployment, resolved by deploy.sh from model_prices.json by VARSITY_ROLE_MODEL. Defaults match the default roleModel.')
-param roleModelFormat string = 'OpenAI'
-param roleModelName string = 'gpt-6-luna'
-param roleModelVersion string = '2026-09-22'
-
-@description('GlobalStandard capacity claim for the role deployment (owner number, VARSITY_ROLE_CAPACITY in .env). Default 2000 = Luna approved Dec 26, 2026. Allocation is Azure quota; capacity is the claim against it.')
-param roleCapacity int = 2000
-
-@description('Registry identity for the judge deployment, resolved by deploy.sh from the registry by judgeModel.')
-param judgeModelFormat string = 'OpenAI'
-param judgeModelName string = 'gpt-6.3-astra'
-param judgeModelVersion string = '2026-12-11'
-
-@description('GlobalStandard capacity claim for the judge deployment (owner number). Default 500 (John, Dec 13).')
-param judgeCapacity int = 500
+@description('Distinct model deployments to create, resolved by deploy.sh from the registry + .env selections/capacities. Objects: name/format/model/version/capacity.')
+param modelDeployments array = [
+  { name: 'gpt-6-luna', format: 'OpenAI', model: 'gpt-6-luna', version: '2026-09-22', capacity: 2000 }
+  { name: 'gpt-6.3-astra', format: 'OpenAI', model: 'gpt-6.3-astra', version: '2026-12-11', capacity: 500 }
+]
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''
@@ -408,50 +409,28 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-0
   properties: {}
 }
 
-// Role + judge deployments, GlobalStandard, identity from the
-// model registry via deploy.sh params. Serialized: the Cognitive
-// Services RP takes one write at a time per account and parallel
-// PUTs race into RequestConflict.
-resource roleDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+// Model deployments, GlobalStandard, identity/capacity from the
+// registry via deploy.sh. One per distinct selected model.
+@batchSize(1)
+resource modelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = [for d in modelDeployments: if (deployModels) {
   parent: foundry
-  name: roleModel
+  name: d.name
   sku: {
     name: 'GlobalStandard'
-    capacity: roleCapacity
+    capacity: d.capacity
   }
   properties: {
     model: {
-      format: roleModelFormat
-      name: roleModelName
-      version: roleModelVersion
+      format: d.format
+      name: d.model
+      version: d.version
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
   dependsOn: [
     foundryProject
   ]
-}
-
-resource judgeDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && judgeModel != roleModel) {
-  parent: foundry
-  name: judgeModel
-  sku: {
-    name: 'GlobalStandard'
-    capacity: judgeCapacity
-  }
-  properties: {
-    model: {
-      format: judgeModelFormat
-      name: judgeModelName
-      version: judgeModelVersion
-    }
-    versionUpgradeOption: 'OnceCurrentVersionExpired'
-  }
-  dependsOn: [
-    roleDeployment
-    foundryProject
-  ]
-}
+}]
 
 // --- Container Apps ------------------------------------------------
 
@@ -752,19 +731,19 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
             }
             {
               name: 'VARSITY_PLANNER_MODEL'
-              value: roleModel
+              value: plannerDeployment
             }
             {
               name: 'VARSITY_BUILDER_MODEL'
-              value: roleModel
+              value: builderDeployment
             }
             {
               name: 'VARSITY_REVIEWER_MODEL'
-              value: roleModel
+              value: reviewerDeployment
             }
             {
               name: 'VARSITY_AUDITOR_MODEL'
-              value: roleModel
+              value: auditorDeployment
             }
             {
               name: 'VARSITY_JUDGE'
@@ -788,7 +767,7 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
     }
   }
   dependsOn: [
-    roleDeployment
+    modelDeployment
   ]
 }
 
@@ -1096,10 +1075,10 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
-            { name: 'VARSITY_PLANNER_MODEL', value: roleModel }
-            { name: 'VARSITY_BUILDER_MODEL', value: roleModel }
-            { name: 'VARSITY_REVIEWER_MODEL', value: roleModel }
-            { name: 'VARSITY_AUDITOR_MODEL', value: roleModel }
+            { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
+            { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
+            { name: 'VARSITY_REVIEWER_MODEL', value: reviewerDeployment }
+            { name: 'VARSITY_AUDITOR_MODEL', value: auditorDeployment }
             { name: 'VARSITY_JUDGE', value: judge }
             { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
             { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
@@ -1132,7 +1111,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
     }
   }
   dependsOn: [
-    roleDeployment
+    modelDeployment
   ]
 }
 
@@ -1487,7 +1466,7 @@ output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
-output roleDeploymentName string = deployModels ? roleModel : ''
+output modelDeploymentName string = deployModels ? roleModel : ''
 output judgeDeploymentName string = deployModels ? judgeModel : ''
 output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name

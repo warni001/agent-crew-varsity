@@ -53,6 +53,16 @@
           "cache_write_per_million": "0.25"
         }
       ]
+    },
+    "deepseek-v4.1-flash-1017": {
+      "tiers": [
+        {
+          "min_input_tokens": 0,
+          "input_per_million": "0.3",
+          "output_per_million": "1.2",
+          "cached_input_per_million": "0.006"
+        }
+      ]
     }
   },
   "catalog_names": {
@@ -64,6 +74,8 @@
     "gpt-6.2-sol-2026-11-17": "gpt-6.2-sol",
     "gpt-6-3-astra": "gpt-6.3-astra",
     "gpt-6.3-astra-2026-12-11": "gpt-6.3-astra",
-    "gpt-6-luna-2026-09-22": "gpt-6-luna"
+    "gpt-6-luna-2026-09-22": "gpt-6-luna",
+    "DeepSeek-V4.1-Flash-1017-2026-10-17": "deepseek-v4.1-flash-1017",
+    "DeepSeek-V4.1-Flash-1017": "deepseek-v4.1-flash-1017"
   }
 }

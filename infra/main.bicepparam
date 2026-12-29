@@ -30,6 +30,7 @@ param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.c
 param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 
 param deployModels = true
+param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')
 param deploySol = bool(readEnvironmentVariable('DEPLOY_SOL', 'true'))
 param deployAstra = bool(readEnvironmentVariable('DEPLOY_ASTRA', 'true'))
 param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))

@@ -125,6 +125,9 @@ param deployLuna bool = true
 @allowed(['on', 'off'])
 param judge string = 'off'
 
+@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Default Luna; set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
+param roleModel string = 'gpt-6-luna'
+
 @description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
 param judgeModel string = 'gpt-6.3-astra'
 
@@ -777,12 +780,20 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'sessionsigning'
             }
             {
+              name: 'VARSITY_PLANNER_MODEL'
+              value: roleModel
+            }
+            {
               name: 'VARSITY_BUILDER_MODEL'
-              value: 'gpt-6-luna'
+              value: roleModel
             }
             {
               name: 'VARSITY_REVIEWER_MODEL'
-              value: 'gpt-6-luna'
+              value: roleModel
+            }
+            {
+              name: 'VARSITY_AUDITOR_MODEL'
+              value: roleModel
             }
             {
               name: 'VARSITY_JUDGE'
@@ -1114,8 +1125,10 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
-            { name: 'VARSITY_BUILDER_MODEL', value: 'gpt-6-luna' }
-            { name: 'VARSITY_REVIEWER_MODEL', value: 'gpt-6-luna' }
+            { name: 'VARSITY_PLANNER_MODEL', value: roleModel }
+            { name: 'VARSITY_BUILDER_MODEL', value: roleModel }
+            { name: 'VARSITY_REVIEWER_MODEL', value: roleModel }
+            { name: 'VARSITY_AUDITOR_MODEL', value: roleModel }
             { name: 'VARSITY_JUDGE', value: judge }
             { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
             { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }

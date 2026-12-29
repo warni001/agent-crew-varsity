@@ -321,16 +321,20 @@ def _classic_endpoint(value: str) -> str:
 
 
 def _azure_models(config: AgentConfig) -> dict[Role, Model]:
-    """Deployment-name models on the classic endpoint, Entra auth.
+    return {
+        role: _azure_model(config, config.for_role(role).deployment)
+        for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
+    }
 
-    Wiring copied from agent-crew's working examples, not reinvented:
-    derive the classic endpoint, then base_url=<classic>/openai/v1/
-    with api_version="preview" (crew/clients.py build_smoke_client,
-    Dec 2, 2026). Passing azure_endpoint instead sends Responses to
-    <endpoint>/openai/responses, which 404s for these deployments --
-    that was spike #2, answered by issue #33's stall on the first
-    organic job. SDK/provider retries are disabled so a retry cannot
-    spend outside the gate's accounting.
+
+def _azure_model(config: AgentConfig, deployment: str) -> Model:
+    """One deployment model; registry endpoint decides host + class.
+
+    Responses models live on the classic .openai.azure.com host;
+    chat models (e.g. DeepSeek) only resolve on the Foundry
+    .cognitiveservices.azure.com host. Both use /openai/v1/ with
+    api_version="preview", Entra auth, retries disabled so a retry
+    cannot spend outside the gate's accounting.
     """
     from azure.identity import DefaultAzureCredential, get_bearer_token_provider
     from openai import AsyncAzureOpenAI
@@ -342,17 +346,20 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
     async def token_provider() -> str:
         return sync_token()
 
-    client = AsyncAzureOpenAI(
-        base_url=f"{_classic_endpoint(config.foundry_endpoint)}/openai/v1/",
-        api_version="preview",
-        azure_ad_token_provider=token_provider,
-        max_retries=0,
+    host = (
+        config.foundry_endpoint.rstrip("/")
+        if _registry_endpoint(deployment) == "chat"
+        else _classic_endpoint(config.foundry_endpoint)
     )
-    provider = AzureProvider(openai_client=client)
-    return {
-        role: _deployment_model(config.for_role(role).deployment, provider)
-        for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
-    }
+    provider = AzureProvider(
+        openai_client=AsyncAzureOpenAI(
+            base_url=f"{host}/openai/v1/",
+            api_version="preview",
+            azure_ad_token_provider=token_provider,
+            max_retries=0,
+        )
+    )
+    return _deployment_model(deployment, provider)
 
 
 def _registry_endpoint(deployment: str) -> str:
@@ -811,11 +818,9 @@ def build_role_agents(
     if gate is not None and config.judge_enabled:
         reviewer_model = resolved[Role.REVIEWER]
         if isinstance(reviewer_model, (OpenAIResponsesModel, OpenAIChatModel)):
-            # Reuse the reviewer's authenticated client but bind the
-            # judge to its independent deployment.
-            provider = reviewer_model.provider
-            assert provider is not None
-            judge_model = _deployment_model(config.judge.deployment, provider)
+            # Judge provider by its own registry endpoint; reviewer
+            # host may differ (chat vs responses).
+            judge_model = _azure_model(config, config.judge.deployment)
         else:
             # Explicit test models have no Azure deployment routing.
             judge_model = reviewer_model

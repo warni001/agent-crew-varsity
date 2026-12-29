@@ -457,7 +457,7 @@ async def test_ambiguous_failure_blocks_admissions_via_gate() -> None:
     """End to end: ultimately-failed write -> gate blocks admissions."""
     fake = FakeTable()
     store = AzureTableSpendStore(fake)
-    gate = SpendGate(store, PriceTable.load_default())
+    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
     fake.fail_next = [(False, ServiceRequestError("table down"))] * 20
     # Drive the gate's blocking wrapper the way SpendLimits does.
     with pytest.raises(ServiceRequestError):
@@ -477,7 +477,7 @@ async def test_concurrent_admissions_near_stop_line_all_recorded() -> None:
     await store.add_many(
         [SpendEntry(key=TOTAL, usd=Decimal("189.50"), requests=1, token="seed")]
     )
-    gate = SpendGate(store, PriceTable.load_default())
+    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
     await gate.check_admission()  # under the line: admitted
     fake.barrier_next_submits(2)
     await asyncio.gather(
@@ -498,7 +498,7 @@ async def test_read_failure_refuses_rather_than_reading_zero() -> None:
     store = AzureTableSpendStore(BrokenRead())
     with pytest.raises(ServiceRequestError):
         await store.get_many([TOTAL])
-    gate = SpendGate(store, PriceTable.load_default())
+    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
     with pytest.raises(ServiceRequestError):
         await gate.check_admission()
 
@@ -581,6 +581,7 @@ def _durable_gate(
             else AzureTableUnresolvedRequestStore(fake)
         ),
         deadline=deadline,
+        task_cap_usd=Decimal("3"),
     )
     return gate, fake
 
@@ -739,6 +740,7 @@ async def test_mark_failure_does_not_refuse_model_invocation(
         PriceTable.load_default(),
         unresolved=AzureTableUnresolvedRequestStore(fake),
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     calls: list[str] = []
     await gate.check_admission()
@@ -784,6 +786,7 @@ async def test_clear_failure_preserves_response_and_does_not_block() -> None:
         AzureTableSpendStore(fake),
         PriceTable.load_default(),
         unresolved=FailingClearStore(fake),
+        task_cap_usd=Decimal("3"),
     )
     calls: list[str] = []
     result = await _flag_agent(gate, _ok_model(calls)).run(

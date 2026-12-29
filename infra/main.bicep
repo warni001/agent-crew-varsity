@@ -20,7 +20,7 @@
 //     All three start on a public placeholder image (GHCR public
 //     later, so no registry credentials / AcrPull anywhere).
 //   Storage account (LRS) with the VarsitySpend table for the
-//     spend counters ($3 admission cap; total stop line + cutoff
+//     spend counters (per-admission cap required deploy config; total stop line + cutoff
 //     operator-configurable via budgetUsd/cutoffAt; $190 stop
 //     default, cutoff deploy config unset = unenforced —
 //     enforced in code, counters durable here).
@@ -100,6 +100,9 @@ param taskTransport string = 'job'
 param sandboxTransport string = 'mailbox'
 @description('Ed25519 public key PEM for sandbox session-create verification. Not a secret; deploy.sh derives/stores pair.')
 param sessionPublicKey string = ''
+
+@description('Per-admission cap in USD (issue #207), wired to VARSITY_TASK_CAP_USD on receiver and task. Required deploy config with no default anywhere: empty means the env var is set blank and startup refuses loud naming it, never a code default. OWNER NUMBER: set via VARSITY_TASK_CAP_USD in .env; changing it needs the owner word on that number.')
+param taskCapUsd string = ''
 
 @description('Total spend stop line in USD (issue #13), wired to VARSITY_BUDGET_USD on receiver and task. Absolute cap on the durable total counter, not a remaining-spend allowance. OWNER NUMBER: default 190 preserves the current stop; changing it needs the owner word on that number. Always set explicitly so a deploy cannot silently drop the stop; invalid values refuse startup in code.')
 param budgetUsd string = '190'
@@ -509,6 +512,13 @@ var sharedEnvBase = [
     // is appended below only when configured.
     name: 'VARSITY_BUDGET_USD'
     value: budgetUsd
+  }
+  {
+    // Per-admission cap (issue #207), required with no default:
+    // always wired, blank when unconfigured, so startup refuses
+    // loud naming VARSITY_TASK_CAP_USD instead of guessing.
+    name: 'VARSITY_TASK_CAP_USD'
+    value: taskCapUsd
   }
   {
     name: 'VARSITY_TASK_TRANSPORT'

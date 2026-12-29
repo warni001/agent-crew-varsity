@@ -1,6 +1,7 @@
 """The spend gate: budgets, admission checks, fail-loud blocking.
 
-$3.00 per admission (shared across roles), total stop line,
+Per-admission cap (shared across roles, required deploy config:
+``VARSITY_TASK_CAP_USD``, no code default), total stop line,
 count-only per-role counters, cutoff. Stop lines, not hard
 maxima: the crossing call completes (owner decision). A store write
 that ultimately fails blocks later
@@ -23,7 +24,10 @@ in the outcome); nothing parks on it. No dollars are reserved. An
 explicit rate-limit rejection clears it with an audit row: the
 provider refused it before processing, so no usage accrued.
 
-The total stop and cutoff are operator-configurable (issue #13):
+The per-admission cap is required deploy config (issue #207):
+``VARSITY_TASK_CAP_USD`` must be set to a positive dollar amount;
+missing or invalid refuses startup, never a code default. The
+total stop and cutoff are operator-configurable (issue #13):
 ``VARSITY_BUDGET_USD`` / ``VARSITY_CUTOFF_AT``, each optional.
 Unset means that knob is not enforced; set means admission refuses
 past it, naming the configured value; invalid refuses startup,
@@ -76,9 +80,9 @@ _RATE_LIMIT_AUDIT_NOTE = (
     "no usage billed."
 )
 
-# Owner number (AGENTS.md): $3 admission cap (John, Dec 27, 2026;
-# the Dec 26 raise to $10 was for the Astra slices only).
-TASK_CAP_USD = Decimal("3")
+# Per-admission cap: required deploy config, no code default
+# (issue #207). The owner's number lives in .env
+# (VARSITY_TASK_CAP_USD), wired through bicep sharedEnv.
 # Owner number (AGENTS.md): default stop, preserved unless the
 # operator configures VARSITY_BUDGET_USD. No deadline default:
 # cutoff is deploy config (VARSITY_CUTOFF_AT), unset = unenforced.
@@ -124,6 +128,7 @@ class GateConfig:
     start from an undercount.
     """
 
+    task_cap_usd: Decimal
     total_stop_usd: Decimal | None = None
     deadline: datetime | None = None
 
@@ -131,9 +136,32 @@ class GateConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> "GateConfig":
         values = os.environ if env is None else env
         return cls(
+            task_cap_usd=_parse_task_cap_usd(values.get("VARSITY_TASK_CAP_USD")),
             total_stop_usd=_parse_budget_usd(values.get("VARSITY_BUDGET_USD")),
             deadline=_parse_cutoff_at(values.get("VARSITY_CUTOFF_AT")),
         )
+
+
+def _parse_task_cap_usd(raw: str | None) -> Decimal:
+    if raw is None or not raw.strip():
+        raise ValueError(
+            "VARSITY_TASK_CAP_USD is required (per-admission cap, "
+            "no code default); set a positive dollar amount, e.g. 3"
+        )
+    try:
+        amount = Decimal(raw.strip())
+    except InvalidOperation:
+        raise ValueError(
+            f"VARSITY_TASK_CAP_USD must be a positive dollar amount, got {raw!r}"
+        ) from None
+    # Decimal() accepts NaN/Infinity; neither is a cap. Zero or
+    # negative would refuse every admission -- a config error,
+    # not a cap.
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError(
+            f"VARSITY_TASK_CAP_USD must be a positive dollar amount, got {raw!r}"
+        )
+    return amount
 
 
 def _parse_budget_usd(raw: str | None) -> Decimal | None:
@@ -384,13 +412,17 @@ class SpendGate:
         *,
         ledger: SpendLedger | None = None,
         unresolved: UnresolvedRequestStore | None = None,
-        task_cap_usd: Decimal = TASK_CAP_USD,
+        task_cap_usd: Decimal,
         total_stop_usd: Decimal | None = TOTAL_STOP_USD,
         deadline: datetime | None = None,
     ) -> None:
         # None disables that knob (issue #13); a configured value
         # is validated here too, so no caller can install a stop
         # line that silently never trips.
+        if not task_cap_usd.is_finite() or task_cap_usd <= 0:
+            raise ValueError(
+                f"task_cap_usd must be positive and finite, got {task_cap_usd}"
+            )
         if total_stop_usd is not None and (
             not total_stop_usd.is_finite() or total_stop_usd < 0
         ):
@@ -591,7 +623,7 @@ class SpendGate:
         would collide with the builder's in-flight request. Accrues
         the same task/total/role counters SpendLimits writes (same
         store keys) and appends an estimated ledger row, so the
-        $3/$190 totals include it: never silent undercount. Charged
+        task-cap/total-stop totals include it: never silent undercount. Charged
         before the work runs; an evaluation that then fails or is
         cancelled overcounts by the bound, the safe direction.
         Unknown deployment raises before anything is charged.

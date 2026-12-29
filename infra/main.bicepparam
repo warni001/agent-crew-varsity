@@ -70,6 +70,12 @@ param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'of
 // is an absolute cap on the durable total counter, not a
 // remaining-spend allowance. Invalid values refuse startup.
 param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
+
+// OWNER NUMBER: per-admission cap (issue #207). Required, no
+// default: export VARSITY_TASK_CAP_USD (deploy.sh loads it from
+// .env) or the receiver/task refuse startup naming it. Owner
+// word on any new number first.
+param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')

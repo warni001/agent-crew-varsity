@@ -330,7 +330,7 @@ def _pipeline(
     transport = FakeTransport()
     workspace = FakeWorkspace(tmp_path, events)
     github = FakeGitHub(events, canonical=canonical)
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     agents = build_role_agents(
         None,
         AgentConfig(foundry_endpoint="https://example.invalid"),
@@ -427,7 +427,7 @@ def _fake_services(record: AdmissionRecord) -> Any:
         github=FakeGitHub([]),
         arm=None,
         settlement=SimpleNamespace(),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
         cost_report=cost_report,
     )
 
@@ -589,7 +589,7 @@ async def test_enqueued_and_claimed_markers(
     receiver = ReceiverService(
         journal, KillFence(InMemoryFenceStore(), github), github,  # type: ignore[arg-type]
         QueueTaskStarter(_FakeQueue()),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
         repo=REPO, webhook_secret="s", defer_running_to_claim=True,
     )
     with caplog.at_level(logging.INFO):

@@ -248,7 +248,8 @@ class FailingLedger(InMemorySpendLedger):
 
 async def test_ledger_write_failure_blocks_admissions() -> None:
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), ledger=FailingLedger()
+        InMemorySpendStore(), PriceTable.load_default(), ledger=FailingLedger(),
+        task_cap_usd=Decimal("3"),
     )
     usage = RequestUsage(input_tokens=1000, output_tokens=10)
     with pytest.raises(Exception):

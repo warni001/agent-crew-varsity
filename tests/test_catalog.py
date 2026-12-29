@@ -121,7 +121,7 @@ def test_hyphenated_deployment_names_still_resolve_via_alias() -> None:
     ("input_tokens", "expected_usd"), [(272_000, "0.0437"), (272_001, "0.0749002")]
 )
 def test_spend_gate_prices_luna_at_context_boundary(input_tokens: int, expected_usd: str) -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     price = gate.capability().price
     assert price is not None
     response = ModelResponse(
@@ -147,7 +147,7 @@ def test_spend_gate_prices_sol_at_context_boundary(input_tokens: int, expected_u
     # @2.5 + 50k out @10 = 0.304+0.01+0.05+0.5 = $0.864.
     # LoCo 272,001: 152,001 uncached @4 + 100k cached @0.2 + 20k
     # write @5 + 50k out @15 = 0.608004+0.02+0.1+0.75 = $1.478004.
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     price = gate.capability().price
     assert price is not None
     response = ModelResponse(

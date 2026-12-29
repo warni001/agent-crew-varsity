@@ -16,7 +16,9 @@ infra/deploy.sh, created per docs/github-app-setup.md):
   ``job`` drains the queue via claim-lost deletions. Invalid values
   refuse startup. The task app itself runs as
   ``python -m varsity.task_app`` (healthz/wake + queue consumer).
-- Optional operator knobs ``VARSITY_BUDGET_USD`` /
+- Required ``VARSITY_TASK_CAP_USD`` (issue #207): per-admission
+  cap, no code default; missing/invalid = startup refusal.
+  Optional operator knobs ``VARSITY_BUDGET_USD`` /
   ``VARSITY_CUTOFF_AT`` (issue #13): unset = not enforced, set =
   enforced, invalid = startup refusal. Bicep sets the $190 stop
   explicitly; cutoff is deploy config, unset = not enforced.
@@ -107,6 +109,7 @@ _GITHUB_APP_ENV = (
 
 RECEIVER_REQUIRED_ENV = (
     *_GITHUB_APP_ENV,
+    "VARSITY_TASK_CAP_USD",
     "VARSITY_WEBHOOK_SECRET",
     "VARSITY_SPEND_TABLE_URL",
     "VARSITY_TASK_JOB_NAME",
@@ -118,6 +121,7 @@ RECEIVER_REQUIRED_ENV = (
 
 TASK_REQUIRED_ENV = (
     *_GITHUB_APP_ENV,
+    "VARSITY_TASK_CAP_USD",
     "VARSITY_SPEND_TABLE_URL",
     "VARSITY_SANDBOX_JOB_NAME",
     "VARSITY_TASK_JOB_NAME",
@@ -294,12 +298,14 @@ def _validate_github_app_env(values: Mapping[str, str]) -> None:
 
 
 def _validate_gate_env(env: Mapping[str, str]) -> GateConfig:
-    """gate.py owns stop-line/cutoff parsing; consume it.
+    """gate.py owns cap/stop-line/cutoff parsing; consume it.
 
-    Invalid VARSITY_BUDGET_USD / VARSITY_CUTOFF_AT refuses startup
-    (issue #13) on receiver and task alike -- never silently
-    disables a configured stop. Unset is legal: that knob is
-    simply not enforced (bicep sets both explicitly by default).
+    Missing/invalid VARSITY_TASK_CAP_USD (issue #207, required,
+    no code default) and invalid VARSITY_BUDGET_USD /
+    VARSITY_CUTOFF_AT (issue #13) refuse startup on receiver and
+    task alike -- never silently disables a configured stop.
+    Unset budget/cutoff is legal: that knob is simply not
+    enforced (bicep sets the stop explicitly by default).
     """
     try:
         return GateConfig.from_env(env)
@@ -426,6 +432,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         PriceTable.load_default(),
         ledger=AzureTableSpendLedger(table_client),
         unresolved=AzureTableUnresolvedRequestStore(table_client),
+        task_cap_usd=gate_config.task_cap_usd,
         total_stop_usd=gate_config.total_stop_usd,
         deadline=gate_config.deadline,
     )

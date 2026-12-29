@@ -33,7 +33,7 @@ def _judge() -> Any:
         tier.input_per_million = Decimal("1")
     agent = build_builder_agent(
         _scripted("gpt-6-luna"),
-        gate=SpendGate(InMemorySpendStore(), prices),
+        gate=SpendGate(InMemorySpendStore(), prices, task_cap_usd=Decimal("3")),
         judge_model=_scripted("gpt-6.3-astra"),
     )
     root: Any = agent.root_capability

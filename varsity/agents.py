@@ -40,6 +40,7 @@ from pydantic_ai.models.openai import (
     OpenAIResponsesModelSettings,
 )
 from pydantic_ai.providers.azure import AzureProvider
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -337,7 +338,7 @@ def _azure_model(config: AgentConfig, deployment: str) -> Model:
     cannot spend outside the gate's accounting.
     """
     from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-    from openai import AsyncAzureOpenAI
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     sync_token = get_bearer_token_provider(
         DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
@@ -351,14 +352,27 @@ def _azure_model(config: AgentConfig, deployment: str) -> Model:
         if _registry_endpoint(deployment) == "chat"
         else _classic_endpoint(config.foundry_endpoint)
     )
-    provider = AzureProvider(
-        openai_client=AsyncAzureOpenAI(
-            base_url=f"{host}/openai/v1/",
-            api_version="preview",
-            azure_ad_token_provider=token_provider,
-            max_retries=0,
+    if _registry_endpoint(deployment) == "chat":
+        # Plain OpenAI client: AsyncAzureOpenAI rewrites the path to
+        # /deployments/{model}/chat/completions, which Foundry chat
+        # deployments 404. Working shape: POST /openai/v1/chat/completions
+        # with the deployment name in the body, Entra bearer token.
+        provider: OpenAIProvider | AzureProvider = OpenAIProvider(
+            openai_client=AsyncOpenAI(
+                base_url=f"{host}/openai/v1/",
+                api_key=token_provider,
+                max_retries=0,
+            )
         )
-    )
+    else:
+        provider = AzureProvider(
+            openai_client=AsyncAzureOpenAI(
+                base_url=f"{host}/openai/v1/",
+                api_version="preview",
+                azure_ad_token_provider=token_provider,
+                max_retries=0,
+            )
+        )
     return _deployment_model(deployment, provider)
 
 

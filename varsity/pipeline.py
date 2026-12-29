@@ -841,12 +841,22 @@ class Pipeline:
     sandbox_factory: SandboxFactory
     config: PipelineConfig = PipelineConfig()
 
+    # Stage -> role is declared here, at the producer, so log
+    # consumers parse fields instead of inferring role from prose.
+    _STAGE_ROLES = {
+        "plan": "planner",
+        "build": "builder",
+        "review": "reviewer",
+        "audit": "auditor",
+    }
+
     @staticmethod
     def _stage(state: _State, name: str, detail: str = "") -> None:
         state.stage = name
         _LOG.info(
-            "stage %s admission=%s issue=%s#%d %s",
+            "stage=%s role=%s admission=%s issue=%s#%d %s",
             name,
+            Pipeline._STAGE_ROLES.get(name, "none"),
             state.admission.admission_id,
             state.admission.repo,
             state.admission.issue_number,
@@ -2009,6 +2019,7 @@ class Pipeline:
         try:
             await self._check_not_cancelled(state)
             await self.gate.check_admission()
+            self._stage(state, "audit", "start")
             prompt = (
                 f"Issue #{state.issue.number}: {state.issue.title}\n\n"
                 f"{state.issue.body}\n\nStall: {reason}\n"
@@ -2135,9 +2146,11 @@ class Pipeline:
                     "total_cost_usd is a subtotal, not an exact total",
                 ]
         _LOG.info(
-            "stage settle admission=%s status=%s pr=%s "
-            "total_cost_usd=%s cost_unknown=%s stage=%s",
+            "stage=settle role=none admission=%s issue=%s#%d status=%s pr=%s "
+            "total_cost_usd=%s cost_unknown=%s final_stage=%s",
             state.admission.admission_id,
+            state.admission.repo,
+            state.admission.issue_number,
             status,
             state.pr.number if state.pr else None,
             total,

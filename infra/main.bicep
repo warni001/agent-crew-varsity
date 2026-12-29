@@ -78,7 +78,8 @@ param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-hellowo
 @description('Container image for the builder sandbox job, digest-pinned (<image>@sha256:<64 hex>) once real; placeholder until then. Kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
 param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
-@description('Deploy the Rust toolchain sandbox app (ca-<base>-sandbox-rust-app). Default false: creating it is an owner act (new billed app, even scale-to-zero). Flip with rustSandboxImage digest-pinned.')
+@description('Language sandboxes to deploy, selected in .env VARSITY_SANDBOXES (comma list, e.g. python,rust); deploy.sh maps to these. At least one required: builder execution happens in a sandbox.')
+param deployPythonSandbox bool = true
 param deployRustSandbox bool = false
 
 @description('Container image for the Rust sandbox app, digest-pinned once real; placeholder until then. OWNER NUMBER.')
@@ -1115,7 +1116,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
 // Scale-to-zero sandbox app: FastAPI, internal ingress, min0/max1,
 // cooldown 300 (keepalive 60s from task), NO identity, NO secrets,
 // public key config only.
-resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
+resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployPythonSandbox) {
   name: sandboxAppName
   location: location
   properties: {
@@ -1448,7 +1449,7 @@ output receiverAppName string = receiverApp.name
 output receiverUrl string = 'https://${receiverApp.properties.configuration.ingress.fqdn}'
 output taskJobName string = taskJob.name
 output taskAppName string = taskApp.name
-output sandboxAppName string = sandboxApp.name
+output sandboxAppName string = deployPythonSandbox ? sandboxApp.name : ''
 output rustSandboxAppName string = deployRustSandbox ? rustSandboxApp.name : ''
 output admissionQueueName string = admissionQueueName
 output sandboxJobName string = sandboxJob.name

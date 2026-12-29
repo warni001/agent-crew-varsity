@@ -687,10 +687,11 @@ def test_drone_swarm_repo_config_and_webhook() -> None:
     assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()
 
 
-def test_deploy_rust_sandbox_toggle() -> None:
+def test_sandbox_language_selection() -> None:
     deploy = _DEPLOY_SH.read_text()
-    assert "DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|" in deploy
-    assert 'DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")' in deploy
+    assert "VARSITY_SANDBOXES|RUST_SANDBOX_IMAGE|" in deploy
+    assert '"deployPythonSandbox=$DEPLOY_PYTHON_SANDBOX"' in deploy
+    assert '"deployRustSandbox=$DEPLOY_RUST_SANDBOX"' in deploy
     # Unset image auto-fetches; no hand-copied digest required.
     assert "warni001/agent-crew-varsity-sandbox-rust" in deploy
-    assert "DEPLOY_RUST_SANDBOX=true needs RUST_SANDBOX_IMAGE" not in deploy
+    assert "DEPLOY_RUST_SANDBOX=true needs" not in deploy

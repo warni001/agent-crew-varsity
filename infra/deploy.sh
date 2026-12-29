@@ -154,7 +154,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL|VARSITY_PLANNER_MODEL|VARSITY_BUILDER_MODEL|VARSITY_REVIEWER_MODEL|VARSITY_AUDITOR_MODEL|VARSITY_PLANNER_CAPACITY|VARSITY_BUILDER_CAPACITY|VARSITY_REVIEWER_CAPACITY|VARSITY_AUDITOR_CAPACITY) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|VARSITY_SANDBOXES|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL|VARSITY_PLANNER_MODEL|VARSITY_BUILDER_MODEL|VARSITY_REVIEWER_MODEL|VARSITY_AUDITOR_MODEL|VARSITY_PLANNER_CAPACITY|VARSITY_BUILDER_CAPACITY|VARSITY_REVIEWER_CAPACITY|VARSITY_AUDITOR_CAPACITY) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -179,7 +179,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_PLANNER_MODEL VARSITY_BUILDER_MODEL VARSITY_REVIEWER_MODEL VARSITY_AUDITOR_MODEL VARSITY_PLANNER_CAPACITY VARSITY_BUILDER_CAPACITY VARSITY_REVIEWER_CAPACITY VARSITY_AUDITOR_CAPACITY VARSITY_SESSION_PUBLIC_KEY; do
+for _var in VARSITY_SANDBOXES RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_PLANNER_MODEL VARSITY_BUILDER_MODEL VARSITY_REVIEWER_MODEL VARSITY_AUDITOR_MODEL VARSITY_PLANNER_CAPACITY VARSITY_BUILDER_CAPACITY VARSITY_REVIEWER_CAPACITY VARSITY_AUDITOR_CAPACITY VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -204,7 +204,20 @@ export BASE_NAME
 case "$VARSITY_TASK_TRANSPORT" in job|queue) ;; *) echo "error: VARSITY_TASK_TRANSPORT must be job or queue." >&2; exit 1;; esac
 case "$VARSITY_TRANSPORT" in mailbox|http) ;; *) echo "error: VARSITY_TRANSPORT must be mailbox or http." >&2; exit 1;; esac
 case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_AUTO_MERGE_ARMING must be on or off." >&2; exit 1;; esac
-case "${DEPLOY_RUST_SANDBOX:-false}" in true|false) ;; *) echo "error: DEPLOY_RUST_SANDBOX must be true or false." >&2; exit 1;; esac
+# Language sandboxes selected in .env, e.g. VARSITY_SANDBOXES=python,rust
+DEPLOY_PYTHON_SANDBOX=false; DEPLOY_RUST_SANDBOX=false
+IFS=',' read -ra _sandboxes <<< "${VARSITY_SANDBOXES:-python}"
+for _sb in "${_sandboxes[@]}"; do
+  case "$_sb" in
+    python) DEPLOY_PYTHON_SANDBOX=true ;;
+    rust) DEPLOY_RUST_SANDBOX=true ;;
+    *) echo "error: unknown sandbox '$_sb' in VARSITY_SANDBOXES (known: python, rust)." >&2; exit 1 ;;
+  esac
+done
+if [ "$DEPLOY_PYTHON_SANDBOX" = false ] && [ "$DEPLOY_RUST_SANDBOX" = false ]; then
+  echo "error: VARSITY_SANDBOXES selects no sandbox; builder execution needs one." >&2; exit 1
+fi
+echo "Sandboxes: ${VARSITY_SANDBOXES:-python}"
 # DEPLOY_RUST_SANDBOX=true with RUST_SANDBOX_IMAGE unset/tag-form
 # auto-fetches the sandbox-rust digest in ensure_image_digests
 # below, same as runtime/sandbox; a digest-pinned export is the
@@ -311,7 +324,7 @@ ensure_image_digests() {
     --branch main --limit 10 \
     --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
   if [ -z "$_run_id" ]; then
-    echo "error: no images.yml run on main with the publish jobs successful and the needed digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE and (with DEPLOY_RUST_SANDBOX=true) RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
+    echo "error: no images.yml run on main with the publish jobs successful and the needed digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE and (with rust selected) RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
     return 1
   fi
   if [ "$_need_runtime" -eq 1 ]; then
@@ -675,9 +688,9 @@ if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."
 fi
-if [ "${DEPLOY_RUST_SANDBOX:-false}" = "true" ]; then
-  DEPLOY_ARGS+=(--parameters deployRustSandbox=true "rustSandboxImage=$RUST_SANDBOX_IMAGE")
-  echo "DEPLOY_RUST_SANDBOX=true: deploying Rust sandbox app with $RUST_SANDBOX_IMAGE."
+DEPLOY_ARGS+=(--parameters "deployPythonSandbox=$DEPLOY_PYTHON_SANDBOX" "deployRustSandbox=$DEPLOY_RUST_SANDBOX")
+if [ "$DEPLOY_RUST_SANDBOX" = "true" ]; then
+  DEPLOY_ARGS+=(--parameters "rustSandboxImage=$RUST_SANDBOX_IMAGE")
 fi
 # Capture status instead of dying under set -e: a Failed record
 # can be the known RequestConflict no-op, or the first-bootstrap

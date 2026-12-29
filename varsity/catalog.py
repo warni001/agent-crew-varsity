@@ -56,7 +56,8 @@ FETCH_TIMEOUT_SECONDS = 30
 
 #: Short/long context tiers from Std Global meters, threshold 272K
 #: input tokens (long tier applies above it, to the whole call).
-TIERED_DEPLOYMENTS = frozenset({"gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra"})
+# Tiered (short/long context) is a registry flag per deployment,
+# not a hardcoded model list.
 TIER_THRESHOLD_TOKENS = 272_000
 
 _ZONE = r"(?:dz|gl|dzone|glbl|regnl)"
@@ -159,7 +160,9 @@ def _tier(kinds: Mapping[str, Decimal], min_input_tokens: int) -> PriceTier | No
 
 
 def rates_for_deployments(
-    meters: Mapping[str, Decimal], deployments: Mapping[str, str]
+    meters: Mapping[str, Decimal],
+    deployments: Mapping[str, str],
+    tiered: frozenset[str] = frozenset(),
 ) -> dict[str, DeploymentPrices]:
     """Rate rows for the requested deployments from deduped meters.
 
@@ -169,7 +172,7 @@ def rates_for_deployments(
     """
     by_model: dict[str, dict[str, dict[str, Decimal]]] = {}
     tiered_models = {
-        normalize_name(deployments[d]) for d in TIERED_DEPLOYMENTS if d in deployments
+        normalize_name(deployments[d]) for d in deployments if d in tiered
     }
     for meter_name, price_per_1m in meters.items():
         parsed = _parse_meter(meter_name)
@@ -185,7 +188,7 @@ def rates_for_deployments(
     rates: dict[str, DeploymentPrices] = {}
     for deployment, display in deployments.items():
         contexts = by_model.get(normalize_name(display), {})
-        if deployment in TIERED_DEPLOYMENTS:
+        if deployment in tiered:
             short = _tier(contexts.get("short", {}), 0)
             long = _tier(contexts.get("long", {}), TIER_THRESHOLD_TOKENS + 1)
             if short is not None and long is not None:
@@ -239,7 +242,13 @@ def refresh_table(
     wanted = dict(deployments) if deployments is not None else {
         d: table.catalog_names.get(d, d) for d in table.deployments
     }
-    rates = rates_for_deployments(dedup_meters(items), wanted)
+    tiered = frozenset(d for d, e in table.deployments.items() if e.tiered)
+    rates = rates_for_deployments(dedup_meters(items), wanted, tiered)
+    # Preserve registry identity/endpoint; refresh only prices.
+    for d, row in rates.items():
+        old = table.deployments.get(d)
+        if old is not None:
+            rates[d] = old.model_copy(update={"tiers": row.tiers})
     missing = sorted(set(wanted) - set(rates))
     if missing:
         raise CatalogError(

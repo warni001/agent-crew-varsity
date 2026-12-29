@@ -31,18 +31,14 @@ param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.micro
 
 param deployModels = true
 param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')
-param deploySol = bool(readEnvironmentVariable('DEPLOY_SOL', 'true'))
-param deployAstra = bool(readEnvironmentVariable('DEPLOY_ASTRA', 'true'))
-param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,
 // 2026). Live-only portal changes are reset on the next deploy;
 // set the corresponding capacity variable to override. readEnvironmentVariable
 // returns strings, hence int() around string defaults.
-param solCapacity = int(readEnvironmentVariable('VARSITY_SOL_CAPACITY', '500'))
-param astraCapacity = int(readEnvironmentVariable('VARSITY_ASTRA_CAPACITY', '500'))
-param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '2000'))
+param roleCapacity = int(readEnvironmentVariable('VARSITY_ROLE_CAPACITY', '2000'))
+param judgeCapacity = int(readEnvironmentVariable('VARSITY_JUDGE_CAPACITY', '500'))
 
 // GitHub App identity (docs/github-app-setup.md). Owner-supplied
 // after creating/installing the App; not secrets. Empty until

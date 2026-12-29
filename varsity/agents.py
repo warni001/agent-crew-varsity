@@ -33,7 +33,12 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
-from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.models.openai import (
+    OpenAIChatModel,
+    OpenAIChatModelSettings,
+    OpenAIResponsesModel,
+    OpenAIResponsesModelSettings,
+)
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.exceptions import ModelConnectionError
@@ -345,12 +350,29 @@ def _azure_models(config: AgentConfig) -> dict[Role, Model]:
     )
     provider = AzureProvider(openai_client=client)
     return {
-        role: OpenAIResponsesModel(
-            config.for_role(role).deployment,
-            provider=provider,
-        )
+        role: _deployment_model(config.for_role(role).deployment, provider)
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
     }
+
+
+def _registry_endpoint(deployment: str) -> str:
+    """Endpoint style from the model registry; unknown fails loud."""
+    from varsity.prices import PriceTable
+
+    table = PriceTable.load_default()
+    entry = table.deployments.get(table.resolve(deployment))
+    if entry is None:
+        raise ValueError(
+            f"deployment {deployment!r} not in model registry; "
+            "add a registry entry before selecting it"
+        )
+    return entry.endpoint
+
+
+def _deployment_model(deployment: str, provider: Any) -> Model:
+    if _registry_endpoint(deployment) == "chat":
+        return OpenAIChatModel(deployment, provider=provider)
+    return OpenAIResponsesModel(deployment, provider=provider)
 
 
 # Builder spend trigger (owner, Dec 24, 2026) and judge window.
@@ -564,7 +586,7 @@ def build_builder_agent(
     model: Model,
     *,
     gate: SpendGate | None = None,
-    settings: OpenAIResponsesModelSettings | None = None,
+    settings: OpenAIResponsesModelSettings | OpenAIChatModelSettings | None = None,
     judge_model: Model | None = None,
     judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
     judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
@@ -766,9 +788,16 @@ def build_role_agents(
                 f"non-function model for role(s): {', '.join(sorted(billable))}"
             )
 
-    def settings(role: Role) -> OpenAIResponsesModelSettings | None:
+    def settings(
+        role: Role,
+    ) -> OpenAIResponsesModelSettings | OpenAIChatModelSettings | None:
         if gate is None:
             return None
+        if isinstance(resolved[role], OpenAIChatModel):
+            return OpenAIChatModelSettings(
+                openai_reasoning_effort=config.for_role(role).reasoning_effort,
+                max_retries=0,
+            )
         return OpenAIResponsesModelSettings(
             openai_reasoning_effort=config.for_role(role).reasoning_effort,
             thinking_summary=True,
@@ -781,14 +810,12 @@ def build_role_agents(
     judge_model: Model | None = None
     if gate is not None and config.judge_enabled:
         reviewer_model = resolved[Role.REVIEWER]
-        if isinstance(reviewer_model, OpenAIResponsesModel):
+        if isinstance(reviewer_model, (OpenAIResponsesModel, OpenAIChatModel)):
             # Reuse the reviewer's authenticated client but bind the
             # judge to its independent deployment.
             provider = reviewer_model.provider
             assert provider is not None
-            judge_model = OpenAIResponsesModel(
-                config.judge.deployment, provider=provider
-            )
+            judge_model = _deployment_model(config.judge.deployment, provider)
         else:
             # Explicit test models have no Azure deployment routing.
             judge_model = reviewer_model

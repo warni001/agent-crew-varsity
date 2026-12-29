@@ -204,9 +204,8 @@ async def test_table_and_blob_clients_disable_sdk_retries(
 @pytest.mark.parametrize(
     ("resource", "capacity_param", "capacity"),
     [
-        ("solDeployment", "solCapacity", 500),
-        ("astraDeployment", "astraCapacity", 500),
-        ("lunaDeployment", "lunaCapacity", 2000),
+        ("roleDeployment", "roleCapacity", 2000),
+        ("judgeDeployment", "judgeCapacity", 500),
     ],
 )
 def test_model_deployment_capacities_are_explicit(
@@ -223,21 +222,15 @@ def test_model_deployment_capacities_are_explicit(
     )
 
 
-def test_luna_deployment_is_serialized_after_astra() -> None:
+def test_judge_deployment_is_serialized_after_role() -> None:
     bicep = _BICEP.read_text()
-    assert "param deployLuna bool = true" in bicep
-    block = bicep.split("resource lunaDeployment ", 1)[1].split("\n}", 1)[0]
+    block = bicep.split("resource judgeDeployment ", 1)[1].split("\n}", 1)[0]
     assert "'Microsoft.CognitiveServices/accounts/deployments@" in block
-    assert "if (deployModels && deployLuna)" in block
-    assert "\n  parent: foundry\n  name: 'gpt-6-luna'\n" in block
-    assert re.search(r"sku: \{\s+name: 'GlobalStandard'\s+capacity: lunaCapacity\s+\}", block)
-    assert re.search(
-        r"model: \{\s+format: 'OpenAI'\s+name: 'gpt-6-luna'\s+version: '2026-09-22'\s+\}",
-        block,
-    )
+    assert "if (deployModels && judgeModel != roleModel)" in block
+    assert "\n  parent: foundry\n  name: judgeModel\n" in block
     depends_on = re.search(r"dependsOn: \[([^\]]+)\]", block)
     assert depends_on is not None
-    assert set(depends_on[1].split()) >= {"astraDeployment", "solDeployment", "foundryProject"}
+    assert set(depends_on[1].split()) >= {"roleDeployment", "foundryProject"}
 
 
 @pytest.mark.parametrize("task", ["taskApp", "taskJob"])
@@ -248,7 +241,7 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
     depends_on = re.search(r"^  dependsOn: \[([^\]]+)\]", block, re.MULTILINE)
     assert depends_on is not None
-    assert "lunaDeployment" in depends_on[1].split()
+    assert "roleDeployment" in depends_on[1].split()
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
     shared_env = bicep.split("var sharedEnvBase = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env

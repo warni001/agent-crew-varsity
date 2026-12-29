@@ -622,8 +622,8 @@ def test_dotenv_example_and_loader_audit() -> None:
     example = (root / ".env.example").read_text()
     for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
-                "DEPLOY_SOL=true", "DEPLOY_ASTRA=true",
-                "DEPLOY_LUNA=true", "VARSITY_LUNA_CAPACITY=2000"):
+                "VARSITY_ROLE_MODEL=gpt-6-luna",
+                "VARSITY_ROLE_CAPACITY=2000"):
         assert key in example.splitlines()
     assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
     assert ".env\n" in (root / ".gitignore").read_text()
@@ -634,44 +634,34 @@ def test_dotenv_example_and_loader_audit() -> None:
     assert "'VARSITY_TRANSPORT', 'http'" in param
 
 
-def test_deploy_passes_explicit_model_capacity_defaults() -> None:
+def test_deploy_resolves_registry_identity() -> None:
     deploy = _DEPLOY_SH.read_text()
-    args = re.search(
-        r"DEPLOY_ARGS\+=\(\s*--parameters(?P<values>[^)]*)\)",
-        deploy,
-        re.DOTALL,
-    )
-    assert args is not None
-    for parameter, env_var, capacity in (
-        ("solCapacity", "VARSITY_SOL_CAPACITY", 500),
-        ("astraCapacity", "VARSITY_ASTRA_CAPACITY", 500),
-        ("lunaCapacity", "VARSITY_LUNA_CAPACITY", 2000),
-    ):
-        assert f'"{parameter}=${{{env_var}:-{capacity}}}"' in args["values"]
+    assert "model_prices.json" in deploy
+    assert "not in model registry" in deploy
+    assert "VARSITY_ROLE_MODEL" in deploy
+    assert "VARSITY_ROLE_CAPACITY" in deploy
 
 
-def test_luna_deploy_values_from_dotenv(tmp_path: Path) -> None:
+def test_role_deploy_values_from_dotenv(tmp_path: Path) -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
-    assert "param deploySol = bool(readEnvironmentVariable('DEPLOY_SOL', 'true'))" in param
-    assert "param deployAstra = bool(readEnvironmentVariable('DEPLOY_ASTRA', 'true'))" in param
-    assert "param deployLuna = bool(readEnvironmentVariable('DEPLOY_LUNA', 'true'))" in param
-    assert "param lunaCapacity = int(readEnvironmentVariable('VARSITY_LUNA_CAPACITY', '2000'))" in param
-    (tmp_path / ".env").write_text("DEPLOY_LUNA=false\nVARSITY_LUNA_CAPACITY=321\n")
+    assert "param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')" in param
+    assert "param roleCapacity = int(readEnvironmentVariable('VARSITY_ROLE_CAPACITY', '2000'))" in param
+    (tmp_path / ".env").write_text("VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017\nVARSITY_ROLE_CAPACITY=20\n")
     env = dict(os.environ)
-    env.pop("DEPLOY_LUNA", None)
-    env.pop("VARSITY_LUNA_CAPACITY", None)
+    env.pop("VARSITY_ROLE_MODEL", None)
+    env.pop("VARSITY_ROLE_CAPACITY", None)
     result = subprocess.run(
         [
             "bash", "-c",
             'set -euo pipefail\nREPO_ROOT="$1"\n'
             + _extract_function(_DEPLOY_SH.read_text(), "load_dotenv")
-            + "load_dotenv\nprintenv DEPLOY_LUNA VARSITY_LUNA_CAPACITY\n",
+            + "load_dotenv\nprintenv VARSITY_ROLE_MODEL VARSITY_ROLE_CAPACITY\n",
             "test", str(tmp_path),
         ],
         env=env, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-2:] == ["false", "321"]
+    assert result.stdout.splitlines()[-2:] == ["deepseek-v4.1-flash-1017", "20"]
 
 
 def test_operator_foundry_review_grant() -> None:

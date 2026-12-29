@@ -39,6 +39,19 @@ class PriceTier(BaseModel):
 
 
 class DeploymentPrices(BaseModel):
+    """One registry entry: identity + endpoint + price tiers.
+
+    The registry (model_prices.json) is the catalog of approved
+    models; selection lives in .env (VARSITY_ROLE_MODEL), never
+    here. format/model/version feed deployment creation at deploy;
+    endpoint picks Responses vs Chat Completions wiring in code.
+    """
+
+    format: str = "OpenAI"
+    model: str = ""
+    version: str = ""
+    endpoint: str = "responses"
+    tiered: bool = False
     tiers: list[PriceTier] = Field(min_length=1)
 
     @model_validator(mode="after")

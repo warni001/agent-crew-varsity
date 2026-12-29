@@ -1,6 +1,11 @@
 {
   "deployments": {
     "gpt-6.2-sol": {
+      "format": "OpenAI",
+      "model": "gpt-6.2-sol",
+      "version": "2026-11-17",
+      "endpoint": "responses",
+      "tiered": true,
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -19,6 +24,11 @@
       ]
     },
     "gpt-6.3-astra": {
+      "format": "OpenAI",
+      "model": "gpt-6.3-astra",
+      "version": "2026-12-11",
+      "endpoint": "responses",
+      "tiered": true,
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -37,6 +47,11 @@
       ]
     },
     "gpt-6-luna": {
+      "format": "OpenAI",
+      "model": "gpt-6-luna",
+      "version": "2026-09-22",
+      "endpoint": "responses",
+      "tiered": true,
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -55,6 +70,11 @@
       ]
     },
     "deepseek-v4.1-flash-1017": {
+      "format": "DeepSeek",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "version": "2026-10-17",
+      "endpoint": "chat",
+      "tiered": false,
       "tiers": [
         {
           "min_input_tokens": 0,

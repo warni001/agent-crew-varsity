@@ -112,14 +112,6 @@ param reconcileCron string = '*/30 * * * *'
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
-@description('Set false to skip the gpt-6.2-sol deployment only. deployModels still gates all models.')
-param deploySol bool = true
-
-@description('Set false to skip the gpt-6.3-astra deployment only. deployModels still gates all models.')
-param deployAstra bool = true
-
-@description('Set false to skip the gpt-6-luna deployment only. The task builder and reviewer still target Luna.')
-param deployLuna bool = true
 
 @description('Trajectory judge switch wired to VARSITY_JUDGE; off by default (owner D3, Dec 27, 2026), on only for A/B re-earn.')
 @allowed(['on', 'off'])
@@ -134,14 +126,21 @@ param judgeModel string = 'gpt-6.3-astra'
 @description('Reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job.')
 param judgeReasoningEffort string = 'medium'
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6.2-sol. Owner number: 500, matching agent-crew live value (John, Dec 13).')
-param solCapacity int = 500
+@description('Registry identity for the role deployment, resolved by deploy.sh from model_prices.json by VARSITY_ROLE_MODEL. Defaults match the default roleModel.')
+param roleModelFormat string = 'OpenAI'
+param roleModelName string = 'gpt-6-luna'
+param roleModelVersion string = '2026-09-22'
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6.3-astra. Owner number: 500 (John, Dec 13).')
-param astraCapacity int = 500
+@description('GlobalStandard capacity claim for the role deployment (owner number, VARSITY_ROLE_CAPACITY in .env). Default 2000 = Luna approved Dec 26, 2026. Allocation is Azure quota; capacity is the claim against it.')
+param roleCapacity int = 2000
 
-@description('GlobalStandard capacity (thousands of TPM) for gpt-6-luna. Owner number: 2000 (approved Dec 26, 2026).')
-param lunaCapacity int = 2000
+@description('Registry identity for the judge deployment, resolved by deploy.sh from the registry by judgeModel.')
+param judgeModelFormat string = 'OpenAI'
+param judgeModelName string = 'gpt-6.3-astra'
+param judgeModelVersion string = '2026-12-11'
+
+@description('GlobalStandard capacity claim for the judge deployment (owner number). Default 500 (John, Dec 13).')
+param judgeCapacity int = 500
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''
@@ -409,20 +408,22 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-0
   properties: {}
 }
 
-// gpt-6.2-sol, GlobalStandard, version 2026-11-17 (mirrors the
-// agent-crew template, verified in the westus3 catalog Dec 2026).
-resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deploySol) {
+// Role + judge deployments, GlobalStandard, identity from the
+// model registry via deploy.sh params. Serialized: the Cognitive
+// Services RP takes one write at a time per account and parallel
+// PUTs race into RequestConflict.
+resource roleDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
   parent: foundry
-  name: 'gpt-6.2-sol'
+  name: roleModel
   sku: {
     name: 'GlobalStandard'
-    capacity: solCapacity
+    capacity: roleCapacity
   }
   properties: {
     model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-sol'
-      version: '2026-11-17'
+      format: roleModelFormat
+      name: roleModelName
+      version: roleModelVersion
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
@@ -431,53 +432,23 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
   ]
 }
 
-// gpt-6.3-astra, GlobalStandard, version 2026-12-11 (westus3 catalog verified Dec 16, 2026; same price as 6.2 per owner). Chained
-// after Sol, not parallel: the Cognitive Services RP takes one
-// write at a time per account and parallel PUTs race into
-// RequestConflict (the failure deploy.sh tolerates as a safety
-// net). Note the chain means deploySol=false + deployAstra=true
-// still orders Astra after the (skipped) Sol deployment.
-resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployAstra) {
+resource judgeDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && judgeModel != roleModel) {
   parent: foundry
-  name: 'gpt-6.3-astra'
+  name: judgeModel
   sku: {
     name: 'GlobalStandard'
-    capacity: astraCapacity
+    capacity: judgeCapacity
   }
   properties: {
     model: {
-      format: 'OpenAI'
-      name: 'gpt-6.3-astra'
-      version: '2026-12-11'
+      format: judgeModelFormat
+      name: judgeModelName
+      version: judgeModelVersion
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
   dependsOn: [
-    solDeployment
-  ]
-}
-
-// gpt-6-luna, GlobalStandard (westus3 catalog verified Dec 16, 2026).
-// Serialize after Astra. ARM drops dependencies on skipped deployments,
-// so also wait for Sol and the project if a predecessor is disabled.
-resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployLuna) {
-  parent: foundry
-  name: 'gpt-6-luna'
-  sku: {
-    name: 'GlobalStandard'
-    capacity: lunaCapacity
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6-luna'
-      version: '2026-09-22'
-    }
-    versionUpgradeOption: 'OnceCurrentVersionExpired'
-  }
-  dependsOn: [
-    astraDeployment
-    solDeployment
+    roleDeployment
     foundryProject
   ]
 }
@@ -817,7 +788,7 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
     }
   }
   dependsOn: [
-    lunaDeployment
+    roleDeployment
   ]
 }
 
@@ -1161,7 +1132,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
     }
   }
   dependsOn: [
-    lunaDeployment
+    roleDeployment
   ]
 }
 
@@ -1516,9 +1487,8 @@ output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint
-output solDeploymentName string = deployModels && deploySol ? 'gpt-6.2-sol' : ''
-output astraDeploymentName string = deployModels && deployAstra ? 'gpt-6.3-astra' : ''
-output lunaDeploymentName string = deployModels && deployLuna ? 'gpt-6-luna' : ''
+output roleDeploymentName string = deployModels ? roleModel : ''
+output judgeDeploymentName string = deployModels ? judgeModel : ''
 output githubAppPemSecretName string = githubAppPemSecretName
 output receiverIdentityName string = receiverIdentity.name
 output taskIdentityName string = taskIdentity.name

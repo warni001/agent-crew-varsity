@@ -94,13 +94,13 @@
 # Configuration: .env (allowlisted non-secrets, parsed) < shell env;
 # defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
-#   DEPLOY_SOL/DEPLOY_ASTRA/DEPLOY_LUNA (false skips that model's
-#   provisioning, not routing),
+#   VARSITY_ROLE_MODEL + VARSITY_ROLE_CAPACITY (crew model
+#   selection + capacity claim; registry entry required),
 #   DEPLOY_RUST_SANDBOX (true = Rust sandbox app;
 #   RUST_SANDBOX_IMAGE optional digest-pinned override,
 #   auto-fetched like the other images when unset),
-#   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_SOL_CAPACITY,
-#   VARSITY_ASTRA_CAPACITY, VARSITY_LUNA_CAPACITY, VARSITY_DAILY_CAP_GB,
+#   VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE, VARSITY_JUDGE_MODEL,
+#   VARSITY_JUDGE_CAPACITY, VARSITY_DAILY_CAP_GB,
 #   VARSITY_GITHUB_APP_ID, VARSITY_GITHUB_INSTALLATION_ID,
 #   VARSITY_GITHUB_APP_PEM_FILE, VARSITY_BUDGET_USD,
 #   VARSITY_CUTOFF_AT, DEPLOY_SP_NAME,
@@ -154,7 +154,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_SOL|DEPLOY_ASTRA|DEPLOY_LUNA|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_SOL_CAPACITY|VARSITY_ASTRA_CAPACITY|VARSITY_LUNA_CAPACITY|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -179,7 +179,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in DEPLOY_SOL DEPLOY_ASTRA DEPLOY_LUNA DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_SOL_CAPACITY VARSITY_ASTRA_CAPACITY VARSITY_LUNA_CAPACITY VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_SESSION_PUBLIC_KEY; do
+for _var in DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -419,12 +419,12 @@ fi
 # render as None), so the query pulls name.value out explicitly.
 echo "Quota pre-check (warn-only)..."
 OUT="$(az cognitiveservices usage list --location "$LOCATION" \
-  --query "[?contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6.3-astra') || contains(name.value, 'gpt-6-luna')].{model:name.value, used:currentValue, limit:limit}" \
+  --query "[?contains(name.value, '${VARSITY_ROLE_MODEL:-gpt-6-luna}') || contains(name.value, '${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}')].{model:name.value, used:currentValue, limit:limit}" \
   -o table 2>/dev/null || true)"
 if [ -n "$OUT" ]; then
   echo "$OUT"
 else
-  echo "  (no quota listed for gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna in $LOCATION — check the portal; DEPLOY_MODELS=false lands infra without models)"
+  echo "  (no quota listed for ${VARSITY_ROLE_MODEL:-gpt-6-luna} / ${VARSITY_JUDGE_MODEL:-gpt-6.3-astra} in $LOCATION — allocation may be 0; quota requests are portal/form only, DEPLOY_MODELS=false lands infra without models)"
 fi
 
 # vault_secret_exists <vault> <secret>: 0 exists, 1 definitively
@@ -639,10 +639,25 @@ echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
 # Explicit model capacities (thousands of TPM) keep portal-only
 # changes from becoming the configuration on a later deploy.
-DEPLOY_ARGS+=(--parameters \
-  "solCapacity=${VARSITY_SOL_CAPACITY:-500}" \
-  "astraCapacity=${VARSITY_ASTRA_CAPACITY:-500}" \
-  "lunaCapacity=${VARSITY_LUNA_CAPACITY:-2000}")
+# Resolve role/judge registry identity (format/model/version) from
+# model_prices.json by selected deployment name; unknown name fails
+# loud before any Azure write. Capacity claims come from .env
+# (VARSITY_ROLE_CAPACITY / VARSITY_JUDGE_CAPACITY via bicepparam).
+REGISTRY_PARAMS="$(python3 - "$REPO_ROOT/varsity/model_prices.json" "${VARSITY_ROLE_MODEL:-gpt-6-luna}" "${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}" <<'PYEOF'
+import json, sys
+reg = json.load(open(sys.argv[1]))["deployments"]
+out = []
+for prefix, name in (("role", sys.argv[2]), ("judge", sys.argv[3])):
+    e = reg.get(name)
+    if e is None:
+        sys.exit(f"error: {name!r} not in model registry; add a registry entry first")
+    out += [f"{prefix}ModelFormat={e['format']}", f"{prefix}ModelName={e['model']}",
+            f"{prefix}ModelVersion={e['version']}"]
+print("\n".join(out))
+PYEOF
+)" || exit 1
+echo "Role model: ${VARSITY_ROLE_MODEL:-gpt-6-luna} (capacity ${VARSITY_ROLE_CAPACITY:-2000}); judge: ${VARSITY_JUDGE_MODEL:-gpt-6.3-astra} (capacity ${VARSITY_JUDGE_CAPACITY:-500})"
+while IFS= read -r _param; do DEPLOY_ARGS+=(--parameters "$_param"); done <<< "$REGISTRY_PARAMS"
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."

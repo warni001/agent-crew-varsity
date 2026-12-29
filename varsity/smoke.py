@@ -36,7 +36,7 @@ SMOKE_COUNTER_KEY = "smoke|probe|deploy|total"
 async def _model_call(env: Mapping[str, str]) -> str:
     """One small call on the planner deployment via role wiring."""
     from pydantic_ai import Agent
-    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+    from pydantic_ai.settings import ModelSettings
 
     from varsity.agents import AgentConfig, _azure_models
     from varsity.models import Role
@@ -46,7 +46,7 @@ async def _model_call(env: Mapping[str, str]) -> str:
     agent: Agent[None, str] = Agent(
         model,
         output_type=str,
-        model_settings=OpenAIResponsesModelSettings(max_retries=0),
+        model_settings=ModelSettings(max_retries=0),
     )
     result = await agent.run("Reply with the single word OK.")
     return result.output

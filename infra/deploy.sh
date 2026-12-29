@@ -654,6 +654,7 @@ for prefix, name in (("role", sys.argv[2]), ("judge", sys.argv[3])):
     out += [f"{prefix}ModelFormat={e['format']}", f"{prefix}ModelName={e['model']}",
             f"{prefix}ModelVersion={e['version']}"]
 print("\n".join(out))
+print(f"capacity units: role={reg[sys.argv[2]].get('capacity_unit','?')} judge={reg[sys.argv[3]].get('capacity_unit','?')}", file=sys.stderr)
 PYEOF
 )" || exit 1
 echo "Role model: ${VARSITY_ROLE_MODEL:-gpt-6-luna} (capacity ${VARSITY_ROLE_CAPACITY:-2000}); judge: ${VARSITY_JUDGE_MODEL:-gpt-6.3-astra} (capacity ${VARSITY_JUDGE_CAPACITY:-500})"

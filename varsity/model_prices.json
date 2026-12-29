@@ -6,6 +6,7 @@
       "version": "2026-11-17",
       "endpoint": "responses",
       "tiered": true,
+      "capacity_unit": "tpm-thousands",
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -29,6 +30,7 @@
       "version": "2026-12-11",
       "endpoint": "responses",
       "tiered": true,
+      "capacity_unit": "tpm-thousands",
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -52,6 +54,7 @@
       "version": "2026-09-22",
       "endpoint": "responses",
       "tiered": true,
+      "capacity_unit": "tpm-thousands",
       "tiers": [
         {
           "min_input_tokens": 0,
@@ -75,6 +78,7 @@
       "version": "2026-10-17",
       "endpoint": "chat",
       "tiered": false,
+      "capacity_unit": "rpm",
       "tiers": [
         {
           "min_input_tokens": 0,

@@ -52,6 +52,7 @@ class DeploymentPrices(BaseModel):
     version: str = ""
     endpoint: str = "responses"
     tiered: bool = False
+    capacity_unit: str = "tpm-thousands"
     tiers: list[PriceTier] = Field(min_length=1)
 
     @model_validator(mode="after")

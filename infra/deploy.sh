@@ -154,7 +154,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|DEPLOY_RUST_SANDBOX|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL|VARSITY_PLANNER_MODEL|VARSITY_BUILDER_MODEL|VARSITY_REVIEWER_MODEL|VARSITY_AUDITOR_MODEL|VARSITY_PLANNER_CAPACITY|VARSITY_BUILDER_CAPACITY|VARSITY_REVIEWER_CAPACITY|VARSITY_AUDITOR_CAPACITY) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -179,7 +179,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_SESSION_PUBLIC_KEY; do
+for _var in DEPLOY_RUST_SANDBOX RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_PLANNER_MODEL VARSITY_BUILDER_MODEL VARSITY_REVIEWER_MODEL VARSITY_AUDITOR_MODEL VARSITY_PLANNER_CAPACITY VARSITY_BUILDER_CAPACITY VARSITY_REVIEWER_CAPACITY VARSITY_AUDITOR_CAPACITY VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -639,26 +639,34 @@ echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
 # Explicit model capacities (thousands of TPM) keep portal-only
 # changes from becoming the configuration on a later deploy.
-# Resolve role/judge registry identity (format/model/version) from
-# model_prices.json by selected deployment name; unknown name fails
-# loud before any Azure write. Capacity claims come from .env
-# (VARSITY_ROLE_CAPACITY / VARSITY_JUDGE_CAPACITY via bicepparam).
-REGISTRY_PARAMS="$(python3 - "$REPO_ROOT/varsity/model_prices.json" "${VARSITY_ROLE_MODEL:-gpt-6-luna}" "${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}" <<'PYEOF'
-import json, sys
+# Resolve selected models (per-role overrides fall back to
+# VARSITY_ROLE_MODEL) against the registry; build the distinct
+# deployments array with capacity claims from .env. Unknown name
+# fails loud before any Azure write.
+ROLE_MODEL="${VARSITY_ROLE_MODEL:-gpt-6-luna}"
+MODEL_DEPLOYMENTS="$(python3 - "$REPO_ROOT/varsity/model_prices.json" <<'PYEOF'
+import json, os, sys
 reg = json.load(open(sys.argv[1]))["deployments"]
-out = []
-for prefix, name in (("role", sys.argv[2]), ("judge", sys.argv[3])):
-    e = reg.get(name)
-    if e is None:
-        sys.exit(f"error: {name!r} not in model registry; add a registry entry first")
-    out += [f"{prefix}ModelFormat={e['format']}", f"{prefix}ModelName={e['model']}",
-            f"{prefix}ModelVersion={e['version']}"]
-print("\n".join(out))
-print(f"capacity units: role={reg[sys.argv[2]].get('capacity_unit','?')} judge={reg[sys.argv[3]].get('capacity_unit','?')}", file=sys.stderr)
+role = os.environ.get("VARSITY_ROLE_MODEL") or "gpt-6-luna"
+selections = {}
+for r in ("PLANNER", "BUILDER", "REVIEWER", "AUDITOR"):
+    selections[r.lower()] = os.environ.get(f"VARSITY_{r}_MODEL") or role
+selections["judge"] = os.environ.get("VARSITY_JUDGE_MODEL") or "gpt-6.3-astra"
+caps = {}
+for r, name in selections.items():
+    if name not in reg:
+        sys.exit(f"error: {name!r} ({r}) not in model registry; add a registry entry first")
+    cap = int(os.environ.get(f"VARSITY_{r.upper()}_CAPACITY")
+              or os.environ.get("VARSITY_ROLE_CAPACITY")
+              or (500 if r == "judge" else 2000))
+    caps[name] = max(caps.get(name, 0), cap)
+    print(f"{r}: {name} capacity {cap} {reg[name].get('capacity_unit','?')}", file=sys.stderr)
+print(json.dumps([{"name": n, "format": reg[n]["format"], "model": reg[n]["model"],
+                   "version": reg[n]["version"], "capacity": c}
+                  for n, c in caps.items()]))
 PYEOF
 )" || exit 1
-echo "Role model: ${VARSITY_ROLE_MODEL:-gpt-6-luna} (capacity ${VARSITY_ROLE_CAPACITY:-2000}); judge: ${VARSITY_JUDGE_MODEL:-gpt-6.3-astra} (capacity ${VARSITY_JUDGE_CAPACITY:-500})"
-while IFS= read -r _param; do DEPLOY_ARGS+=(--parameters "$_param"); done <<< "$REGISTRY_PARAMS"
+DEPLOY_ARGS+=(--parameters "modelDeployments=$MODEL_DEPLOYMENTS")
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
   echo "DEPLOY_MODELS=false: deploying infrastructure without model deployments."

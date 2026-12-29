@@ -201,36 +201,16 @@ async def test_table_and_blob_clients_disable_sdk_retries(
     assert blob_client._config.retry_policy.total_retries == 0
 
 
-@pytest.mark.parametrize(
-    ("resource", "capacity_param", "capacity"),
-    [
-        ("roleDeployment", "roleCapacity", 2000),
-        ("judgeDeployment", "judgeCapacity", 500),
-    ],
-)
-def test_model_deployment_capacities_are_explicit(
-    resource: str, capacity_param: str, capacity: int
-) -> None:
+def test_model_deployments_are_registry_driven() -> None:
     bicep = _BICEP.read_text()
-    assert re.search(
-        rf"^param {capacity_param} int = {capacity}$", bicep, re.MULTILINE
-    )
-    block = bicep.split(f"resource {resource} ", 1)[1].split("\n}", 1)[0]
-    assert re.search(
-        rf"sku: \{{\s+name: 'GlobalStandard'\s+capacity: {capacity_param}\s+\}}",
-        block,
-    )
-
-
-def test_judge_deployment_is_serialized_after_role() -> None:
-    bicep = _BICEP.read_text()
-    block = bicep.split("resource judgeDeployment ", 1)[1].split("\n}", 1)[0]
-    assert "'Microsoft.CognitiveServices/accounts/deployments@" in block
-    assert "if (deployModels && judgeModel != roleModel)" in block
-    assert "\n  parent: foundry\n  name: judgeModel\n" in block
-    depends_on = re.search(r"dependsOn: \[([^\]]+)\]", block)
-    assert depends_on is not None
-    assert set(depends_on[1].split()) >= {"roleDeployment", "foundryProject"}
+    assert "param modelDeployments array" in bicep
+    assert "capacity: 2000" in bicep  # Luna default claim
+    assert "capacity: 500" in bicep  # Astra judge default claim
+    block = bicep.split("resource modelDeployment ", 1)[1].split("\n}", 1)[0]
+    assert "@batchSize(1)" in bicep
+    assert "for d in modelDeployments" in block
+    assert "capacity: d.capacity" in block
+    assert "format: d.format" in block
 
 
 @pytest.mark.parametrize("task", ["taskApp", "taskJob"])
@@ -241,7 +221,7 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     block = bicep.split(f"resource {task} ", 1)[1].split("\n}", 1)[0]
     depends_on = re.search(r"^  dependsOn: \[([^\]]+)\]", block, re.MULTILINE)
     assert depends_on is not None
-    assert "roleDeployment" in depends_on[1].split()
+    assert "modelDeployment" in depends_on[1].split()
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
     shared_env = bicep.split("var sharedEnvBase = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env

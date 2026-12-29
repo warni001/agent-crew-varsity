@@ -645,7 +645,7 @@ def test_deploy_resolves_registry_identity() -> None:
 def test_role_deploy_values_from_dotenv(tmp_path: Path) -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')" in param
-    assert "param roleCapacity = int(readEnvironmentVariable('VARSITY_ROLE_CAPACITY', '2000'))" in param
+    assert "param plannerModel = readEnvironmentVariable('VARSITY_PLANNER_MODEL', '')" in param
     (tmp_path / ".env").write_text("VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017\nVARSITY_ROLE_CAPACITY=20\n")
     env = dict(os.environ)
     env.pop("VARSITY_ROLE_MODEL", None)

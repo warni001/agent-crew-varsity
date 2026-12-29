@@ -656,11 +656,13 @@ caps = {}
 for r, name in selections.items():
     if name not in reg:
         sys.exit(f"error: {name!r} ({r}) not in model registry; add a registry entry first")
-    if r == "judge":
-        cap = int(os.environ.get("VARSITY_JUDGE_CAPACITY") or 500)
-    else:
-        cap = int(os.environ.get(f"VARSITY_{r.upper()}_CAPACITY")
-                  or os.environ.get("VARSITY_ROLE_CAPACITY") or 2000)
+    raw = (os.environ.get("VARSITY_JUDGE_CAPACITY") if r == "judge"
+           else os.environ.get(f"VARSITY_{r.upper()}_CAPACITY")
+           or os.environ.get("VARSITY_ROLE_CAPACITY"))
+    if not raw:
+        var = "VARSITY_JUDGE_CAPACITY" if r == "judge" else "VARSITY_ROLE_CAPACITY"
+        sys.exit(f"error: {var} not set; capacity is an owner number, no default")
+    cap = int(raw)
     caps[name] = max(caps.get(name, 0), cap)
     print(f"{r}: {name} capacity {cap} {reg[name].get('capacity_unit','?')}", file=sys.stderr)
 print(json.dumps([{"name": n, "format": reg[n]["format"], "model": reg[n]["model"],

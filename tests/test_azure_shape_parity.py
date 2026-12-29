@@ -204,8 +204,7 @@ async def test_table_and_blob_clients_disable_sdk_retries(
 def test_model_deployments_are_registry_driven() -> None:
     bicep = _BICEP.read_text()
     assert "param modelDeployments array" in bicep
-    assert "capacity: 2000" in bicep  # Luna default claim
-    assert "capacity: 500" in bicep  # Astra judge default claim
+    assert "param modelDeployments array = []" in bicep  # no capacity defaults in code
     block = bicep.split("resource modelDeployment ", 1)[1].split("\n}", 1)[0]
     assert "@batchSize(1)" in bicep
     assert "for d in modelDeployments" in block

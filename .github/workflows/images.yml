@@ -182,6 +182,7 @@ jobs:
                  "VARSITY_TASK_JOB_NAME": "t", "VARSITY_SANDBOX_JOB_NAME": "s",
                  "VARSITY_AZURE_SUBSCRIPTION_ID": "sub",
                  "VARSITY_AZURE_RESOURCE_GROUP": "rg", "AZURE_CLIENT_ID": "cid",
+                 "VARSITY_TASK_CAP_USD": "3",
                  "VARSITY_RECEIVER_PORT": "18080"}
           proc = subprocess.Popen([sys.executable, "-m", "varsity.receiver"], env=env)
           try:

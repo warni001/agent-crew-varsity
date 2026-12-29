@@ -53,7 +53,6 @@ from varsity.gate import (
     SpendGate,
 )
 from varsity.github import Issue
-from varsity.isolation import SandboxSpec, validate_sandbox_spec
 from varsity.models import RepoConfig, TaskOutcome, TaskStatus
 from varsity.settlement import SettlementService
 
@@ -885,14 +884,12 @@ class ArmJobClient:
         subscription_id: str,
         resource_group: str,
         task_job_name: str,
-        sandbox_job_name: str,
         token_provider: Callable[[], str] | None = None,
         transport: ArmTransport | None = None,
     ) -> None:
         self._subscription_id = subscription_id
         self._resource_group = resource_group
         self._task_job_name = task_job_name
-        self._sandbox_job_name = sandbox_job_name
         self._token_provider = token_provider or _default_arm_token
         self._transport = transport or _urllib_arm_transport
 
@@ -949,23 +946,6 @@ class ArmJobClient:
         container["env"] = list(env.values())
         return await self._start(self._task_job_name, {"containers": [container]})
 
-    async def start_sandbox(self, spec: SandboxSpec) -> str:
-        """Start the sandbox job from a validated spec, nothing else."""
-        validate_sandbox_spec(spec)
-        container = {
-            "name": "sandbox",
-            "image": spec.image,
-            "command": list(spec.command),
-            "env": [
-                {"name": name, "value": value} for name, value in spec.env.items()
-            ],
-            # 2 vCPU / 4 GiB (owner, Dec 16): strict mypy peaks
-            # ~1.25 GiB RSS measured; 1 GiB OOM-killed it. ACA
-            # ties 2 GiB per vCPU. Sync: infra/main.bicep sandbox.
-            "resources": {"cpu": 2, "memory": "4Gi"},
-        }
-        return await self._start(self._sandbox_job_name, {"containers": [container]})
-
     async def _start(self, job_name: str, template: Mapping[str, Any]) -> str:
         body = await self._request(
             "POST", self._job_url(job_name, "/start"), template
@@ -1012,10 +992,6 @@ class Reconciler:
     logged and the later stages still run, so a poisoned settlement
     cannot block admission starts.
 
-    shortcut: mailbox blobs orphaned by a hard task death are not
-    swept here (the pipeline deletes its mailbox on every finally
-    path; SAS expiry bounds access to orphans); upgrade to a
-    prefix sweep if orphan storage ever matters.
     """
 
     def __init__(
@@ -1071,9 +1047,6 @@ class AdmissionContext:
     The pipeline itself is constructed by task main (entrypoints)
     and injected into run_admission as a runner taking the journaled
     AdmissionRecord and returning varsity.models.TaskOutcome.
-    ``sandbox_executions`` is filled by task main's ARM starter
-    wrapper so cleanup can stop every sandbox this execution
-    started; the pipeline registers nothing.
     """
 
     admission: AdmissionRecord
@@ -1086,7 +1059,6 @@ class AdmissionContext:
     # without it, cancellation relies on the pipeline fence checks
     # before each stage and any external execution stop.
     fence: KillFence | None = None
-    sandbox_executions: list[str] = field(default_factory=list)
     # Ledger rollup for this admission (issue #94): cancelled and
     # stalled outcomes report the recorded subtotal under
     # cost_unknown instead of hiding known spend. Wired from the
@@ -1240,7 +1212,6 @@ async def run_admission(
     *,
     start_attempt: str,
     execution_id: str | None,
-    sandbox_job_name: str | None = None,
     now: Callable[[], datetime] | None = None,
     on_claim: Callable[[str], None] | None = None,
     cancel_poll_seconds: float = _CANCELLATION_POLL_SECONDS,
@@ -1284,7 +1255,7 @@ async def run_admission(
                     dispatch_reconciliation, admission.admission_id
                 )
         finally:
-            await _cleanup(context, sandbox_job_name)
+            await _cleanup(context)
         return TaskRunResult(
             code=0 if result.settled else 1,
             disposition="settled" if result.settled else "settlement_pending",
@@ -1443,27 +1414,14 @@ async def run_admission(
             disposition = "settled" if result.settled else "settlement_pending"
         code = 0 if result.settled else 1
     finally:
-        await _cleanup(context, sandbox_job_name)
+        await _cleanup(context)
     return TaskRunResult(
         code=code, disposition=disposition, admission_id=admission.admission_id
     )
 
 
-async def _cleanup(
-    context: AdmissionContext,
-    sandbox_job_name: str | None,
-) -> None:
+async def _cleanup(context: AdmissionContext) -> None:
     """Finally-block cleanup; token revoke last, expiry is the bound."""
-    if context.arm is not None and sandbox_job_name:
-        for execution_id in context.sandbox_executions:
-            try:
-                await context.arm.stop_execution(sandbox_job_name, execution_id)
-            except Exception:
-                _LOG.exception(
-                    "could not stop sandbox %s for %s",
-                    execution_id,
-                    context.admission_id,
-                )
     revoke = getattr(context.github, "revoke_token", None)
     if revoke is not None:
         try:

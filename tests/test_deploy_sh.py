@@ -620,7 +620,7 @@ def test_github_app_id_defaults_not_wiped_by_unexported_env() -> None:
 def test_dotenv_example_and_loader_audit() -> None:
     root = _DEPLOY_SH.parent.parent
     example = (root / ".env.example").read_text()
-    for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
+    for key in ("VARSITY_TASK_TRANSPORT=queue",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
                 "VARSITY_ROLE_MODEL=gpt-6-luna",
                 "VARSITY_ROLE_CAPACITY=2000"):
@@ -631,7 +631,6 @@ def test_dotenv_example_and_loader_audit() -> None:
     assert "load_dotenv" in deploy and "not allowlisted" in deploy
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "'VARSITY_TASK_TRANSPORT', 'queue'" in param
-    assert "'VARSITY_TRANSPORT', 'http'" in param
 
 
 def test_deploy_resolves_registry_identity() -> None:

@@ -35,15 +35,7 @@ from varsity.models import (
 )
 from varsity.pipeline import Pipeline, PipelineConfig, run_task
 from varsity.prices import PriceTable
-from varsity.sandbox import (
-    BlobMailbox,
-    MailboxUrls,
-    RemoteSandboxBackend,
-    SandboxLaunch,
-    ShellAudit,
-    build_sandbox_spec,
-    launch_sandbox,
-)
+from varsity.sandbox import RemoteSandboxBackend, ShellAudit
 
 __all__ = [
     "run_task",
@@ -77,15 +69,10 @@ __all__ = [
     "CostReport",
     "InMemorySpendLedger",
     "PriceTable",
-    "BlobMailbox",
-    "MailboxUrls",
     "RemoteSandboxBackend",
     "Role",
     "ScopeExpansion",
-    "SandboxLaunch",
     "ShellAudit",
-    "build_sandbox_spec",
-    "launch_sandbox",
     "SpendEvent",
     "SpendGate",
     "SpendLedger",

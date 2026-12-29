@@ -275,12 +275,12 @@ app_env() { # app
 }
 app_env "$RECEIVER_APP" >"$tmp/env.json" \
   || fail preflight "cannot read $RECEIVER_APP"
-helper env VARSITY_TASK_TRANSPORT=queue VARSITY_TRANSPORT=http \
+helper env VARSITY_TASK_TRANSPORT=queue \
   <"$tmp/env.json" || fail preflight "$RECEIVER_APP transports (see above)"
 helper cutoff <"$tmp/env.json" || fail preflight "cutoff (see above)"
 app_env "$TASK_APP" >"$tmp/env.json" \
   || fail preflight "cannot read $TASK_APP"
-helper env VARSITY_TASK_TRANSPORT=queue VARSITY_TRANSPORT=http \
+helper env VARSITY_TASK_TRANSPORT=queue \
   <"$tmp/env.json" || fail preflight "$TASK_APP transports (see above)"
 for app in "$TASK_APP" "$SANDBOX_APP"; do
   "$AZ" containerapp show -g "$RG" -n "$app" \

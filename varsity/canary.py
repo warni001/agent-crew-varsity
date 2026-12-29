@@ -1,8 +1,8 @@
 """Live canary: sandbox edit + credentialed ship, no model spend.
 
 Proves the two paths a crew run exercises that container probes and
-CI cannot: (1) an edit round-trip through the DEPLOYED sandbox job
-(ARM start override, mailbox SAS, worker RPC, export), and (2) the
+CI cannot: (1) an edit round-trip through the DEPLOYED sandbox app
+(signed session-create, HTTP RPC, export), and (2) the
 pipeline ship path with real GitHub App credentials (clone, commit,
 push, draft PR). Cleanup always: PR closed, branch deleted, sandbox
 stopped, workspace removed -- a canary that leaves litter trains

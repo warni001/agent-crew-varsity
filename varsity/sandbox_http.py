@@ -1,9 +1,10 @@
 """Sandbox FastAPI server + HTTP RPC transport (scale-to-zero app).
 
-Replaces blob mailbox for tool RPC: task POSTs signed session-create
-(Ed25519, private key task-only, public key sandbox config), then
-bearer-authenticated RPC. Shell run is start/poll so commands outlive
-240s ingress cap. Checkout archive still scoped SAS blob URL.
+Task POSTs signed session-create (Ed25519, private key task-only,
+public key sandbox config) carrying the checkout archive inline,
+then bearer-authenticated RPC. Shell run is start/poll so commands
+outlive 240s ingress cap. HTTP is the only sandbox transport;
+the legacy blob transport is deleted (issue #206).
 Sandbox holds no identity/secrets; public key is not a secret.
 """
 
@@ -59,8 +60,6 @@ from varsity.sandbox_rpc import (
 )
 from varsity.sandbox_worker import (
     SandboxWorker,
-    UrllibMailboxHttp,
-    _fetch_checkout,
     extract_tree_archive,
     git_config_has_credentials,
     is_archive_excluded_path,
@@ -125,7 +124,11 @@ class _Model(BaseModel):
 class SessionCreate(_Model):
     admission_id: str
     session_id: str
-    checkout_url: str
+    # Checkout archive inline (issue #206): base64 tar.gz, with its
+    # sha256 covered by the signature so the archive cannot be
+    # swapped under a valid signature.
+    checkout_archive_b64: str
+    checkout_sha256: str
     token_hash: str
     expires_at: float
     signature_b64: str
@@ -134,7 +137,7 @@ class SessionCreate(_Model):
         payload = {
             "admission_id": self.admission_id,
             "session_id": self.session_id,
-            "checkout_url": self.checkout_url,
+            "checkout_sha256": self.checkout_sha256,
             "token_hash": self.token_hash,
             "expires_at": self.expires_at,
         }
@@ -186,13 +189,12 @@ def _wipe(root: Path) -> None:
 
 
 def create_sandbox_app(
-    *, public_key_pem: str, root: Path | None = None, checkout_http: Any = None
+    *, public_key_pem: str, root: Path | None = None
 ) -> FastAPI:
     public = load_pem_public_key(public_key_pem.encode())
     if not isinstance(public, Ed25519PublicKey):
         raise ValueError("session public key must be Ed25519")
     workspace = root or Path(VIRTUAL_ROOT)
-    http = checkout_http or UrllibMailboxHttp()
     state: dict[str, _Session | None] = {"session": None}
     consumed: set[str] = set()
     lock = threading.Lock()
@@ -331,7 +333,12 @@ def create_sandbox_app(
             consumed.add(body.session_id)
             try:
                 _wipe(workspace)
-                extract_tree_archive(_fetch_checkout(http, body.checkout_url), workspace)
+                archive = base64.b64decode(body.checkout_archive_b64, validate=True)
+                if len(archive) > MAX_MESSAGE_BYTES * 3 // 4:
+                    raise ValueError("checkout archive exceeds size limit")
+                if hashlib.sha256(archive).hexdigest() != body.checkout_sha256:
+                    raise ValueError("checkout archive hash mismatch")
+                extract_tree_archive(archive, workspace)
                 for config in workspace.glob(".git/**/config"):
                     if config.is_file() and git_config_has_credentials(config.read_text()):
                         raise ValueError("checkout git config carries credentials")
@@ -570,14 +577,21 @@ class HttpSandboxTransport:
 
 
 async def create_http_session(
-    *, base_url: str, admission_id: str, checkout_url: str, private_key_pem: str,
-    client: Any = None,
+    *, base_url: str, admission_id: str, checkout_archive: bytes,
+    private_key_pem: str, client: Any = None,
 ) -> HttpSandboxTransport:
     import httpx
     session_id = uuid4().hex
     token = secrets.token_urlsafe(32)
+    if len(checkout_archive) > MAX_MESSAGE_BYTES * 3 // 4:
+        # shortcut: checkout archive rides one session-create POST,
+        # capped like export_tree; upgrade to chunked upload when a
+        # real checkout exceeds the cap.
+        raise WorkspaceUnavailableError("checkout archive exceeds size limit")
     create = sign_session(private_key_pem, SessionCreate(
-        admission_id=admission_id, session_id=session_id, checkout_url=checkout_url,
+        admission_id=admission_id, session_id=session_id,
+        checkout_archive_b64=base64.b64encode(checkout_archive).decode(),
+        checkout_sha256=hashlib.sha256(checkout_archive).hexdigest(),
         token_hash=hashlib.sha256(token.encode()).hexdigest(),
         expires_at=time.time() + SIGNATURE_EXPIRY_SECONDS, signature_b64=""))
     http = client or httpx.AsyncClient(timeout=180)
@@ -603,7 +617,7 @@ async def create_http_session(
 def main(environ: Mapping[str, str] | None = None) -> None:
     configure_logging()
     env = os.environ if environ is None else environ
-    builder_env(env)  # refuse secret-looking env, as mailbox worker
+    builder_env(env)  # refuse secret-looking env
     public = env.get("VARSITY_SESSION_PUBLIC_KEY", "")
     if not public.strip():
         raise SystemExit("missing VARSITY_SESSION_PUBLIC_KEY")

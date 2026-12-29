@@ -20,23 +20,11 @@ from varsity.fence import AzureTableFenceStore, FenceRecord, FenceState
 from varsity.models import Role
 from varsity.sandbox import RemoteSandboxBackend
 from pydantic_ai.workspaces import WorkspaceUnavailableError
-from varsity.sandbox_worker import UrllibMailboxHttp
 
 from test_control_store import FakeControlTable
 from test_kill_fence import FakeFenceTable
-from test_sandbox_backend import FakeBlob
 
 _BICEP = Path(__file__).parents[1] / "infra" / "main.bicep"
-
-
-def test_fake_blob_enforces_sdk_offset_validation() -> None:
-    # Attempt 3/4/5: download_blob(length=...) without offset raised
-    # ValueError on every ping; the fake accepted it.
-    blob = FakeBlob()
-    blob.data = b"hello"
-    with pytest.raises(ValueError, match="Offset value must not be None"):
-        blob.download_blob(length=3)
-    assert blob.download_blob(offset=0, length=3).readall() == b"hel"
 
 
 async def test_fence_update_replaces_cleared_fields() -> None:
@@ -100,25 +88,6 @@ async def test_journal_reads_legacy_single_payload_row() -> None:
     assert row.payload == {"n": 2}
 
 
-class _FakeOpener:
-    def __init__(self) -> None:
-        self.requests: list[Any] = []
-
-    def open(self, request: Any, timeout: float = 0) -> Any:
-        self.requests.append(request)
-        return io.BytesIO(b"data")
-
-
-def test_worker_http_pins_x_ms_version() -> None:
-    opener = _FakeOpener()
-    http = UrllibMailboxHttp(opener=opener)
-    assert http.get("https://acct.blob.core.windows.net/c/b?sig=x") == b"data"
-    http.put("https://acct.blob.core.windows.net/c/b?sig=x", b"data")
-    for request in opener.requests:
-        assert request.get_header("X-ms-version") == "2023-11-03"
-    assert opener.requests[1].get_header("X-ms-blob-type") == "BlockBlob"
-
-
 async def test_arm_execution_status_parses_properties_status() -> None:
     seen: list[tuple[str, str]] = []
 
@@ -130,7 +99,6 @@ async def test_arm_execution_status_parses_properties_status() -> None:
         subscription_id="sub",
         resource_group="rg",
         task_job_name="task",
-        sandbox_job_name="sandbox",
         token_provider=lambda: "token",
         transport=transport,
     )
@@ -144,7 +112,6 @@ async def test_arm_execution_status_missing_status_raises() -> None:
         subscription_id="sub",
         resource_group="rg",
         task_job_name="task",
-        sandbox_job_name="sandbox",
         token_provider=lambda: "token",
         transport=lambda method, url, body, headers: {"properties": {}},
     )
@@ -183,22 +150,20 @@ async def test_wait_ready_fails_fast_on_terminal_execution(
         await backend.wait_ready(timeout=300.0, status_checker=status)
 
 
-async def test_table_and_blob_clients_disable_sdk_retries(
+async def test_table_client_disables_sdk_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Agent-crew _IO / blob construction: retry_total=0, bounded
+    # Agent-crew _IO construction: retry_total=0, bounded
     # timeouts; SDK defaults retry for minutes inside one call.
     monkeypatch.setenv("IDENTITY_ENDPOINT", "http://localhost:42/msi/token")
     monkeypatch.setenv("IDENTITY_HEADER", "dummy")
-    from varsity.entrypoints import _blob_service_client, _table_client
+    from varsity.entrypoints import _table_client
 
     table_client = _table_client("https://dummy.table.core.windows.net/T")
     try:
         assert table_client._client._config.retry_policy.total_retries == 0
     finally:
         await table_client.close()
-    blob_client = _blob_service_client("https://dummy.blob.core.windows.net/")
-    assert blob_client._config.retry_policy.total_retries == 0
 
 
 def test_model_deployments_are_registry_driven() -> None:

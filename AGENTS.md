@@ -37,10 +37,10 @@ label alone, never its "substance" paraphrased.
 - Secrets only in Key Vault / proper secret storage. Never in chat,
   files, argv, or logs. Secret-touching commands run with `-o none`.
 - Builder isolation is proven necessary (docs/spike-3-builder-isolation.md):
-  builder tools run in the sandbox app over HTTP (default
-  transport), never in-process;
-  the sandbox job + blob mailbox are the rollback transport. No
-  GitHub or Azure authority is brokered into the sandbox.
+  builder tools run in the sandbox app over HTTP, the only
+  transport (legacy blob transport deleted, issue #206), never
+  in-process. No GitHub or Azure authority is brokered into the
+  sandbox.
 - Tooling never enforces spending; the dollar gate alone does.
   A no-result run wastes everything spent on it. Hang/resource
   safety bounds are not spend enforcement and must say so where

@@ -1,12 +1,10 @@
-"""Sandbox worker: serves the RPC inside the sandbox job.
+"""Sandbox worker: serves the RPC inside the sandbox app.
 
 This process is the builder's whole world. It holds no identity, no
 secrets, and no authority (docs/spike-3-builder-isolation.md): the
-only credentials it ever sees are single-blob, direction-scoped,
-short-TTL mailbox SAS URLs in its environment, which are
-builder-readable by construction -- their scope, not secrecy, is
-the protection. Shell commands run with an allowlisted env that
-excludes even those.
+checkout archive arrives inline in the signed session-create
+(varsity/sandbox_http.py), and shell commands run with an
+allowlisted env.
 
 File operations are workspace-scoped: virtual paths under
 ``/workspace`` map onto the checkout, escapes (``..``, absolute
@@ -15,7 +13,7 @@ paths elsewhere, symlinks out) are refused, and protected paths
 including when reached through an in-workspace symlink. Removing a
 symlink itself does not modify its protected target.
 The shell itself is unrestricted *inside the sandbox container* --
-that is the point of the separate job; the container is the
+that is the point of the separate app; the container is the
 boundary, not this code.
 """
 
@@ -68,12 +66,6 @@ from varsity.sandbox_rpc import (
     encode_response,
 )
 
-# Mailbox coordinates live in the worker env (exact-name allowlisted
-# in varsity/isolation.py) but never reach shell commands.
-MAILBOX_ENV_NAMES = frozenset(
-    {"VARSITY_MAILBOX_REQUEST_URL", "VARSITY_MAILBOX_RESPONSE_URL", "VARSITY_CHECKOUT_URL"}
-)
-
 _PROTECTED_NAMES = frozenset({".git", "secrets", ".secrets"})
 _SECRET_FILENAMES = frozenset(
     {".npmrc", ".netrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
@@ -90,11 +82,11 @@ class _Refused(Exception):
 
 
 def shell_env(source: Mapping[str, str]) -> dict[str, str]:
-    """Env for builder shell commands: allowlist minus mailbox URLs."""
+    """Env for builder shell commands: allowlist only."""
     return {
         name: value
         for name, value in source.items()
-        if name in SANDBOX_ENV_ALLOWLIST and name not in MAILBOX_ENV_NAMES
+        if name in SANDBOX_ENV_ALLOWLIST
     }
 
 
@@ -382,7 +374,7 @@ class SandboxWorker:
             raise NotADirectoryError(request.cwd)
         env = dict(self._env)
         for name, value in request.env.items():
-            if name not in SANDBOX_ENV_ALLOWLIST or name in MAILBOX_ENV_NAMES:
+            if name not in SANDBOX_ENV_ALLOWLIST:
                 raise _Refused("permission", f"env {name} is not allowed in the sandbox")
             env[name] = value
         started = time.monotonic()
@@ -612,9 +604,7 @@ def is_archive_excluded_path(path: str) -> bool:
 def remove_stray_env_files(root: Path) -> None:
     """Delete top-level ``.env*`` strays after checkout extraction.
 
-    Defense in depth behind the archive filter, shared by the
-    mailbox worker and the HTTP sandbox so the two cleanups cannot
-    diverge. ``.env.example`` is exempt (issue #75): it is the
+    Defense in depth behind the archive filter. ``.env.example`` is exempt (issue #75): it is the
     tracked non-secret template the archive deliberately carries,
     and deleting it here would diverge the sandbox tree from the
     candidate fingerprint exactly as excluding it did.
@@ -816,200 +806,3 @@ def extract_tree_archive(data: bytes, dest: Path) -> None:
                         f"archive member escapes destination: {member.name!r}"
                     )
         tar.extractall(root, filter="data")
-
-
-# -- mailbox serving ----------------------------------------------------
-
-
-class MailboxHttp(Protocol):
-    """The worker's slice of blob REST over SAS URLs (stdlib in prod)."""
-
-    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
-        """Blob contents, or None when it does not exist yet."""
-        ...
-
-    def put(self, url: str, data: bytes) -> None:
-        """Overwrite the blob."""
-        ...
-
-
-class UrllibMailboxHttp:
-    """Blob REST over SAS URLs, agent-crew worker shape
-    (crew/sandbox_worker.py:223): x-ms-version pinned on every
-    request, no environment proxies (httpx trust_env=False there;
-    an empty ProxyHandler here) so a stray *_PROXY in the sandbox
-    env cannot route SAS traffic elsewhere."""
-
-    def __init__(self, opener: Any = None) -> None:
-        self._opener = opener or urllib.request.build_opener(
-            urllib.request.ProxyHandler({})
-        )
-
-    def get(self, url: str, *, max_bytes: int | None = None) -> bytes | None:
-        request = urllib.request.Request(
-            url, headers={"x-ms-version": "2023-11-03"}
-        )
-        try:
-            with self._opener.open(request, timeout=10) as response:
-                data: bytes = response.read(
-                    -1 if max_bytes is None else max_bytes + 1
-                )
-                return data
-        except urllib.error.HTTPError as exc:
-            if exc.code in (404, 409):
-                return None
-            raise
-
-    def put(self, url: str, data: bytes) -> None:
-        request = urllib.request.Request(
-            url,
-            data=data,
-            method="PUT",
-            headers={
-                "x-ms-blob-type": "BlockBlob",
-                "x-ms-version": "2023-11-03",
-            },
-        )
-        with self._opener.open(request, timeout=30):
-            pass
-
-
-class MailboxServer:
-    """Polls the request blob; answers each new request id once."""
-
-    def __init__(
-        self,
-        worker: SandboxWorker,
-        http: MailboxHttp,
-        request_url: str,
-        response_url: str,
-    ) -> None:
-        self._worker = worker
-        self._http = http
-        self._request_url = request_url
-        self._response_url = response_url
-        self._last_id: str | None = None
-        self._last_response: bytes | None = None
-        self._response_confirmed = True
-
-    def serve_once(self) -> bool:
-        data = self._http.get(self._request_url, max_bytes=MAX_MESSAGE_BYTES)
-        if not data:
-            return False
-        if len(data) > MAX_MESSAGE_BYTES:
-            _LOG.warning("sandbox mailbox request exceeds size limit; ignoring")
-            return False
-        try:
-            request = decode_request(data)
-        except ValueError:
-            _LOG.warning("sandbox mailbox request is invalid; ignoring")
-            return False
-        if request.id == self._last_id and self._last_response is not None:
-            if self._response_confirmed:
-                return False
-            self._http.put(self._response_url, self._last_response)
-            self._response_confirmed = True
-            return True
-        started = time.monotonic()
-        try:
-            response = self._worker.handle(request)
-        except Exception as exc:  # handle() should map errors; never die here
-            response = RpcResponse(
-                id=request.id,
-                error=RpcError(
-                    kind="internal", message=f"{type(exc).__name__}: {exc}"
-                ),
-            )
-        try:
-            payload = encode_response(response)
-        except ValueError:
-            payload = encode_response(
-                RpcResponse(
-                    id=request.id,
-                    error=RpcError(
-                        kind="output_limit",
-                        message="sandbox worker response exceeds size limit",
-                    ),
-                )
-            )
-        _LOG.info(
-            "sandbox op=%s duration_ms=%d error=%s",
-            request.op,
-            int((time.monotonic() - started) * 1000),
-            response.error.kind if response.error else "-",
-        )
-        self._last_id = request.id
-        self._last_response = payload
-        self._response_confirmed = False
-        self._http.put(self._response_url, payload)
-        self._response_confirmed = True
-        return True
-
-    def serve_forever(
-        self, *, poll_interval: float = 0.5, sleep: Callable[[float], None] = time.sleep
-    ) -> None:
-        failures = 0
-        while True:
-            try:
-                served = self.serve_once()
-            except OSError:
-                failures += 1
-                _LOG.warning("sandbox mailbox transient failure; retrying", exc_info=True)
-                sleep(min(30.0, 0.5 * (2 ** min(failures, 6))))
-                continue
-            failures = 0
-            if not served:
-                sleep(poll_interval)
-
-
-def _fetch_checkout(http: MailboxHttp, url: str) -> bytes:
-    delay = 0.5
-    for attempt in range(5):
-        try:
-            archive = http.get(url)
-        except OSError:
-            if attempt == 4:
-                raise
-            time.sleep(delay)
-            delay *= 2
-            continue
-        if archive is not None:
-            return archive
-        if attempt < 4:
-            time.sleep(delay)
-            delay *= 2
-    raise SystemExit("checkout archive missing")
-
-
-def main(environ: Mapping[str, str] | None = None) -> None:
-    """Sandbox job entrypoint: refuse secret env, fetch, verify, serve."""
-    configure_logging()
-    env = os.environ if environ is None else environ
-    try:
-        builder_env(env)
-    except BoundaryViolation as exc:
-        raise SystemExit(f"refusing to serve: {exc}") from None
-    request_url = env["VARSITY_MAILBOX_REQUEST_URL"]
-    response_url = env["VARSITY_MAILBOX_RESPONSE_URL"]
-    checkout_url = env["VARSITY_CHECKOUT_URL"]
-    # Virtual root must be the real root: harness grep/shell scripts
-    # `cd /workspace` inside the sandbox (attempt 7 exit 2 when the
-    # checkout lived at $HOME/workspace). Image creates it varsity-owned.
-    root = Path(VIRTUAL_ROOT)
-    http = UrllibMailboxHttp()
-    extract_tree_archive(_fetch_checkout(http, checkout_url), root)
-    for config in root.glob(".git/**/config"):
-        if config.is_file() and git_config_has_credentials(config.read_text()):
-            raise SystemExit(
-                "checkout git config carries credentials; refusing to serve"
-            )
-    remove_stray_env_files(root)
-    for path in root.rglob("*"):
-        if path.is_file() and _is_secret_filename(path.relative_to(root).parts):
-            path.unlink()
-    _LOG.info("sandbox worker ready root=%s", root)
-    MailboxServer(SandboxWorker(root), http, request_url, response_url).serve_forever()
-
-
-if __name__ == "__main__":
-    main()

@@ -5,7 +5,7 @@ Coder/LocalWorkspace in-process execution. They are the spike's
 negative result, pinned: if a future harness version confines the
 shell, these fail and the verdict gets revisited instead of silently
 staying "proven". The rest pin the boundary the pipeline enforces
-for the separate sandbox job (varsity/isolation.py).
+for the separate sandbox app (varsity/isolation.py).
 
 Offline only: tmp dirs, a loopback listener, no live calls.
 """
@@ -20,12 +20,7 @@ import pytest
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.local import LocalWorkspaceBackend
 
-from varsity.isolation import (
-    BoundaryViolation,
-    SandboxSpec,
-    builder_env,
-    validate_sandbox_spec,
-)
+from varsity.isolation import BoundaryViolation, builder_env, is_digest_pinned_image
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="LocalWorkspaceBackend is POSIX; /proc is Linux")
 
@@ -102,51 +97,18 @@ async def test_shell_reaches_pipeline_loopback(tmp_path: Path) -> None:
 PINNED = "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "a" * 64
 
 
-def clean_spec(
-    *,
-    image: str = PINNED,
-    command: tuple[str, ...] = ("varsity-sandbox-worker",),
-    env: dict[str, str] | None = None,
-    identity: str | None = None,
-    secrets: tuple[str, ...] = (),
-) -> SandboxSpec:
-    return SandboxSpec(
-        image=image,
-        command=command,
-        env={"PATH": "/usr/bin", "VARSITY_ADMISSION_ID": "issue-1"} if env is None else env,
-        identity=identity,
-        secrets=secrets,
-    )
-
-
-def test_clean_sandbox_spec_passes() -> None:
-    validate_sandbox_spec(clean_spec())
-
-
-@pytest.mark.parametrize(
-    "spec",
-    [
-        clean_spec(identity="id-varsity-task"),
-        clean_spec(secrets=("githubtoken",)),
-        clean_spec(image="ghcr.io/warni001/agent-crew-varsity-sandbox:latest"),
-        # Commit-SHA tag form (the old deploy output, issue #5).
-        clean_spec(
-            image="ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40
-        ),
-        clean_spec(image="ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:abc"),
-        clean_spec(
-            image="ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "g" * 64
-        ),
-        clean_spec(image=PINNED + "-trailing"),
-        clean_spec(command=()),
-        clean_spec(env={"GITHUB_TOKEN": "x"}),
-        clean_spec(env={"AZURE_CLIENT_ID": "x"}),
-        clean_spec(env={"GIT_SSH_COMMAND": "x"}),
-    ],
-)
-def test_sandbox_spec_refuses_pipeline_authority(spec: SandboxSpec) -> None:
-    with pytest.raises(BoundaryViolation):
-        validate_sandbox_spec(spec)
+def test_digest_pinned_image_contract() -> None:
+    # The deployment pending-record contract (issue #5): digest
+    # governs, tags are mutable references.
+    assert is_digest_pinned_image(PINNED)
+    for image in (
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:latest",
+        "ghcr.io/warni001/agent-crew-varsity-sandbox:" + "b" * 40,
+        "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:abc",
+        "ghcr.io/warni001/agent-crew-varsity-sandbox@sha256:" + "g" * 64,
+        PINNED + "-trailing",
+    ):
+        assert not is_digest_pinned_image(image)
 
 
 def test_builder_env_allowlist_only() -> None:

@@ -73,7 +73,6 @@ param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
-param sandboxTransport = readEnvironmentVariable('VARSITY_TRANSPORT', 'http')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
 
 // Operator assistant SP object ID (not a secret; script-copied live

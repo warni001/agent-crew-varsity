@@ -76,9 +76,7 @@ from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
 from varsity.isolation import (
     BASE_IMAGE_ENV_NAMES,
     SERVER_ONLY_ENV_NAMES,
-    SANDBOX_ENV_ALLOWLIST,
     SANDBOX_SECRET_MARKERS,
-    SandboxSpec,
     is_digest_pinned_image,
 )
 from varsity.ledger import AzureTableSpendLedger
@@ -110,7 +108,6 @@ RECEIVER_REQUIRED_ENV = (
     "VARSITY_WEBHOOK_SECRET",
     "VARSITY_SPEND_TABLE_URL",
     "VARSITY_TASK_JOB_NAME",
-    "VARSITY_SANDBOX_JOB_NAME",
     "VARSITY_AZURE_SUBSCRIPTION_ID",
     "VARSITY_AZURE_RESOURCE_GROUP",
     "AZURE_CLIENT_ID",
@@ -119,14 +116,11 @@ RECEIVER_REQUIRED_ENV = (
 TASK_REQUIRED_ENV = (
     *_GITHUB_APP_ENV,
     "VARSITY_SPEND_TABLE_URL",
-    "VARSITY_SANDBOX_JOB_NAME",
     "VARSITY_TASK_JOB_NAME",
     "VARSITY_AZURE_SUBSCRIPTION_ID",
     "VARSITY_AZURE_RESOURCE_GROUP",
-    "VARSITY_MAILBOX_BLOB_URL",
-    "VARSITY_MAILBOX_CONTAINER",
-    # Digest-pinned sandbox image for the pipeline's sandbox
-    # factory; infra must supply it to the task job env.
+    # Digest-pinned sandbox image: deployment pending-record the
+    # images workflow/reconciler roll from; infra supplies it.
     "VARSITY_SANDBOX_IMAGE",
     "FOUNDRY_ENDPOINT",
     "AZURE_CLIENT_ID",
@@ -313,24 +307,6 @@ def _table_client(table_url: str) -> Any:
     return table_client_from_url(table_url)
 
 
-def _blob_service_client(blob_url: str) -> Any:
-    # Agent-crew crew/sandbox.py:187 proven construction: no SDK
-    # retries (the mailbox transport owns retry), 5s connect/read
-    # bounds so a hung blob call cannot stall a ping past its
-    # deadline. Varsity omitted these; SDK defaults retry for
-    # minutes inside one download_blob call.
-    from azure.identity import DefaultAzureCredential
-    from azure.storage.blob import BlobServiceClient
-
-    return BlobServiceClient(
-        blob_url,
-        DefaultAzureCredential(),
-        retry_total=0,
-        connection_timeout=5,
-        read_timeout=5,
-    )
-
-
 async def _finish_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
     task = asyncio.create_task(cleanup)
     cancelled = False
@@ -411,7 +387,6 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         subscription_id=env["VARSITY_AZURE_SUBSCRIPTION_ID"],
         resource_group=env["VARSITY_AZURE_RESOURCE_GROUP"],
         task_job_name=env["VARSITY_TASK_JOB_NAME"],
-        sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
     )
     settlement = SettlementService(journal, github)
     gate_config = _validate_gate_env(env)
@@ -734,24 +709,9 @@ def receiver_main(
 # -- task ------------------------------------------------------------------
 
 
-def _sandbox_env_source(env: Mapping[str, str]) -> dict[str, str]:
-    """The explicitly intended nonsecret inputs for the sandbox.
-
-    The task env carries pipeline authority (the GitHub App private
-    key above all); handing it whole to the sandbox factory made
-    ``builder_env`` refuse every launch on the ``KEY`` marker
-    (issue #5). Construct the map from the allowlist instead --
-    ``builder_env`` keeps its fail-loud refusal for any caller that
-    still tries to pass a credential through. Admission id and
-    mailbox URLs are set by ``build_sandbox_spec`` itself.
-    """
-    return {name: env[name] for name in SANDBOX_ENV_ALLOWLIST if name in env}
-
-
 def _factories(
     env: Mapping[str, str],
     services: _Services,
-    sandbox_executions: list[str],
     config: Any,
 ) -> tuple[Any, Any]:
     """Workspace + sandbox factories, shared by pipeline and canary."""
@@ -760,21 +720,6 @@ def _factories(
         make_remote_sandbox_factory,
     )
 
-    async def starter(spec: SandboxSpec) -> str:
-        execution_id = await services.arm.start_sandbox(spec)
-        sandbox_executions.append(execution_id)
-        return execution_id
-
-    async def stopper(execution_id: str) -> None:
-        # Session close stops its execution (issue #12); drop it
-        # from the cleanup list so task-end cleanup does not
-        # re-stop a finished execution.
-        await services.arm.stop_execution(
-            env["VARSITY_SANDBOX_JOB_NAME"], execution_id
-        )
-        if execution_id in sandbox_executions:
-            sandbox_executions.remove(execution_id)
-
     return (
         make_local_workspace_factory(
             Path(env.get("VARSITY_WORKSPACE_PARENT") or tempfile.gettempdir()),
@@ -782,16 +727,6 @@ def _factories(
             config=config,
         ),
         make_remote_sandbox_factory(
-            blob_service=_blob_service_client(env["VARSITY_MAILBOX_BLOB_URL"]),
-            container=env["VARSITY_MAILBOX_CONTAINER"],
-            image=env["VARSITY_SANDBOX_IMAGE"],
-            env_source=_sandbox_env_source(env),
-            starter=starter,
-            stopper=stopper,
-            status_checker=lambda execution_id: services.arm.execution_status(
-                env["VARSITY_SANDBOX_JOB_NAME"], execution_id
-            ),
-            transport=env.get("VARSITY_TRANSPORT") or "mailbox",
             sandbox_app_url=env.get("VARSITY_SANDBOX_APP_URL") or "",
             sandbox_app=config.sandbox_app,
             session_signing_key=env.get("VARSITY_SESSION_SIGNING_KEY") or "",
@@ -802,7 +737,6 @@ def _factories(
 def _build_pipeline_runner(
     env: Mapping[str, str],
     services: _Services,
-    sandbox_executions: list[str],
 ) -> PipelineRunner:
     """Construct the pipeline exactly as run_task expects.
 
@@ -836,20 +770,7 @@ def _build_pipeline_runner(
         # Selection is per admission, from the journaled
         # generation alone: exact canonical title+body digest ->
         # scripted queue canary; anything else -> real models.
-        # Shared by the queue consumer and the job path, so the
-        # canary proves whichever transport admitted it -- but
-        # only over the http sandbox transport it exists to
-        # prove. Canonical on mailbox raises loud (journaled as
-        # a stall by run_admission) instead of quietly running
-        # the rollback path or, worse, real models.
         if is_canonical_generation(record.generation):
-            if env.get("VARSITY_TRANSPORT") != "http":
-                raise ConfigurationError(
-                    "queue canary requires VARSITY_TRANSPORT=http, "
-                    f"got {env.get('VARSITY_TRANSPORT') or 'mailbox'!r}; "
-                    "refusing to run the canonical issue on the "
-                    "mailbox transport"
-                )
             agents = build_role_agents(
                 None,
                 AgentConfig.from_env(env),
@@ -864,7 +785,7 @@ def _build_pipeline_runner(
             agents = build_role_agents(gate, AgentConfig.from_env(env))
             config = _pipeline_config_for_repo(base_config, repo_config)
         workspace_factory, sandbox_factory = _factories(
-            env, services, sandbox_executions, config
+            env, services, config
         )
         pipeline = Pipeline(
             github=services.github,
@@ -910,7 +831,6 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             from varsity.canary import run_canary
             from varsity.pipeline import PipelineConfig
 
-            executions: list[str] = []
             repo = env.get("VARSITY_GITHUB_REPO") or _DEFAULT_REPO
             repo_config = _repo_configs(env).get(repo)
             if repo_config is None:
@@ -919,14 +839,14 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
                 PipelineConfig.from_env(env), repo_config
             )
             workspace_factory, sandbox_factory = _factories(
-                env, services, executions, config
+                env, services, config
             )
             return await run_canary(
                 repo=repo,
                 github=services.github,
                 workspace_factory=workspace_factory,
                 sandbox_factory=sandbox_factory,
-                discovery=env.get("VARSITY_TRANSPORT") == "http",
+                discovery=True,
             )
         if env.get("VARSITY_TASK_MODE") == "reconcile":
             summary = await services.reconciler.reconcile_once()
@@ -939,7 +859,6 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
                 file=sys.stderr,
             )
             return 2
-        sandbox_executions: list[str] = []
         context = AdmissionContext(
             admission=admission,
             journal=services.journal,
@@ -947,16 +866,14 @@ async def _task_from_env(env: Mapping[str, str]) -> int:
             settlement=services.settlement,
             arm=services.arm,
             fence=services.fence,
-            sandbox_executions=sandbox_executions,
             cost_report=services.gate.cost_report,
         )
         result = await run_admission(
             context,
-            _build_pipeline_runner(env, services, sandbox_executions),
+            _build_pipeline_runner(env, services),
             start_attempt=env["VARSITY_START_ATTEMPT"],
             execution_id=env.get("CONTAINER_APP_JOB_EXECUTION_NAME"),
-            sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
-            dispatch_reconciliation=lambda: _dispatch_app_reconciliation(
+                dispatch_reconciliation=lambda: _dispatch_app_reconciliation(
                 services.github
             ),
         )
@@ -996,9 +913,8 @@ def task_main(
         if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke", "canary"}:
             if not env["VARSITY_ISSUE_NUMBER"].isdigit():
                 raise ConfigurationError("VARSITY_ISSUE_NUMBER must be numeric")
-        # Validate the sandbox launch contract before any planner
-        # spend: a tag-form image can never start a sandbox
-        # (issue #5). Reconcile/smoke launch nothing; canary does.
+        # The sandbox image env is the deployment pending-record;
+        # a tag-form value would roll a mutable reference.
         if env.get("VARSITY_TASK_MODE") not in {"reconcile", "smoke"}:
             if not is_digest_pinned_image(env["VARSITY_SANDBOX_IMAGE"]):
                 raise ConfigurationError(
@@ -1050,7 +966,6 @@ async def _run_queued_admission(
             # Stale/redelivered message for a superseded attempt:
             # run nothing; reconcile drives the current attempt.
             return "duplicate_execution"
-        sandbox_executions: list[str] = []
         context = AdmissionContext(
             admission=admission,
             journal=services.journal,
@@ -1058,16 +973,14 @@ async def _run_queued_admission(
             settlement=services.settlement,
             arm=services.arm,
             fence=services.fence,
-            sandbox_executions=sandbox_executions,
             cost_report=services.gate.cost_report,
         )
         result = await run_admission(
             context,
-            _build_pipeline_runner(env, services, sandbox_executions),
+            _build_pipeline_runner(env, services),
             start_attempt=start_attempt,
             execution_id=f"queue:{message_id}",
-            sandbox_job_name=env["VARSITY_SANDBOX_JOB_NAME"],
-            on_claim=on_claim,
+                on_claim=on_claim,
             dispatch_reconciliation=lambda: _dispatch_app_reconciliation(
                 services.github
             ),
@@ -1204,9 +1117,9 @@ def task_app_main(
 
 
 def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
-    """Sandbox entrypoint: refuse authority, then serve the mailbox.
+    """Sandbox app entrypoint: refuse authority, then serve HTTP.
 
-    The worker itself lives in varsity.sandbox_worker; this shell is
+    The server itself lives in varsity.sandbox_http; this shell is
     the boundary check in front of it (spike #3).
     """
     configure_logging()
@@ -1225,29 +1138,10 @@ def sandbox_main(environ: Mapping[str, str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if env.get("VARSITY_SANDBOX_MODE") == "app":
-        if not env.get("VARSITY_SESSION_PUBLIC_KEY", "").strip():
-            print("varsity sandbox: missing VARSITY_SESSION_PUBLIC_KEY", file=sys.stderr)
-            return 2
-        from varsity.sandbox_http import main as http_main
-        http_main(env)
-        return 0
-    missing = [
-        name
-        for name in (
-            "VARSITY_MAILBOX_REQUEST_URL",
-            "VARSITY_MAILBOX_RESPONSE_URL",
-            "VARSITY_CHECKOUT_URL",
-        )
-        if not env.get(name, "").strip()
-    ]
-    if missing:
-        print(
-            "varsity sandbox: missing required environment: " + ", ".join(missing),
-            file=sys.stderr,
-        )
+    if not env.get("VARSITY_SESSION_PUBLIC_KEY", "").strip():
+        print("varsity sandbox: missing VARSITY_SESSION_PUBLIC_KEY", file=sys.stderr)
         return 2
-    from varsity.sandbox_worker import main as worker_main
+    from varsity.sandbox_http import main as http_main
 
-    worker_main()
+    http_main(env)
     return 0

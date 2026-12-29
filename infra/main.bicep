@@ -526,6 +526,13 @@ var sharedEnvBase = [
     name: 'VARSITY_REPO_CONFIGS'
     value: repoConfigs
   }
+  { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
+  { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
+  { name: 'VARSITY_REVIEWER_MODEL', value: reviewerDeployment }
+  { name: 'VARSITY_AUDITOR_MODEL', value: auditorDeployment }
+  { name: 'VARSITY_JUDGE', value: judge }
+  { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
+  { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
 ]
 
 // Cutoff (issue #13): omitted entirely when unconfigured —
@@ -726,34 +733,6 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'VARSITY_SESSION_SIGNING_KEY'
               secretRef: 'sessionsigning'
-            }
-            {
-              name: 'VARSITY_PLANNER_MODEL'
-              value: plannerDeployment
-            }
-            {
-              name: 'VARSITY_BUILDER_MODEL'
-              value: builderDeployment
-            }
-            {
-              name: 'VARSITY_REVIEWER_MODEL'
-              value: reviewerDeployment
-            }
-            {
-              name: 'VARSITY_AUDITOR_MODEL'
-              value: auditorDeployment
-            }
-            {
-              name: 'VARSITY_JUDGE'
-              value: judge
-            }
-            {
-              name: 'VARSITY_JUDGE_MODEL'
-              value: judgeModel
-            }
-            {
-              name: 'VARSITY_JUDGE_REASONING_EFFORT'
-              value: judgeReasoningEffort
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -1073,13 +1052,6 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
-            { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
-            { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
-            { name: 'VARSITY_REVIEWER_MODEL', value: reviewerDeployment }
-            { name: 'VARSITY_AUDITOR_MODEL', value: auditorDeployment }
-            { name: 'VARSITY_JUDGE', value: judge }
-            { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
-            { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
             { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }

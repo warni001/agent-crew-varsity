@@ -46,6 +46,7 @@
 # Pinned by digest (Dec 29, 2026): a floating tag busts every
 # layer below it whenever Docker Hub republishes, rustup
 # included. Bump deliberately.
+ARG SEED_IMAGE
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -142,7 +143,6 @@ COPY --chown=varsity:varsity pyproject.toml uv.lock ./
 # images run on main and passed as SEED_IMAGE. Cache mounts do
 # not survive ephemeral runners; seeding from the registry
 # makes the bake incremental instead of cold.
-ARG SEED_IMAGE
 FROM ${SEED_IMAGE} AS mypy-seed
 
 FROM sandbox-tools AS sandbox

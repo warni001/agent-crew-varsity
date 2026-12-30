@@ -74,7 +74,7 @@ def _runner(state: dict[str, Any]) -> Any:
             return json.dumps(
                 [{"Payload00": json.dumps(a)} for a in state["admissions"]]
             )
-        if "storage entity merge" in joined:
+        if "storage entity insert" in joined:
             for arg in cmd:
                 if arg.startswith("Payload00="):
                     state["manifest"] = json.loads(arg[len("Payload00="):])

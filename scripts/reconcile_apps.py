@@ -320,8 +320,10 @@ def manifest_read(runner, rg: str) -> dict:
 def manifest_write(runner, rg: str, record: dict, now) -> None:
     account, table = _table(runner, rg)
     record = {**record, "updated_at": now().isoformat()}
+    # insert --if-exists merge: merge alone fails on the first
+    # write, when no manifest row exists yet (Dec 29, 2026).
     _table_cmd(runner, rg, [
-        "az", "storage", "entity", "merge",
+        "az", "storage", "entity", "insert", "--if-exists", "merge",
         "--account-name", account, "--table-name", table,
         "--entity", "PartitionKey=control", f"RowKey={_MANIFEST_ROW}",
         f"Payload00={json.dumps(record, sort_keys=True)}",

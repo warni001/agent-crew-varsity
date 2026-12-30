@@ -36,10 +36,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve mypy seed image
+        id: seed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow images.yml --branch main --status success --limit 1 --json headSha -q '.[0].headSha')
+          echo "image=ghcr.io/warni001/agent-crew-varsity-sandbox:$sha" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
         with:
           context: .
           target: ${{ matrix.target }}
+          build-args: |
+            SEED_IMAGE=${{ steps.seed.outputs.image }}
           platforms: linux/amd64
           push: false
           load: true
@@ -237,11 +246,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve mypy seed image
+        id: seed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow images.yml --branch main --status success --limit 1 --json headSha -q '.[0].headSha')
+          echo "image=ghcr.io/warni001/agent-crew-varsity-sandbox:$sha" >> "$GITHUB_OUTPUT"
       - id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           target: ${{ matrix.target }}
+          build-args: |
+            SEED_IMAGE=${{ steps.seed.outputs.image }}
           platforms: linux/amd64
           push: true
           provenance: false

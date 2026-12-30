@@ -79,6 +79,32 @@ param deployRustSandbox bool = false
 @description('Container image for the Rust sandbox app, digest-pinned once real; placeholder until then. OWNER NUMBER.')
 param rustSandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('Runtime container size for receiver, task job/app, reconcile, and smoke (issue #246). CPU is a string because bicep has no float type (converted with json(), like dailyIngestionCapGb). OWNER NUMBERS: defaults preserve the live 0.5 vCPU / 1Gi exactly; set VARSITY_RUNTIME_CPU / VARSITY_RUNTIME_MEMORY in .env, and any new size needs the owner word on that number. ACA ties memory to CPU (2Gi per vCPU); Azure rejects invalid pairs at deploy.')
+param runtimeCpu string = '0.5'
+param runtimeMemory string = '1Gi'
+
+@description('Python sandbox container size for the sandbox job and sandbox app (issue #246). OWNER NUMBERS: defaults preserve the live 2 vCPU / 4Gi exactly (strict mypy peaks ~1.25GiB RSS measured Dec 16, 2026; 1Gi OOM-killed it); set VARSITY_SANDBOX_CPU / VARSITY_SANDBOX_MEMORY in .env, and any new size needs the owner word on that number.')
+param sandboxCpu string = '2'
+param sandboxMemory string = '4Gi'
+
+@description('Rust sandbox container size, distinct from sandboxCpu/sandboxMemory on purpose: cargo builds may want more than the Python sandbox (issue #246). OWNER NUMBERS: defaults preserve the live 2 vCPU / 4Gi exactly; set VARSITY_RUST_SANDBOX_CPU / VARSITY_RUST_SANDBOX_MEMORY in .env, and any new size needs the owner word on that number.')
+param rustSandboxCpu string = '2'
+param rustSandboxMemory string = '4Gi'
+
+@description('Replica bounds shared by every container app (receiver, task, sandboxes): scale-to-zero, single replica (issue #246). OWNER NUMBERS: defaults preserve live min 0 / max 1 exactly; set VARSITY_SCALE_MIN_REPLICAS / VARSITY_SCALE_MAX_REPLICAS in .env. Raising max is a spend and concurrency decision needing the owner word on that number.')
+param scaleMinReplicas int = 0
+param scaleMaxReplicas int = 1
+
+@description('Scale-in cooldown and KEDA polling interval in seconds, shared by the task and sandbox apps (the receiver HTTP rule sets neither) (issue #246). Defaults preserve live 300 / 30 exactly; set VARSITY_SCALE_COOLDOWN_PERIOD / VARSITY_SCALE_POLLING_INTERVAL in .env.')
+param scaleCooldownPeriod int = 300
+param scalePollingInterval int = 30
+
+@description('Receiver HTTP scale trigger: concurrent requests per replica before scale-out (issue #246). Distinct from the sandbox value on purpose: webhook bursts vs one builder session. Default preserves live 100 exactly; set VARSITY_RECEIVER_CONCURRENT_REQUESTS in .env. String because the scale-rule metadata value is a string.')
+param receiverConcurrentRequests string = '100'
+
+@description('Sandbox HTTP scale trigger shared by the Python and Rust sandbox apps: concurrent requests per replica (issue #246). Default preserves live 1 exactly (one builder session per replica); set VARSITY_SANDBOX_CONCURRENT_REQUESTS in .env. String because the scale-rule metadata value is a string.')
+param sandboxConcurrentRequests string = '1'
+
 @description('GitHub App ID for agent-crew-varsity (docs/github-app-setup.md). Owner-supplied via VARSITY_GITHUB_APP_ID; empty until the owner creates the App, in which case the entrypoints fail loud rather than run unconfigured. Not a secret.')
 param githubAppId string = ''
 
@@ -579,8 +605,8 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
             'varsity.receiver'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -606,14 +632,14 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
         rules: [
           {
             name: 'http-scale'
             http: {
               metadata: {
-                concurrentRequests: '100'
+                concurrentRequests: receiverConcurrentRequests
               }
             }
           }
@@ -676,8 +702,8 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -776,8 +802,8 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -869,8 +895,8 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -937,13 +963,13 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
           command: [
             'false'
           ]
-          // 2 vCPU / 4 GiB (owner, Dec 16): strict mypy peaks
-          // ~1.25 GiB RSS measured; 1 GiB OOM-killed it. ACA ties
-          // 2 GiB per vCPU. Keep in sync with sandboxApp and
-          // varsity/admission.py start_sandbox.
+          // sandboxCpu/sandboxMemory (default 2 vCPU / 4 GiB,
+          // owner Dec 16): strict mypy peaks ~1.25 GiB RSS
+          // measured; 1 GiB OOM-killed it. ACA ties 2 GiB per
+          // vCPU. One param pair sizes this job and sandboxApp.
           resources: {
-            cpu: json('2')
-            memory: '4Gi'
+            cpu: json(sandboxCpu)
+            memory: sandboxMemory
           }
         }
       ]
@@ -996,7 +1022,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
           name: 'task'
           image: containerImage
           command: ['python', '-m', 'varsity.task_app']
-          resources: { cpu: json('0.5'), memory: '1Gi' }
+          resources: { cpu: json(runtimeCpu), memory: runtimeMemory }
           env: concat(sharedEnv, [
             { name: 'VARSITY_GITHUB_APP_PRIVATE_KEY', secretRef: 'githubapppem' }
             { name: 'VARSITY_SESSION_SIGNING_KEY', secretRef: 'sessionsigning' }
@@ -1009,10 +1035,10 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'admission-queue'
@@ -1057,9 +1083,10 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
           name: 'sandbox'
           image: sandboxImage
           command: ['python', '-m', 'varsity.sandbox_http']
-          // 2 vCPU / 4 GiB: strict mypy peaks ~1.25 GiB RSS
-          // (measured Dec 16); ACA ties 2 GiB per vCPU.
-          resources: { cpu: json('2'), memory: '4Gi' }
+          // sandboxCpu/sandboxMemory (default 2 vCPU / 4 GiB):
+          // strict mypy peaks ~1.25 GiB RSS (measured Dec 16);
+          // ACA ties 2 GiB per vCPU.
+          resources: { cpu: json(sandboxCpu), memory: sandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'PORT', value: '8080' }
@@ -1069,14 +1096,14 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'http-scale'
-            http: { metadata: { concurrentRequests: '1' } }
+            http: { metadata: { concurrentRequests: sandboxConcurrentRequests } }
           }
         ]
       }
@@ -1107,9 +1134,10 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
           name: 'sandbox'
           image: rustSandboxImage
           command: ['python', '-m', 'varsity.sandbox_http']
-          // Same 2 vCPU / 4 GiB as sandboxApp; cargo builds may
+          // rustSandboxCpu/rustSandboxMemory (default 2 vCPU /
+          // 4 GiB, same as sandboxApp today); cargo builds may
           // want more -- OWNER NUMBER before first Rust repo.
-          resources: { cpu: json('2'), memory: '4Gi' }
+          resources: { cpu: json(rustSandboxCpu), memory: rustSandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'PORT', value: '8080' }
@@ -1121,14 +1149,14 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'http-scale'
-            http: { metadata: { concurrentRequests: '1' } }
+            http: { metadata: { concurrentRequests: sandboxConcurrentRequests } }
           }
         ]
       }

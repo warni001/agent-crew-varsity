@@ -22,7 +22,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
-from varsity.gate import AdmissionsBlockedError, GateConfig, SpendGate
+from varsity.gate import (
+    _ROLE_OUTPUT_RATIO,
+    AdmissionsBlockedError,
+    EstimatePolicy,
+    GateConfig,
+    SpendGate,
+)
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
 from price_fixture import price_table
@@ -256,3 +262,121 @@ async def test_no_deprecation_warning_and_warn_at_still_logs(
     assert "spend budget warning name=task" in caplog.text
     assert "spent_usd=1.5" in caplog.text
     assert "limit_usd=2" in caplog.text
+
+
+def test_estimate_bounds_at_defaults_pin_todays_sizes_per_role() -> None:
+    # Issue #245: defaults preserve the former per-role literals
+    # exactly; judge/diagnosis (formerly the silent max()
+    # fallback) are explicit at that same size. Every role is
+    # covered by construction -- a new Role without a ratio
+    # fails here, not silently in production.
+    assert set(_ROLE_OUTPUT_RATIO) == set(Role)
+    policy = GateConfig.from_env(_env()).estimate
+    assert policy == EstimatePolicy()
+    assert {role: policy.output_bound(role) for role in Role} == {
+        Role.PLANNER: 16_384,
+        Role.BUILDER: 32_768,
+        Role.REVIEWER: 16_384,
+        Role.AUDITOR: 24_576,
+        Role.JUDGE: 32_768,
+        Role.DIAGNOSIS: 32_768,
+    }
+    # Input formula at defaults: max(2x, x + 1024), both arms.
+    assert policy.input_bound(100) == 1_124
+    assert policy.input_bound(2_048) == 4_096
+
+
+def test_estimate_config_change_moves_bounds() -> None:
+    policy = GateConfig.from_env(
+        _env(
+            VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS="1000",
+            VARSITY_ESTIMATE_INPUT_MULTIPLIER="3",
+            VARSITY_ESTIMATE_INPUT_SLACK_TOKENS="10",
+        )
+    ).estimate
+    assert policy.output_bound(Role.PLANNER) == 1_000
+    assert policy.output_bound(Role.AUDITOR) == 1_500
+    assert policy.output_bound(Role.BUILDER) == 2_000
+    assert policy.output_bound(Role.JUDGE) == 2_000
+    assert policy.input_bound(100) == 300
+    assert policy.input_bound(1) == 11
+
+
+@pytest.mark.parametrize(
+    ("var", "raw"),
+    [
+        ("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS", "0"),
+        ("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS", "-1"),
+        ("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS", "abc"),
+        ("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS", ""),
+        ("VARSITY_ESTIMATE_INPUT_MULTIPLIER", "0"),
+        ("VARSITY_ESTIMATE_INPUT_MULTIPLIER", "1.5"),
+        ("VARSITY_ESTIMATE_INPUT_SLACK_TOKENS", "-1"),
+        ("VARSITY_ESTIMATE_INPUT_SLACK_TOKENS", "  "),
+    ],
+)
+def test_invalid_estimate_config_refuses_naming_var(var: str, raw: str) -> None:
+    with pytest.raises(ValueError, match=var):
+        GateConfig.from_env(_env(**{var: raw}))
+
+
+async def test_missing_usage_estimate_uses_config_and_keeps_work() -> None:
+    # Issue #245 check: configured bounds size the labeled
+    # estimate; the work is kept and admissions stay open.
+    config = GateConfig.from_env(
+        _env(VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS="1000")
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        task_cap_usd=Decimal("3"),
+        total_stop_usd=None,
+        estimate=config.estimate,
+    )
+
+    async def fake(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(unmeasured_requests=1),
+            model_name="gpt-6.2-sol",
+        )
+
+    agent = Agent(
+        FunctionModel(fake, model_name="gpt-6.2-sol"),
+        deps_type=AdmissionDeps,
+        capabilities=[gate.capability()],
+    )
+    result = await agent.run(
+        "x", deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER)
+    )
+    assert result.output == "ok"
+    assert gate.blocked_reason is None
+    await gate.check_admission()
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].estimated is True
+    # Builder ratio 2 x configured base 1000 = 2,000 output bound
+    # (not the old 32,768): 1,024 input bound at the higher
+    # cache-write rate $2.50/M + 2,000 output at $10/M.
+    assert events[0].usd == Decimal("0.02256")
+
+
+def test_estimate_config_wired_through_deploy_files() -> None:
+    # .env -> deploy.sh allowlist -> bicepparam -> bicep -> task
+    # env, defaults carrying today's values (issue #245).
+    root = Path(__file__).parents[1]
+    deploy = (root / "infra" / "deploy.sh").read_text()
+    example = (root / ".env.example").read_text()
+    bicep = (root / "infra" / "main.bicep").read_text()
+    bicepparam = (root / "infra" / "main.bicepparam").read_text()
+    for var, default in [
+        ("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS", "16384"),
+        ("VARSITY_ESTIMATE_INPUT_MULTIPLIER", "2"),
+        ("VARSITY_ESTIMATE_INPUT_SLACK_TOKENS", "1024"),
+    ]:
+        assert var in deploy
+        assert f"{var}={default}" in example
+        assert f"name: '{var}'" in bicep
+        assert f"readEnvironmentVariable('{var}', '{default}')" in bicepparam

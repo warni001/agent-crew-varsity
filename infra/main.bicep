@@ -102,6 +102,11 @@ param budgetUsd string = '190'
 @description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task when set. Admission refuses at/after it. Deploy config tied to credit expiry (owner, Dec 27, 2026): empty default = not enforced and the env var is omitted; setting one needs the owner word on that date. Invalid values refuse startup in code.')
 param cutoffAt string = ''
 
+@description('Missing-usage estimate conservatism (issue #245), wired to VARSITY_ESTIMATE_* on receiver and task. Bounds size a labeled estimate only, never sent as max_tokens, not a cap. Defaults preserve current estimate sizes exactly (output base 16384 scaled per role, input bound max(2x estimate, estimate + 1024)); invalid values refuse startup in code.')
+param estimateOutputBaseTokens string = '16384'
+param estimateInputMultiplier string = '2'
+param estimateInputSlackTokens string = '1024'
+
 @description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
 param reconcileCron string = '*/30 * * * *'
 
@@ -511,6 +516,9 @@ var sharedEnvBase = [
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
+  { name: 'VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', value: estimateOutputBaseTokens }
+  { name: 'VARSITY_ESTIMATE_INPUT_MULTIPLIER', value: estimateInputMultiplier }
+  { name: 'VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', value: estimateInputSlackTokens }
 ]
 
 // Cutoff (issue #13): omitted entirely when unconfigured —

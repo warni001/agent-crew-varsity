@@ -332,6 +332,10 @@ class CachedPriceTable(PriceTable):
         self.refresh_if_stale()
         return super().endpoint_for(deployment)
 
+    def provider_for(self, deployment: str) -> str:
+        self.refresh_if_stale()
+        return super().provider_for(deployment)
+
     def clamp_effort(self, deployment: str, desired: str) -> str:
         self.refresh_if_stale()
         return super().clamp_effort(deployment, desired)

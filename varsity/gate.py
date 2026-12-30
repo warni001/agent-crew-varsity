@@ -715,10 +715,12 @@ class SpendGate:
             admission_id=deps.admission_id,
             role=role or deps.role,
             model=self._prices.resolve(model_name),
+            provider=self._prices.provider_for(model_name),
             input_tokens=usage.input_tokens,
             cache_read_tokens=usage.cache_read_tokens,
             cache_write_tokens=usage.cache_write_tokens,
             output_tokens=usage.output_tokens,
+            reasoning_tokens=usage.output_reasoning_tokens,
             usd=usd,
             estimated=False,
         )
@@ -809,6 +811,7 @@ class SpendGate:
             admission_id=deps.admission_id,
             role=deps.role,
             model=self._prices.resolve(model_name),
+            provider=self._prices.provider_for(model_name),
             input_tokens=input_bound,
             output_tokens=output_bound,
             usd=usd,
@@ -970,10 +973,12 @@ class SpendGate:
             admission_id=deps.admission_id,
             role=deps.role,
             model=self._prices.resolve(model_name),
+            provider=self._prices.provider_for(model_name or ""),
             input_tokens=usage.input_tokens if usage is not None else bounds.input_bound,
             cache_read_tokens=usage.cache_read_tokens if usage is not None else 0,
             cache_write_tokens=usage.cache_write_tokens if usage is not None else 0,
             output_tokens=usage.output_tokens if usage is not None else bounds.output_bound,
+            reasoning_tokens=usage.output_reasoning_tokens if usage is not None else 0,
             usd=usd,
             failed_attempt=failed_attempt,
             estimated=estimated,
@@ -985,15 +990,18 @@ class SpendGate:
             raise
         _LOG.info(
             "model request finish role=%s admission=%s model=%s "
-            "cost_usd=%s input_tokens=%d output_tokens=%d "
-            "cache_read_tokens=%d failed_attempt=%s estimated=%s",
+            "provider=%s cost_usd=%s input_tokens=%d output_tokens=%d "
+            "cache_read_tokens=%d reasoning_tokens=%d "
+            "failed_attempt=%s estimated=%s",
             deps.role.value,
             deps.admission_id,
             spend.model,
+            spend.provider,
             spend.usd,
             spend.input_tokens,
             spend.output_tokens,
             spend.cache_read_tokens,
+            spend.reasoning_tokens,
             failed_attempt,
             estimated,
         )

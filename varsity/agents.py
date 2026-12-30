@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, PromptedOutput, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -68,7 +68,12 @@ from varsity.models import (
     Prescription,
     Role,
 )
-from varsity.prices import REASONING_EFFORTS, PriceTable
+from varsity.prices import (
+    NIM_DEFAULT_BASE_URL,
+    PROVIDERS,
+    REASONING_EFFORTS,
+    PriceTable,
+)
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -448,12 +453,31 @@ Do not invent facts not in the evidence.
 @dataclass(frozen=True, kw_only=True)
 class RoleModelConfig:
     deployment: str
+    # Provider selection is config (issue #261): foundry is the
+    # default every existing selection reads as; nvidia-nim runs
+    # the model ID as-is over chat completions, no Foundry
+    # deployment. The registry entry must agree (checked at
+    # model build) so pricing attribution names the real provider.
+    provider: str = "foundry"
     reasoning_effort: ReasoningEffort = "max"
+
+    def __post_init__(self) -> None:
+        if self.provider not in PROVIDERS:
+            raise ValueError(
+                f"provider must be one of {list(PROVIDERS)}, "
+                f"got {self.provider!r}"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
-    foundry_endpoint: str
+    # Empty only when no selected role/judge runs on Foundry
+    # (issue #261 NIM-only selection); from_env enforces that.
+    foundry_endpoint: str = ""
+    nim_base_url: str = NIM_DEFAULT_BASE_URL
+    # Key Vault secret nvidia-nim-api-key, wired to task env by
+    # bicep secretRef; never logged (repr off), never in .env.
+    nim_api_key: str = field(default="", repr=False)
     # Storage registry (#236): endpoint lookup reads it; empty
     # default only for fake-model wiring, real Azure model
     # construction fails loud on an empty registry.
@@ -484,8 +508,20 @@ class AgentConfig:
     ) -> "AgentConfig":
         values = os.environ if env is None else env
         endpoint = values.get("FOUNDRY_ENDPOINT", "").strip()
-        if not endpoint:
-            raise ValueError("FOUNDRY_ENDPOINT is required for role agents")
+
+        def provider(var: str, fallback_var: str | None = None) -> str:
+            source = var
+            raw = values.get(var)
+            if raw is None and fallback_var is not None:
+                source = fallback_var
+                raw = values.get(fallback_var)
+            selected = (raw or "foundry").strip().lower()
+            if selected not in PROVIDERS:
+                raise ValueError(
+                    f"{source} must be one of {list(PROVIDERS)}, "
+                    f"got {selected!r}"
+                )
+            return selected
 
         def role_config(role: Role) -> RoleModelConfig:
             prefix = f"VARSITY_{role.value.upper()}"
@@ -509,6 +545,9 @@ class AgentConfig:
                 )
             return RoleModelConfig(
                 deployment=deployment,
+                provider=provider(
+                    f"{prefix}_PROVIDER", "VARSITY_ROLE_PROVIDER"
+                ),
                 reasoning_effort=cast(ReasoningEffort, effort),
             )
 
@@ -528,6 +567,19 @@ class AgentConfig:
         judge_switch = values.get("VARSITY_JUDGE", "off").strip().lower()
         if judge_switch not in ("on", "off"):
             raise ValueError("VARSITY_JUDGE must be on or off")
+        judge_provider = provider("VARSITY_JUDGE_PROVIDER")
+        nim_base_url = values.get(
+            "VARSITY_NIM_BASE_URL", NIM_DEFAULT_BASE_URL
+        ).strip().rstrip("/")
+        parsed_nim_url = urlparse(nim_base_url)
+        if parsed_nim_url.scheme not in ("http", "https") or not (
+            parsed_nim_url.hostname
+        ):
+            raise ValueError(
+                "VARSITY_NIM_BASE_URL must be an http(s) URL, "
+                f"got {nim_base_url!r}"
+            )
+        nim_api_key = values.get("VARSITY_NVIDIA_NIM_API_KEY", "").strip()
 
         def judge_decimal(var: str, default: Decimal) -> Decimal:
             raw = values.get(var)
@@ -562,20 +614,41 @@ class AgentConfig:
                 )
             return amount
 
+        roles = {
+            role: role_config(role)
+            for role in (
+                Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR
+            )
+        }
+        judge_enabled = judge_switch == "on"
+        selected_providers = [c.provider for c in roles.values()]
+        if judge_enabled:
+            selected_providers.append(judge_provider)
+        if "foundry" in selected_providers and not endpoint:
+            raise ValueError("FOUNDRY_ENDPOINT is required for role agents")
+        if "nvidia-nim" in selected_providers and not nim_api_key:
+            raise ValueError(
+                "VARSITY_NVIDIA_NIM_API_KEY is required when a role "
+                "or the judge selects provider nvidia-nim (Key Vault "
+                "secret nvidia-nim-api-key, wired by bicep secretRef)"
+            )
         return cls(
             foundry_endpoint=endpoint,
+            nim_base_url=nim_base_url,
+            nim_api_key=nim_api_key,
             registry=registry
             if registry is not None
             else PriceTable(deployments={}),
-            planner=role_config(Role.PLANNER),
-            builder=role_config(Role.BUILDER),
-            reviewer=role_config(Role.REVIEWER),
-            auditor=role_config(Role.AUDITOR),
+            planner=roles[Role.PLANNER],
+            builder=roles[Role.BUILDER],
+            reviewer=roles[Role.REVIEWER],
+            auditor=roles[Role.AUDITOR],
             judge=RoleModelConfig(
                 deployment=judge_deployment,
+                provider=judge_provider,
                 reasoning_effort=cast(ReasoningEffort, judge_effort),
             ),
-            judge_enabled=judge_switch == "on",
+            judge_enabled=judge_enabled,
             harness=HarnessConfig.from_env(values),
             judge_spend_threshold_usd=judge_decimal(
                 "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
@@ -627,11 +700,65 @@ def _classic_endpoint(value: str) -> str:
     raise ValueError(f"cannot derive classic Azure OpenAI endpoint from {value!r}")
 
 
-def _azure_models(config: AgentConfig) -> dict[Role, Model]:
+def _role_models(config: AgentConfig) -> dict[Role, Model]:
     return {
-        role: _azure_model(config, config.for_role(role).deployment)
+        role: _provider_model(config, config.for_role(role))
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
     }
+
+
+def _provider_model(config: AgentConfig, selection: RoleModelConfig) -> Model:
+    """One selected model; config provider must match the registry.
+
+    The registry is the pricing/attribution record, so a config
+    selection naming a different provider than the stored entry
+    fails loud at build instead of running one provider and
+    pricing/ledgering another (issue #261, no silent failover).
+    """
+    registered = config.registry.provider_for(selection.deployment)
+    if registered != selection.provider:
+        raise ValueError(
+            f"model {selection.deployment!r} is registered to "
+            f"provider {registered!r} but config selects "
+            f"{selection.provider!r}; re-run deploy.sh so discovery "
+            "records the selected provider, or fix the selection"
+        )
+    if selection.provider == "nvidia-nim":
+        return _nim_model(config, selection.deployment)
+    return _azure_model(config, selection.deployment)
+
+
+def _nim_model(config: AgentConfig, deployment: str) -> Model:
+    """NVIDIA NIM hosted model over OpenAI-compatible chat.
+
+    Model ID as-is, slash included; API-key auth from the Key
+    Vault secret wired to task env; retries disabled like every
+    model client here. reasoning_content maps to ThinkingPart
+    in the chat model (content stays the payload), and usage
+    maps prompt/completion/cached/reasoning tokens with
+    reasoning a subset of completion -- both verified against
+    the installed pydantic-ai in tests, no live call.
+    """
+    from openai import AsyncOpenAI
+
+    if config.registry.endpoint_for(deployment) != "chat":
+        raise ValueError(
+            f"nvidia-nim model {deployment!r} must be registered "
+            "with the chat endpoint"
+        )
+    if not config.nim_api_key:
+        raise ValueError(
+            "VARSITY_NVIDIA_NIM_API_KEY is required for provider "
+            "nvidia-nim (Key Vault secret nvidia-nim-api-key)"
+        )
+    provider = OpenAIProvider(
+        openai_client=AsyncOpenAI(
+            base_url=config.nim_base_url.rstrip("/") + "/",
+            api_key=config.nim_api_key,
+            max_retries=0,
+        )
+    )
+    return OpenAIChatModel(deployment, provider=provider)
 
 
 def _azure_model(config: AgentConfig, deployment: str) -> Model:
@@ -904,6 +1031,10 @@ def build_builder_agent(
     judge_model: Model | None = None,
     judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
     judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
+    judge_settings: (
+        OpenAIResponsesModelSettings | OpenAIChatModelSettings | None
+    ) = None,
+    output_type: Any = BuildReport,
     harness: HarnessConfig | None = None,
     judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
     judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS,
@@ -939,7 +1070,9 @@ def build_builder_agent(
                     agent=Agent(
                         judge_model,
                         instructions=JUDGE_INSTRUCTIONS,
-                        model_settings=OpenAIResponsesModelSettings(
+                        model_settings=judge_settings
+                        if judge_settings is not None
+                        else OpenAIResponsesModelSettings(
                             openai_reasoning_effort=judge_reasoning_effort,
                             thinking_summary=True,
                         ),
@@ -1013,7 +1146,7 @@ def build_builder_agent(
     return Agent(
         model,
         deps_type=AdmissionDeps,
-        output_type=BuildReport,
+        output_type=output_type,
         instructions=_BUILDER.format(ponytail=load_ponytail_text()),
         model_settings=settings,
         retries={
@@ -1101,7 +1234,7 @@ def build_role_agents(
         raise ValueError(
             "gate=None requires explicit FunctionModels for every role"
         )
-    resolved = dict(models) if models is not None else _azure_models(config)
+    resolved = dict(models) if models is not None else _role_models(config)
     missing = [
         role.value
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
@@ -1142,18 +1275,39 @@ def build_role_agents(
             ),
         )
 
-    def settings(
-        role: Role,
+    def is_nim(role: Role, model: Model) -> bool:
+        # Only a real NIM chat model gets NIM request shaping;
+        # explicit fake models (test/canary seam) keep the
+        # existing settings/output contract untouched.
+        return (
+            config.for_role(role).provider == "nvidia-nim"
+            and isinstance(model, OpenAIChatModel)
+        )
+
+    def settings_for(
+        role: Role, model: Model
     ) -> OpenAIResponsesModelSettings | OpenAIChatModelSettings | None:
         if gate is None:
             return None
-        if isinstance(resolved[role], OpenAIChatModel):
+        if is_nim(role, model):
+            # NIM does not take OpenAI reasoning-effort values:
+            # omit uniformly, logged, never send the enum and
+            # never guess a per-model substitute (issue #261).
+            _LOG.info(
+                "reasoning effort omitted provider=nvidia-nim "
+                "role=%s model=%s desired=%s",
+                role.value,
+                config.for_role(role).deployment,
+                config.for_role(role).reasoning_effort,
+            )
+            return OpenAIChatModelSettings(max_retries=0)
+        if isinstance(model, OpenAIChatModel):
             return OpenAIChatModelSettings(
-                openai_reasoning_effort=effort_for(role, resolved[role]),
+                openai_reasoning_effort=effort_for(role, model),
                 max_retries=0,
             )
         return OpenAIResponsesModelSettings(
-            openai_reasoning_effort=effort_for(role, resolved[role]),
+            openai_reasoning_effort=effort_for(role, model),
             thinking_summary=True,
             max_retries=0,
             cache=True,
@@ -1161,15 +1315,39 @@ def build_role_agents(
             openai_truncation="disabled",
         )
 
+    def settings(
+        role: Role,
+    ) -> OpenAIResponsesModelSettings | OpenAIChatModelSettings | None:
+        return settings_for(role, resolved[role])
+
+    def output_for(role: Role, default: Any) -> Any:
+        """Structured output mode per provider.
+
+        Foundry keeps the existing tool-output contract. NIM
+        uses PromptedOutput: response_format json_object (the
+        shape smoke-verified on NIM) with the schema in the
+        prompt, not strict json_schema and not a final_result
+        tool the model was never verified to call (issue #261).
+        Content is the payload; reasoning_content rides as a
+        separate ThinkingPart and cannot corrupt the JSON.
+        """
+        if is_nim(role, resolved[role]):
+            return PromptedOutput(default)
+        return default
+
     judge_model: Model | None = None
+    judge_settings: (
+        OpenAIResponsesModelSettings | OpenAIChatModelSettings | None
+    ) = None
     if gate is not None and config.judge_enabled:
         reviewer_model = resolved[Role.REVIEWER]
         if isinstance(reviewer_model, (OpenAIResponsesModel, OpenAIChatModel)):
-            # Judge provider by its own registry endpoint; reviewer
-            # host may differ (chat vs responses).
-            judge_model = _azure_model(config, config.judge.deployment)
+            # Judge provider by its own selection; reviewer host
+            # may differ (chat vs responses, Foundry vs NIM).
+            judge_model = _provider_model(config, config.judge)
+            judge_settings = settings_for(Role.JUDGE, judge_model)
         else:
-            # Explicit test models have no Azure deployment routing.
+            # Explicit test models have no provider routing.
             judge_model = reviewer_model
 
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
@@ -1177,7 +1355,7 @@ def build_role_agents(
         planner=Agent(
             resolved[Role.PLANNER],
             deps_type=AdmissionDeps,
-            output_type=Plan,
+            output_type=output_for(Role.PLANNER, Plan),
             instructions=_PLANNER.format(ponytail=ponytail),
             model_settings=settings(Role.PLANNER),
             retries={
@@ -1197,11 +1375,9 @@ def build_role_agents(
             settings=settings(Role.BUILDER),
             judge_model=judge_model,
             judge_deployment=config.judge.deployment,
-            judge_reasoning_effort=(
-                effort_for(Role.JUDGE, judge_model)
-                if judge_model is not None
-                else config.judge.reasoning_effort
-            ),
+            judge_reasoning_effort=config.judge.reasoning_effort,
+            judge_settings=judge_settings,
+            output_type=output_for(Role.BUILDER, BuildReport),
             harness=config.harness,
             judge_spend_threshold_usd=config.judge_spend_threshold_usd,
             judge_window_tokens=config.judge_window_tokens,
@@ -1227,7 +1403,7 @@ def build_role_agents(
         fault_router=Agent(
             resolved[Role.REVIEWER],
             deps_type=AdmissionDeps,
-            output_type=FaultRoute,
+            output_type=output_for(Role.REVIEWER, FaultRoute),
             instructions=_FAULT_ROUTER,
             model_settings=settings(Role.REVIEWER),
             retries={
@@ -1244,7 +1420,9 @@ def build_role_agents(
         auditor=Agent(
             resolved[Role.AUDITOR],
             deps_type=AdmissionDeps,
-            output_type=[Prescription, type(None)],
+            output_type=output_for(
+                Role.AUDITOR, [Prescription, type(None)]
+            ),
             instructions=_AUDITOR.format(ponytail=ponytail),
             model_settings=settings(Role.AUDITOR),
             retries={

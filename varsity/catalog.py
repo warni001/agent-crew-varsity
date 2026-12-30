@@ -108,6 +108,8 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field
 
 from varsity.prices import (
+    NIM_DEFAULT_BASE_URL,
+    PROVIDERS,
     REASONING_EFFORTS,
     DeploymentPrices,
     PriceTable,
@@ -560,8 +562,25 @@ def refresh_table(
     has no complete row for; the input table is left untouched, so a
     failed refresh never leaves stale rows looking fresh.
     """
+    # NIM entries price at $0 free tier, never from the Azure
+    # catalog (issue #261): a default refresh skips them, an
+    # explicit request for one fails loud instead of repricing
+    # it from Azure meters.
+    if deployments is not None:
+        nim = sorted(
+            d for d in deployments
+            if (entry := table.deployments.get(d)) is not None
+            and entry.provider == "nvidia-nim"
+        )
+        if nim:
+            raise CatalogError(
+                "nvidia-nim deployments do not refresh from the "
+                "Azure catalog: " + ", ".join(nim) + " (nothing written)"
+            )
     wanted = dict(deployments) if deployments is not None else {
-        d: table.catalog_names.get(d, d) for d in table.deployments
+        d: table.catalog_names.get(d, d)
+        for d, entry in table.deployments.items()
+        if entry.provider == "foundry"
     }
     tiered = frozenset(d for d, e in table.deployments.items() if e.tiered)
     zones: dict[str, str] = {}
@@ -1166,6 +1185,80 @@ def discover_entry(
     return entry, derived, aliases
 
 
+def fetch_nim_model_ids(
+    base_url: str,
+    api_key: str,
+    *,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> set[str]:
+    """Model IDs NIM serves this key: GET {base}/models, data[].id only.
+
+    Presence in that list is the whole discovery gate (issue
+    #261): capability flags are asymmetric across models and
+    are never read. The key rides the Authorization header,
+    never argv, logs, or error text.
+    """
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/models",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with opener(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        # Status/reason only: an error body could echo request
+        # material, and the key must never reach a log.
+        detail = getattr(exc, "code", None) or type(exc).__name__
+        raise CatalogError(
+            f"NIM model discovery failed ({detail}); refusing to "
+            "guess the catalog (nothing written)"
+        ) from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise CatalogError(
+            "NIM /models returned no data list; refusing to guess "
+            "the catalog (nothing written)"
+        )
+    return {
+        row["id"]
+        for row in data
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+
+
+def _nim_entry(name: str) -> DeploymentPrices:
+    """Registry entry for a NIM model discovery confirmed present.
+
+    $0/$0/$0 is the free-tier price, recorded explicitly
+    (cached/cache-write included, so cache tokens price $0
+    instead of failing as unpriceable); supported_efforts []
+    records that reasoning_effort is omitted for NIM.
+    """
+    return DeploymentPrices(
+        format="NVIDIA NIM",
+        model=name,
+        version="",
+        provider="nvidia-nim",
+        endpoint="chat",
+        tiered=False,
+        capacity_unit="rpm",
+        sku="free-tier",
+        supported_efforts=[],
+        tiers=[
+            PriceTier(
+                min_input_tokens=0,
+                input_per_million=Decimal(0),
+                output_per_million=Decimal(0),
+                cached_input_per_million=Decimal(0),
+                cache_write_per_million=Decimal(0),
+            )
+        ],
+    )
+
+
 def resolve_deployments(
     store: RegistryStore | None,
     env: Mapping[str, str],
@@ -1174,26 +1267,40 @@ def resolve_deployments(
     foundry: list[_FoundryEntry] | None = None,
     usage_limits: Mapping[str, float] | None = None,
     items: list[CatalogItem] | None = None,
+    nim_model_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], PriceTable]:
     """Selected model deployments for deploy.sh, discovering unknowns.
 
-    Selections/capacities come from env (per-role overrides fall
-    back to the role model/capacity; the judge is independent).
-    The registry is read from storage; known entries with a
-    recorded effort capability resolve with no Foundry/catalog
-    call. Unknown selections (and known entries predating
-    effort discovery, backfilled capability-only) are
-    discovered (Foundry + quota +
-    catalog) and written to the storage registry before
-    returning, so selection proceeds in the same deploy run; any
-    discovery failure raises CatalogError and writes nothing.
+    Selections/providers/capacities come from env (per-role
+    overrides fall back to the role model/provider/capacity;
+    the judge is independent). The registry is read from
+    storage; known Foundry entries with a recorded effort
+    capability resolve with no Foundry/catalog call. Unknown
+    Foundry selections (and known entries predating effort
+    discovery, backfilled capability-only) are discovered
+    (Foundry + quota + catalog) and written to the storage
+    registry before returning, so selection proceeds in the
+    same deploy run; any discovery failure raises CatalogError
+    and writes nothing.
+
+    NIM selections (issue #261) need no capacity claim and no
+    Foundry deployment: every deploy queries NIM /models
+    (catalog rotates; a selected ID that disappeared fails
+    loud, known entry or not) and unknown NIM models get a $0
+    chat registry entry. The key comes from
+    VARSITY_NVIDIA_NIM_API_KEY in env (deploy.sh reads the Key
+    Vault secret nvidia-nim-api-key into it for this step
+    only); ``nim_model_ids`` injects the discovered set in
+    tests. A selection whose provider disagrees with the
+    stored registry entry fails loud: no silent provider switch.
+
     ``store=None`` is first bootstrap, when no spend table exists
     yet: resolution runs against an empty registry, discovery
-    happens in
-    memory, and the caller writes the returned table to storage
-    after the deployment creates the table (merge_registry). The
-    working tree is never modified. Diagnostics go to stderr;
-    returns (bicep deployments array, final registry table).
+    happens in memory, and the caller writes the returned table
+    to storage after the deployment creates the table
+    (merge_registry). The working tree is never modified.
+    Diagnostics go to stderr; returns (bicep deployments array
+    -- Foundry selections only, final registry table).
     """
     role_model = env.get("VARSITY_ROLE_MODEL", "")
     judge_model = env.get("VARSITY_JUDGE_MODEL", "")
@@ -1202,13 +1309,44 @@ def resolve_deployments(
             "VARSITY_ROLE_MODEL and VARSITY_JUDGE_MODEL must be set "
             "(deploy.sh supplies the defaults)"
         )
-    selections: dict[str, str] = {}
+
+    def provider(var: str, fallback_var: str | None = None) -> str:
+        source = var
+        raw = env.get(var)
+        if raw is None and fallback_var is not None:
+            source = fallback_var
+            raw = env.get(fallback_var)
+        selected = (raw or "foundry").strip().lower()
+        if selected not in PROVIDERS:
+            raise CatalogError(
+                f"{source} must be one of {list(PROVIDERS)}, got {selected!r}"
+            )
+        return selected
+
+    selections: dict[str, tuple[str, str]] = {}
     for role in ("PLANNER", "BUILDER", "REVIEWER", "AUDITOR"):
-        selections[role.lower()] = env.get(f"VARSITY_{role}_MODEL") or role_model
-    selections["judge"] = judge_model
+        selections[role.lower()] = (
+            env.get(f"VARSITY_{role}_MODEL") or role_model,
+            provider(f"VARSITY_{role}_PROVIDER", "VARSITY_ROLE_PROVIDER"),
+        )
+    selections["judge"] = (judge_model, provider("VARSITY_JUDGE_PROVIDER"))
+
+    # One registry key per model name: the same name selected
+    # under two providers cannot both be the priced identity.
+    by_name: dict[str, str] = {}
+    for name, selected_provider in selections.values():
+        prior = by_name.setdefault(name, selected_provider)
+        if prior != selected_provider:
+            raise CatalogError(
+                f"model {name!r} is selected under both {prior!r} "
+                f"and {selected_provider!r}; one registry entry "
+                "cannot price both (nothing written)"
+            )
 
     capacities: dict[str, int] = {}
-    for role, name in selections.items():
+    for role, (name, selected_provider) in selections.items():
+        if selected_provider != "foundry":
+            continue  # NIM: no Azure capacity claim to make
         if role == "judge":
             var, raw = "VARSITY_JUDGE_CAPACITY", env.get("VARSITY_JUDGE_CAPACITY")
         else:
@@ -1229,8 +1367,54 @@ def resolve_deployments(
         capacities[name] = max(capacities.get(name, 0), capacity)
 
     table = ensure_registry(store).table if store is not None else empty_table()
-    # Unknown selections, plus known entries predating effort
-    # discovery (supported_efforts None): both go through
+    for name, selected_provider in by_name.items():
+        stored = table.deployments.get(name)
+        if stored is not None and stored.provider != selected_provider:
+            raise CatalogError(
+                f"model {name!r} is registered to provider "
+                f"{stored.provider!r} but config selects "
+                f"{selected_provider!r}; refusing a silent provider "
+                "switch (nothing written)"
+            )
+
+    discovered: dict[str, DeploymentPrices] = {}
+    discovered_names: dict[str, str] = {}
+    discovered_aliases: dict[str, str] = {}
+
+    nim_names = [n for n, prov in by_name.items() if prov == "nvidia-nim"]
+    if nim_names:
+        if nim_model_ids is None:
+            api_key = env.get("VARSITY_NVIDIA_NIM_API_KEY", "").strip()
+            if not api_key:
+                raise CatalogError(
+                    "VARSITY_NVIDIA_NIM_API_KEY not set; NIM discovery "
+                    "needs the Key Vault secret nvidia-nim-api-key "
+                    "(deploy.sh reads it for this step; nothing written)"
+                )
+            nim_model_ids = fetch_nim_model_ids(
+                env.get("VARSITY_NIM_BASE_URL") or NIM_DEFAULT_BASE_URL,
+                api_key,
+            )
+        absent = [n for n in nim_names if n not in nim_model_ids]
+        if absent:
+            raise CatalogError(
+                "selected NIM model(s) not in the NIM /models list: "
+                + ", ".join(sorted(absent))
+                + "; the catalog rotates and discovery failing loud "
+                "is the intended behavior (nothing written)"
+            )
+        for name in nim_names:
+            stored = table.deployments.get(name)
+            if stored is None or stored.supported_efforts is None:
+                discovered[name] = _nim_entry(name)
+                print(
+                    f"discovered {name!r}: provider=nvidia-nim "
+                    "endpoint=chat rates=$0 supported_efforts=[]",
+                    file=sys.stderr,
+                )
+
+    # Unknown Foundry selections, plus known entries predating
+    # effort discovery (supported_efforts None): both go through
     # discovery, the latter only to backfill the capability --
     # identity, SKU, and rates already in storage stay
     # authoritative, and runtime fails loud until backfilled.
@@ -1247,9 +1431,6 @@ def resolve_deployments(
             usage_limits if usage_limits is not None else _usage_limits(location)
         )
         meters = dedup_meters(items if items is not None else fetch_catalog())
-        discovered: dict[str, DeploymentPrices] = {}
-        discovered_names: dict[str, str] = {}
-        discovered_aliases: dict[str, str] = {}
         for name in unknown:
             entry, display, new_aliases = discover_entry(
                 name,
@@ -1273,16 +1454,25 @@ def resolve_deployments(
                 file=sys.stderr,
             )
 
+    if discovered:
         def merge(current: PriceTable) -> PriceTable:
             # Add only what storage still lacks: an entry a
             # concurrent writer landed (or refreshed) wins over
             # this run's discovery-time copy. A stored entry
             # missing only its effort capability keeps its
             # identity/SKU/rates and takes the discovered
-            # supported_efforts -- backfill, not rediscovery.
+            # supported_efforts -- backfill, not rediscovery. A
+            # stored entry under a different provider is a
+            # conflict, never an overwrite.
             deployments = {**discovered, **current.deployments}
             for name, entry in discovered.items():
                 stored = current.deployments.get(name)
+                if stored is not None and stored.provider != entry.provider:
+                    raise CatalogError(
+                        f"model {name!r} is registered to provider "
+                        f"{stored.provider!r}, discovered as "
+                        f"{entry.provider!r} (nothing written)"
+                    )
                 if stored is not None and stored.supported_efforts is None:
                     deployments[name] = stored.model_copy(
                         update={
@@ -1313,13 +1503,20 @@ def resolve_deployments(
             )
 
     resolved: list[dict[str, Any]] = []
-    for role, name in selections.items():
+    for role, (name, selected_provider) in selections.items():
         entry = table.deployments[name]
-        print(
-            f"{role}: {name} capacity {capacities[name]} "
-            f"{entry.capacity_unit} sku {entry.sku}",
-            file=sys.stderr,
-        )
+        if selected_provider == "nvidia-nim":
+            print(
+                f"{role}: {name} provider nvidia-nim "
+                "(no Foundry deployment)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"{role}: {name} capacity {capacities[name]} "
+                f"{entry.capacity_unit} sku {entry.sku}",
+                file=sys.stderr,
+            )
     for name, capacity in capacities.items():
         entry = table.deployments[name]
         resolved.append(
@@ -1451,7 +1648,9 @@ def main(
             return 0
         table = ensure_registry(store).table
         deployments = {
-            d: table.catalog_names.get(d, d) for d in table.deployments
+            d: table.catalog_names.get(d, d)
+            for d, entry in table.deployments.items()
+            if entry.provider == "foundry"
         }
         for spec in args.model:
             deployment, display = _parse_model_spec(spec)

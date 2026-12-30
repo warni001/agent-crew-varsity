@@ -4,7 +4,7 @@ Copied from agent-crew's working model (crew/__main__.py ``_smoke``,
 crew/clients.py ``build_smoke_client``): a separate manual Job whose
 only job is the deploy check, so no real task can satisfy or fail
 it. One small model call through the SAME role-model wiring the
-pipeline uses (varsity.agents._azure_models: classic endpoint,
+pipeline uses (varsity.agents._role_models: classic endpoint,
 /openai/v1/, retries off), a Table write/read probe, and a $0 spend
 accrual write + read-back -- the read-back exercises the live
 EntityProperty shapes the fakes missed (Dec 15, 2026: build stage
@@ -46,7 +46,7 @@ async def _model_call(env: Mapping[str, str]) -> str:
     from pydantic_ai import Agent
     from pydantic_ai.settings import ModelSettings
 
-    from varsity.agents import AgentConfig, _azure_models
+    from varsity.agents import AgentConfig, _role_models
     from varsity.models import Role
 
     # Endpoint lookup reads the storage registry (#236); the
@@ -60,7 +60,7 @@ async def _model_call(env: Mapping[str, str]) -> str:
         config = AgentConfig.from_env(
             env, CachedPriceTable.from_store(store)
         )
-        model = _azure_models(config)[Role.PLANNER]
+        model = _role_models(config)[Role.PLANNER]
     finally:
         store.close()
     agent: Agent[None, str] = Agent(

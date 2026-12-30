@@ -196,6 +196,11 @@ def create_sandbox_app(
         raise ValueError("session public key must be Ed25519")
     workspace = root or Path(VIRTUAL_ROOT)
     state: dict[str, _Session | None] = {"session": None}
+    # Admission whose session setup is in flight off-loop
+    # (issue #220): creates refuse busy against it exactly as
+    # against a live session, without holding the lock (or the
+    # event loop) across archive extraction.
+    creating: dict[str, str | None] = {"admission_id": None}
     consumed: set[str] = set()
     lock = threading.Lock()
     app = FastAPI(title="varsity-sandbox", docs_url=None, redoc_url=None, openapi_url=None)
@@ -247,13 +252,18 @@ def create_sandbox_app(
             with lock:
                 session.releasing = False
             return False
-        with lock:
-            try:
-                _wipe(workspace)
-            except OSError:
+        try:
+            # Wipe off-loop (issue #220): a large tree must not
+            # block health/liveness. The session stays installed
+            # (busy) until the wipe lands, so no create can race
+            # into a half-wiped workspace.
+            await asyncio.to_thread(_wipe, workspace)
+        except OSError:
+            with lock:
                 session.releasing = False
-                _LOG.exception("workspace wipe failed releasing session")
-                return False
+            _LOG.exception("workspace wipe failed releasing session")
+            return False
+        with lock:
             if state["session"] is session:
                 state["session"] = None
             session.shells.clear()
@@ -262,7 +272,8 @@ def create_sandbox_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
-        return {"status": "ok", "busy": str(state["session"] is not None).lower()}
+        busy = state["session"] is not None or creating["admission_id"] is not None
+        return {"status": "ok", "busy": str(busy).lower()}
 
     @app.get("/tools")
     async def tools() -> dict[str, Any]:
@@ -326,11 +337,19 @@ def create_sandbox_app(
                     "workspace not released",
                 )
         with lock:
-            if state["session"] is not None:
-                raise HTTPException(409, f"busy admission={state['session'].admission_id}")
+            busy_admission = (
+                state["session"].admission_id
+                if state["session"] is not None
+                else creating["admission_id"]
+            )
+            if busy_admission is not None:
+                raise HTTPException(409, f"busy admission={busy_admission}")
             if body.session_id in consumed:
                 raise HTTPException(409, "session id already consumed")
             consumed.add(body.session_id)
+            creating["admission_id"] = body.admission_id
+
+        def setup() -> None:
             try:
                 _wipe(workspace)
                 archive = base64.b64decode(body.checkout_archive_b64, validate=True)
@@ -346,17 +365,44 @@ def create_sandbox_app(
                 for path in workspace.rglob("*"):
                     if path.is_file() and _is_secret_filename(path.relative_to(workspace).parts):
                         path.unlink()
-            except Exception as exc:
+            except Exception:
                 _wipe(workspace)
-                raise HTTPException(503, f"session setup failed: {redact(str(exc))}") from None
+                raise
+
+        try:
+            # Setup awaits off-loop (issue #220): archive
+            # extraction must not block health/liveness. The
+            # creating reservation above keeps concurrent creates
+            # busy-refused while setup runs.
+            await asyncio.to_thread(setup)
+        except Exception as exc:
+            with lock:
+                creating["admission_id"] = None
+            raise HTTPException(503, f"session setup failed: {redact(str(exc))}") from None
+        with lock:
             state["session"] = _Session(
                 session_id=body.session_id,
                 admission_id=body.admission_id,
                 token_hash=body.token_hash,
                 worker=SandboxWorker(workspace),
             )
+            creating["admission_id"] = None
         _LOG.info("sandbox session created admission=%s", body.admission_id)
         return {"session_id": body.session_id}
+
+    @app.get("/sessions/{session_id}")
+    async def get_session(
+        session_id: str, authorization: str | None = Header(default=None)
+    ) -> dict[str, str]:
+        # Identity query for create reconciliation (issue #220):
+        # bearer token proves possession; the admission id lets
+        # the creator verify this is its session before adopting
+        # it instead of creating a second one.
+        session = current(session_id, authorization, allow_expired=True)
+        return {
+            "session_id": session.session_id,
+            "admission_id": session.admission_id,
+        }
 
     @app.post("/sessions/{session_id}/keepalive")
     async def keepalive(session_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
@@ -578,9 +624,13 @@ class HttpSandboxTransport:
 
 async def create_http_session(
     *, base_url: str, admission_id: str, checkout_archive: bytes,
-    private_key_pem: str, client: Any = None,
+    private_key_pem: str, client: Any = None, deadline: float | None = None,
 ) -> HttpSandboxTransport:
     import httpx
+    # Session identity is minted once for this admission
+    # (issue #220): a transport failure does not mint a second
+    # identity -- the retry reconciles by querying for this
+    # session first and adopts it if the create landed.
     session_id = uuid4().hex
     token = secrets.token_urlsafe(32)
     if len(checkout_archive) > MAX_MESSAGE_BYTES * 3 // 4:
@@ -588,24 +638,82 @@ async def create_http_session(
         # capped like export_tree; upgrade to chunked upload when a
         # real checkout exceeds the cap.
         raise WorkspaceUnavailableError("checkout archive exceeds size limit")
-    create = sign_session(private_key_pem, SessionCreate(
-        admission_id=admission_id, session_id=session_id,
-        checkout_archive_b64=base64.b64encode(checkout_archive).decode(),
-        checkout_sha256=hashlib.sha256(checkout_archive).hexdigest(),
-        token_hash=hashlib.sha256(token.encode()).hexdigest(),
-        expires_at=time.time() + SIGNATURE_EXPIRY_SECONDS, signature_b64=""))
+    base = base_url.rstrip("/")
     http = client or httpx.AsyncClient(timeout=180)
-    try:
-        resp = await http.post(f"{base_url.rstrip('/')}/sessions",
-                               json=json.loads(create.model_dump_json()), timeout=180)
-    except Exception:
+
+    def remaining() -> float:
+        # Existing 180s create bound, capped by the admission
+        # deadline when one is passed (issue #220).
+        if deadline is None:
+            return 180.0
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise WorkspaceUnavailableError(
+                "admission deadline exceeded before sandbox session-create"
+            )
+        return min(180.0, left)
+
+    async def fail(exc: Exception) -> Exception:
         if client is None:
             await http.aclose()
-        raise
-    if resp.status_code != 201:
-        if client is None:
-            await http.aclose()
-        raise WorkspaceUnavailableError(f"sandbox session-create failed {resp.status_code}: {redact(resp.text[:500])}")
+        return exc
+
+    resp = None
+    for attempt in range(2):
+        create = sign_session(private_key_pem, SessionCreate(
+            admission_id=admission_id, session_id=session_id,
+            checkout_archive_b64=base64.b64encode(checkout_archive).decode(),
+            checkout_sha256=hashlib.sha256(checkout_archive).hexdigest(),
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+            expires_at=time.time() + SIGNATURE_EXPIRY_SECONDS, signature_b64=""))
+        try:
+            resp = await http.post(f"{base}/sessions",
+                                   json=json.loads(create.model_dump_json()),
+                                   timeout=remaining())
+            break
+        except httpx.TransportError as exc:
+            # The create may have landed with its response lost.
+            # Query by identity before creating another session:
+            # adopt ours, recreate only on a proven 404, and fail
+            # loud if the query itself cannot prove either.
+            try:
+                probe = await http.get(
+                    f"{base}/sessions/{session_id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=min(30.0, remaining()),
+                )
+            except Exception:
+                raise await fail(WorkspaceUnavailableError(
+                    "sandbox session-create transport failed and "
+                    "identity reconciliation could not prove whether "
+                    f"it landed: {type(exc).__name__}: {redact(str(exc))}"
+                )) from None
+            adopted = False
+            if probe.status_code == 200:
+                try:
+                    adopted = probe.json().get("admission_id") == admission_id
+                except ValueError:
+                    adopted = False
+            if adopted:
+                _LOG.warning(
+                    "sandbox session-create response lost; adopted "
+                    "existing session admission=%s", admission_id,
+                )
+                resp = probe
+                break
+            if probe.status_code != 404 or attempt == 1:
+                raise await fail(WorkspaceUnavailableError(
+                    "sandbox session-create transport failed; identity "
+                    f"query returned {probe.status_code}, not recreating"
+                )) from None
+            # Proven absent: recreate under the same identity.
+        except Exception as exc:
+            raise await fail(exc) from None
+    assert resp is not None
+    if resp.status_code not in (200, 201):
+        raise await fail(WorkspaceUnavailableError(
+            f"sandbox session-create failed {resp.status_code}: {redact(resp.text[:500])}"
+        ))
     # A client minted here is owned by the transport and closed by
     # transport.close(); a caller-supplied client stays the caller's.
     transport = HttpSandboxTransport(base_url=base_url, session_id=session_id, token=token,

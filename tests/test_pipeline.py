@@ -447,7 +447,7 @@ def make_pipeline(
     async def workspace_factory(admission: Admission) -> FakeWorkspace:
         return workspace
 
-    async def sandbox_factory(root: Path, admission: Admission) -> FakeSandbox:
+    async def sandbox_factory(root: Path, admission: Admission, deadline: float) -> FakeSandbox:
         events.append("sandbox")
         sandbox = FakeSandbox(events, results, root)
         sandbox.export_error = export_error
@@ -1131,7 +1131,7 @@ async def test_missing_collaborator_approval_ships_ready_not_armed(
     github.reviews = []
     pipeline = _bound_spent_ship(pipeline)
     state = _ship_state(tmp_path, github, workspace)
-    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
@@ -1157,7 +1157,7 @@ async def test_unusable_approval_does_not_arm(
     setattr(github, knob, value)
     pipeline = _bound_spent_ship(pipeline)
     state = _ship_state(tmp_path, github, workspace)
-    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
@@ -1261,7 +1261,7 @@ async def test_ci_pending_past_watch_bound_ships_ready(tmp_path: Path) -> None:
         config=PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0.05),
     )
     state = _ship_state(tmp_path, github, workspace)
-    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
@@ -1282,7 +1282,7 @@ async def test_armed_pending_past_watch_bound_reports_armed(
         config=PipelineConfig(auto_merge_arming=True, ship_poll_seconds=0.05),
     )
     state = _ship_state(tmp_path, github, workspace)
-    state.started -= 59 * 60 - 0.2  # watch bound nearly spent
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
     await pipeline.fence.admit(ADMISSION.admission_id)
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)

@@ -155,15 +155,25 @@ class SandboxWorker:
         with self._cond:
             self._closed = True
             procs = list(self._active)
+        # Terminate, bounded grace, kill, reap (issue #220): a
+        # shell that handles SIGTERM gets to exit cleanly; one
+        # that ignores it is SIGKILLed inside the same bound.
+        # Grace is half the caller's existing timeout, no new
+        # number. wait() reaps: no zombie survives either path.
         for proc in procs:
-            _kill_tree(proc)
+            _terminate_tree(proc)
+        grace_deadline = time.monotonic() + timeout / 2
         for proc in procs:
             try:
-                proc.wait(timeout=max(0.0, min(5.0, deadline - time.monotonic())))
+                proc.wait(
+                    timeout=max(0.0, grace_deadline - time.monotonic())
+                )
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill_tree(proc)
                 try:
-                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    proc.wait(
+                        timeout=max(0.0, deadline - time.monotonic())
+                    )
                 except subprocess.TimeoutExpired:
                     return False
         with self._cond:
@@ -505,10 +515,20 @@ def _collect_output(
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-    # Shell exit does not end the command's process group: background
-    # children may hold pipes and write later. Kill group always,
-    # then bounded drain joins (timeout is a real bound).
-    _kill_tree(proc)
+    if timed_out:
+        # Terminate, bounded grace, kill, reap (issue #220).
+        # Grace reuses the drain bound below; a TERM-ignoring
+        # command delays its timeout verdict by at most that.
+        _terminate_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+    else:
+        # Shell exit does not end the command's process group:
+        # background children may hold pipes and write later.
+        # Kill group always, then bounded drain joins.
+        _kill_tree(proc)
     proc.wait()
     deadline = time.monotonic() + 5
     for thread in threads:
@@ -525,6 +545,13 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         proc.kill()
+
+
+def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
 
 
 # -- tree archives ------------------------------------------------------

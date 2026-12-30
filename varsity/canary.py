@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
@@ -38,6 +39,7 @@ from varsity.failures import redact
 from varsity.github import PullRequest
 from varsity.models import Admission, AdmissionDeps, Role
 from varsity.pipeline import GitWorkspace, SandboxFactory, WorkspaceFactory
+from varsity.sandbox import TASK_LIMIT
 
 _LOG = logging.getLogger("varsity.canary")
 
@@ -96,7 +98,11 @@ async def run_canary(
         await workspace.prepare(admission)
 
         _stage("sandbox_launch")
-        session = await sandbox_factory(workspace.root, admission)
+        session = await sandbox_factory(
+            workspace.root,
+            admission,
+            time.monotonic() + TASK_LIMIT.total_seconds(),
+        )
         try:
             backend = session.backend
             _stage("builder_workflow", f"file={filename}")

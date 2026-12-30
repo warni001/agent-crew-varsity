@@ -145,11 +145,27 @@ class RemoteSandboxBackend(
         execution_id: str,
         audit: AuditSink = _log_audit,
         call_timeout: float = TASK_LIMIT.total_seconds(),
+        deadline: float | None = None,
     ) -> None:
         self._transport = transport
         self._ref = WorkspaceRef(provider="varsity-sandbox", id=execution_id)
         self._audit = audit
         self._call_timeout = call_timeout
+        # One admission deadline (monotonic, issue #220): every
+        # call derives its timeout from the time remaining, never
+        # resets it. None keeps the per-call hang bound only
+        # (canary/tests without an admission clock).
+        self._deadline = deadline
+
+    def _remaining(self) -> float | None:
+        if self._deadline is None:
+            return None
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkspaceTimeoutError(
+                "admission deadline exceeded before sandbox call"
+            )
+        return remaining
 
     @property
     def ref(self) -> WorkspaceRef:
@@ -171,6 +187,9 @@ class RemoteSandboxBackend(
         fast instead of burning the whole ready deadline pinging a
         dead worker (attempts 4-5 waited the full 5 minutes).
         """
+        remaining = self._remaining()
+        if remaining is not None:
+            timeout = min(timeout, remaining)
         deadline = time.monotonic() + timeout
         last: Exception | None = None
         next_status = time.monotonic() + 10
@@ -214,10 +233,16 @@ class RemoteSandboxBackend(
 
     async def _call(self, request: RpcRequest, *, timeout: float | None = None) -> Any:
         started = time.monotonic()
+        effective = self._call_timeout if timeout is None else timeout
+        remaining = self._remaining()
+        if remaining is not None:
+            # Transport may outlive the command timeout by the
+            # existing +30s verdict margin (run_in_directory);
+            # the command itself is capped at the deadline there.
+            margin = 30.0 if request.op == "run" else 0.0
+            effective = min(effective, remaining + margin)
         try:
-            response = await self._transport.call(
-                request, timeout=self._call_timeout if timeout is None else timeout
-            )
+            response = await self._transport.call(request, timeout=effective)
         except BaseException as exc:
             if request.op != "ping":
                 _LOG.warning(
@@ -289,6 +314,12 @@ class RemoteSandboxBackend(
         # worker command runs to its timeout, upgrade to a cancel RPC
         # the worker can receive while a command is in flight.
         audit_command = command if isinstance(command, str) else shlex.join(command)
+        remaining = self._remaining()
+        if remaining is not None:
+            # Command timeout derives from the admission
+            # deadline (issue #220): an unbounded or over-long
+            # shell cannot reset the clock.
+            timeout = remaining if timeout is None else min(timeout, remaining)
         started = time.monotonic()
         try:
             result = await self._call(

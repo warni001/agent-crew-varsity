@@ -365,8 +365,10 @@ async def test_stop_before_claim_journals_nothing(tmp_path: Path) -> None:
 async def test_stop_grace_bounds_cancellation_ignoring_runner(
     tmp_path: Path,
 ) -> None:
-    # Issue #80: a runner that ignores cancellation cannot hold
-    # shutdown past the stop grace; the claim journal still runs.
+    # Issue #80/#220: a runner that ignores cancellation cannot
+    # hold shutdown past the stop grace, and no terminal journal
+    # entry is written while it is still alive; claim staleness
+    # recovers it, same as a hard job death.
     queue = FakeQueue(messages=[_message()])
     stalls: list[tuple[str, str]] = []
     started = asyncio.Event()
@@ -403,7 +405,7 @@ async def test_stop_grace_bounds_cancellation_ignoring_runner(
     await asyncio.wait_for(started.wait(), 1)
     consumer.request_stop()
     await asyncio.wait_for(task, 2)
-    assert stalls == [("adm-1", "claim-1")]
+    assert stalls == []  # runner still alive: nothing journaled
     assert queue.deleted == []
     release.set()
     await asyncio.sleep(0.05)

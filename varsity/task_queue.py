@@ -419,21 +419,27 @@ class TaskQueueConsumer:
                 deadline = time.monotonic() + self._stop_grace_seconds
                 run.cancel()
                 # Half the grace for cancellation, half reserved
-                # for the journal: a cancellation-ignoring runner
-                # must not starve the stall record.
+                # for the journal.
                 done, _ = await asyncio.wait(
                     {run}, timeout=self._stop_grace_seconds / 2
                 )
                 if run not in done:
+                    # Journal ordering (issue #220): no terminal
+                    # entry while the runner is still alive -- it
+                    # may yet spend, push, or arm, and a stall
+                    # record would settle work that never finished.
+                    # Claim staleness is the recovery grammar, same
+                    # as a hard job death.
                     _LOG.error(
                         "admission %s runner ignored cancellation past "
-                        "the stop grace; journaling best-effort",
+                        "the stop grace; no stall journaled while it "
+                        "is still running",
                         admission_id,
                     )
-                else:
-                    # Retrieve cancellation/exception; the stall
-                    # journal below is the record, not the raise.
-                    await asyncio.gather(run, return_exceptions=True)
+                    return
+                # Retrieve cancellation/exception; the stall
+                # journal below is the record, not the raise.
+                await asyncio.gather(run, return_exceptions=True)
                 if self._journal_stall is not None and claim:
                     try:
                         await asyncio.wait_for(

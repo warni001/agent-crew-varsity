@@ -320,7 +320,12 @@ def manifest_read(runner, rg: str) -> dict:
         "--query", "items", "-o", "json",
     ])
     entities = json.loads(out)
-    if not isinstance(entities, list) or not entities:
+    if not isinstance(entities, list):
+        # Only an empty list means no row; anything else is a
+        # malformed response and must not bypass the
+        # never-roll-unrecorded guard (Copilot review, Dec 29).
+        raise RuntimeError("release manifest query not a list")
+    if not entities:
         return {}
     entity = entities[0]
     payload = "".join(
@@ -510,22 +515,28 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         print(f"DEFERRED: cannot write release manifest ({exc}); "
               "never roll unrecorded.", file=sys.stderr)
         return EXIT_OK
+    def defer(message: str) -> int:
+        # Release the lease: settlement dispatch wakes a new
+        # reconciler that must not be blocked by this deferral
+        # (Copilot review, Dec 29, 2026).
+        print(message, file=sys.stderr)
+        manifest_write(runner, rg, {**manifest, "lock_owner": None,
+                                    "lock_expires": None}, now)
+        return EXIT_OK
+
     try:
         live = live_admissions(_admission_payloads(runner, rg), now())
     except Exception as exc:
-        print(
+        return defer(
             f"DEFERRED: cannot read admission liveness ({exc}); "
-            f"pending {[n for n, _ in pending]} stays in Job templates.",
-            file=sys.stderr,
+            f"pending {[n for n, _ in pending]} stays in Job templates."
         )
-        return EXIT_OK
     if live:
-        print(
+        return defer(
             f"DEFERRED: live admission(s) {live}; pending "
             f"{[n for n, _ in pending]} stays in Job templates "
             "until settlement dispatch."
         )
-        return EXIT_OK
     previous_revision = _receiver_revision(runner, rg)
     new_revision = f"{RECEIVER}--{suffix}"
     rolled: list[str] = []

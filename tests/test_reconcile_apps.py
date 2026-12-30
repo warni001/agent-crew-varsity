@@ -65,6 +65,8 @@ def _runner(state: dict[str, Any]) -> Any:
         joined = " ".join(cmd)
         if "storage entity query" in joined:
             if "release-manifest" in joined:
+                if state.get("manifest_raw") is not None:
+                    return state["manifest_raw"]
                 if state["manifest"] is None:
                     return "[]"
                 return json.dumps(
@@ -268,5 +270,22 @@ def test_unknown_admission_status_fails_closed() -> None:
 def test_missing_admission_status_fails_closed() -> None:
     state = _state()
     state["admissions"] = [{"admission_id": "adm-blank"}]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(OLD in image for image in state["apps"].values())
+
+
+def test_live_admission_deferral_releases_lease() -> None:
+    state = _state()
+    state["admissions"] = [{
+        "admission_id": "adm-live", "status": "running",
+        "claimed_at": NOW.isoformat(), "updated_at": NOW.isoformat(),
+    }]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert state["manifest"]["lock_owner"] is None
+
+
+def test_malformed_manifest_response_fails_closed() -> None:
+    state = _state()
+    state["manifest_raw"] = '{"unexpected": true}'
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert all(OLD in image for image in state["apps"].values())

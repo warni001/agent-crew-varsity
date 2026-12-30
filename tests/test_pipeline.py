@@ -64,6 +64,7 @@ from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_worker import export_tree_archive
 from varsity.sandbox_rpc import RpcRequest, RpcResponse
 from varsity.sandbox_worker import tree_fingerprint
+from price_fixture import price_table
 
 PLAN = {
     "files_touched": [{"path": "varsity/x.py", "change_kind": "modify"}],
@@ -409,7 +410,7 @@ def make_pipeline(
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
-    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = gate or SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     workspace = FakeWorkspace(tmp_path, events)
     if changed is not None:
         workspace.changed = changed
@@ -680,7 +681,7 @@ async def test_budget_refuses_before_any_model_call(tmp_path: Path) -> None:
     await store.add_many(
         [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
     )
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     pipeline, _, calls, _ = make_pipeline(tmp_path, gate=gate)
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.REFUSED
@@ -746,7 +747,7 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     text = raw.decode()
     assert load_ponytail_text() == text  # runtime load, identity by construction
 
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     from pydantic_ai.models.test import TestModel
 
     from pydantic_ai.models import Model
@@ -1048,7 +1049,7 @@ async def test_git_env_strips_inherited_git_config(
 def _past_deadline_gate() -> SpendGate:
     return SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         deadline=datetime.now(UTC) - timedelta(seconds=1),
         task_cap_usd=Decimal("3"),
     )
@@ -1364,7 +1365,7 @@ async def test_outcome_cost_unknown_while_own_request_unresolved(
     )
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         ledger=ledger,
         unresolved=unresolved,
         task_cap_usd=Decimal("3"),
@@ -1643,7 +1644,7 @@ async def test_connection_errors_retry_for_each_role(
     )
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         total_stop_usd=None,
         deadline=None,
         task_cap_usd=Decimal("3"),
@@ -1727,7 +1728,7 @@ async def test_rate_limit_rejections_clear_audit_and_admit_next(
     unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         spend_store,
-        PriceTable.load_default(),
+        price_table(),
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
@@ -1805,7 +1806,7 @@ async def test_ambiguous_model_failures_keep_unresolved_flag(
     unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
@@ -1847,7 +1848,7 @@ async def test_connection_retries_exhausted_preserve_original_error(
     unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
@@ -1885,7 +1886,7 @@ async def test_non_connection_error_does_not_retry(
     unresolved = InMemoryUnresolvedRequestStore()
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,

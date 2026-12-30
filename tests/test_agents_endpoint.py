@@ -30,6 +30,7 @@ from varsity.agents import (
 from varsity.gate import SpendGate
 from varsity.models import Role
 from varsity.prices import PriceTable
+from price_fixture import price_table
 
 
 @pytest.mark.parametrize(
@@ -62,7 +63,8 @@ def test_azure_models_client_wiring() -> None:
     # Real construction, no network: the deployed path, not a fake.
     models = _azure_models(
         AgentConfig(
-            foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/"
+            foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/",
+            registry=price_table(),
         )
     )
     assert len(models) == 4
@@ -87,7 +89,7 @@ def test_role_agents_request_reasoning_summaries() -> None:
             "VARSITY_JUDGE_REASONING_EFFORT": "minimal",
         }
     )
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     models: dict[Role, Model] = {
         role: TestModel()
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
@@ -142,6 +144,7 @@ def test_chat_model_uses_foundry_host() -> None:
         AgentConfig(
             foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/",
             planner=flash, builder=flash, reviewer=flash, auditor=flash,
+            registry=price_table(),
         )
     )
     planner = cast(OpenAIChatModel, models[Role.PLANNER])

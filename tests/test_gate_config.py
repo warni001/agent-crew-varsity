@@ -25,6 +25,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 from varsity.gate import AdmissionsBlockedError, GateConfig, SpendGate
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
+from price_fixture import price_table
 
 _TOTAL_KEY = "total|total|*|total"
 _FAR_FUTURE = datetime(2999, 1, 1, tzinfo=UTC)
@@ -37,7 +38,7 @@ def _env(**overrides: str) -> dict[str, str]:
 def _gate(store: InMemorySpendStore, config: GateConfig) -> SpendGate:
     return SpendGate(
         store,
-        PriceTable.load_default(),
+        price_table(),
         task_cap_usd=Decimal("1000"),
         total_stop_usd=config.total_stop_usd,
         deadline=config.deadline,
@@ -181,7 +182,7 @@ def test_invalid_cutoff_refuses_naming_var(raw: str) -> None:
 
 def test_gate_rejects_unenforceable_configured_values() -> None:
     store = InMemorySpendStore()
-    prices = PriceTable.load_default()
+    prices = price_table()
     with pytest.raises(ValueError, match="task_cap_usd"):
         SpendGate(store, prices, task_cap_usd=Decimal("0"))
     with pytest.raises(ValueError, match="task_cap_usd"):
@@ -225,7 +226,7 @@ async def test_no_deprecation_warning_and_warn_at_still_logs(
     # task cap = $1.40; the call costs $1.50) must still log.
     gate = SpendGate(
         InMemorySpendStore(),
-        PriceTable.load_default(),
+        price_table(),
         task_cap_usd=Decimal("2"),
         total_stop_usd=None,
         deadline=None,

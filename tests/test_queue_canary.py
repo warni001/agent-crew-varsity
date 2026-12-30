@@ -66,6 +66,7 @@ from varsity.sandbox_rpc import (
 from varsity.sandbox_worker import tree_fingerprint
 from varsity.settlement import SettlementResult
 from varsity.task_queue import QueueMessage, QueueTaskStarter, TaskQueueConsumer
+from price_fixture import price_table
 
 REPO = "warni001/agent-crew-varsity"
 ROOT = Path(__file__).parents[1]
@@ -336,7 +337,7 @@ def _pipeline(
     transport = FakeTransport()
     workspace = FakeWorkspace(tmp_path, events)
     github = FakeGitHub(events, canonical=canonical)
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     agents = build_role_agents(
         None,
         AgentConfig(foundry_endpoint="https://example.invalid"),
@@ -433,7 +434,8 @@ def _fake_services(record: AdmissionRecord) -> Any:
         github=FakeGitHub([]),
         arm=None,
         settlement=SimpleNamespace(),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
+        registry=price_table(),
         cost_report=cost_report,
     )
 
@@ -586,7 +588,7 @@ async def test_enqueued_and_claimed_markers(
     receiver = ReceiverService(
         journal, KillFence(InMemoryFenceStore(), github), github,  # type: ignore[arg-type]
         QueueTaskStarter(_FakeQueue()),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         repo=REPO, webhook_secret="s", defer_running_to_claim=True,
     )
     with caplog.at_level(logging.INFO):

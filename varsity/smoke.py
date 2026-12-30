@@ -49,8 +49,20 @@ async def _model_call(env: Mapping[str, str]) -> str:
     from varsity.agents import AgentConfig, _azure_models
     from varsity.models import Role
 
-    config = AgentConfig.from_env(env)
-    model = _azure_models(config)[Role.PLANNER]
+    # Endpoint lookup reads the storage registry (#236); the
+    # sync store is only needed to build the model wiring.
+    from varsity.registry import AzureTableRegistryStore, CachedPriceTable
+
+    store = AzureTableRegistryStore.from_table_url(
+        env["VARSITY_SPEND_TABLE_URL"]
+    )
+    try:
+        config = AgentConfig.from_env(
+            env, CachedPriceTable.from_store(store)
+        )
+        model = _azure_models(config)[Role.PLANNER]
+    finally:
+        store.close()
     agent: Agent[None, str] = Agent(
         model,
         output_type=str,

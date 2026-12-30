@@ -23,7 +23,8 @@ meters. When it does not, the tier's cached rate is None -- explicit,
 not stale -- and the price gate then fails closed on cache tokens
 instead of the old fallback to the input rate.
 
-Operator-run, not hot path:
+Operator-run, not hot path (updates the storage registry, #236;
+--table-url or VARSITY_SPEND_TABLE_URL names the spend table):
 
     varsity-refresh-prices [--dry-run] [--model DEPLOYMENT[=DISPLAY] ...]
 
@@ -36,7 +37,11 @@ identity (format/model/version/SKUs) from Foundry
 (``az cognitiveservices usage list``: first known Standard-family
 SKU whose limit covers the capacity claim, else the highest
 limit), rates from this catalog in that SKU's price zone, entry
-written to the registry file, selection proceeds in the same run.
+written to the storage registry (varsity/registry.py), selection
+proceeds in the same run. On first bootstrap, when no spend table
+exists yet, deploy.sh defers that write until after the bicep
+deployment creates the table; the working tree is never modified
+either way.
 Nothing guessed: a model Foundry does not know, no known
 endpoint capability/SKU, or no catalog rate row fails loud
 naming what is
@@ -67,6 +72,12 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field
 
 from varsity.prices import DeploymentPrices, PriceTable, PriceTier
+from varsity.registry import (
+    RegistryStore,
+    empty_table,
+    ensure_registry,
+    update_registry,
+)
 
 # The $filter value must be percent-encoded (spaces, quotes).
 RETAIL_PRICES_URL = (
@@ -347,28 +358,67 @@ def refresh_table(
     )
 
 
-def refresh_file(
-    table_path: Path,
+def refresh_registry(
+    store: RegistryStore,
     items: Iterable[CatalogItem],
     deployments: Mapping[str, str] | None = None,
     *,
     dry_run: bool = False,
 ) -> dict[str, DeploymentPrices]:
-    """Refresh the table file; return {deployment: row} that changed."""
-    table = PriceTable.model_validate(json.loads(table_path.read_text(encoding="utf-8")))
-    refreshed = refresh_table(table, items, deployments)
-    changed = {
+    """Refresh storage registry rates; return {deployment: row} changed.
+
+    Zone-aware via refresh_table (each entry's SKU picks its meter
+    zone). A catalog failure raises before any write, so storage
+    keeps the previous rates rather than a partial refresh.
+    """
+    catalog = list(items)
+    before = ensure_registry(store).table
+    # Validate against the catalog before writing anything; the
+    # CAS mutation re-runs the same pure refresh on the fresh
+    # table if a concurrent writer lands first.
+    refresh_table(before, catalog, deployments)
+    if dry_run:
+        refreshed = refresh_table(before, catalog, deployments)
+    else:
+        refreshed = update_registry(
+            store,
+            lambda table: refresh_table(table, catalog, deployments),
+        )
+    return {
         d: row
         for d, row in refreshed.deployments.items()
-        if table.deployments.get(d) != row
+        if before.deployments.get(d) != row
     }
-    if not dry_run:
-        table_path.write_text(
-            refreshed.model_dump_json(indent=2, exclude_none=True) + "\n",
-            encoding="utf-8",
-        )
-    return changed
 
+
+def merge_registry(store: RegistryStore, incoming: PriceTable) -> PriceTable:
+    """Merge a resolved registry into storage (bootstrap deferral).
+
+    Union of entries; an entry already in storage that differs
+    from the incoming one fails loud instead of overwriting the
+    authoritative registry with a bootstrap-derived copy.
+    """
+
+    def mutate(table: PriceTable) -> PriceTable:
+        conflicts = sorted(
+            name
+            for name, entry in incoming.deployments.items()
+            if name in table.deployments and table.deployments[name] != entry
+        )
+        if conflicts:
+            raise CatalogError(
+                "storage registry already has different entries for: "
+                + ", ".join(conflicts)
+                + " (nothing written; re-run deploy so resolution "
+                "reads storage)"
+            )
+        return PriceTable(
+            deployments={**incoming.deployments, **table.deployments},
+            catalog_names={**incoming.catalog_names, **table.catalog_names},
+            aliases={**incoming.aliases, **table.aliases},
+        )
+
+    return update_registry(store, mutate)
 
 
 # --- Registry discovery + deploy selection resolution (#232) ---
@@ -617,24 +667,31 @@ def discover_entry(
 
 
 def resolve_deployments(
-    registry_path: Path,
+    store: RegistryStore | None,
     env: Mapping[str, str],
     *,
     location: str,
     foundry: list[_FoundryEntry] | None = None,
     usage_limits: Mapping[str, float] | None = None,
     items: list[CatalogItem] | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], PriceTable]:
     """Selected model deployments for deploy.sh, discovering unknowns.
 
     Selections/capacities come from env (per-role overrides fall
     back to the role model/capacity; the judge is independent).
-    Known registry entries resolve with no Azure/catalog call at
-    all. Unknown selections are discovered (Foundry + quota +
-    catalog) and written to the registry file before returning,
-    so selection proceeds in the same deploy run; any discovery
-    failure raises CatalogError and writes nothing. Diagnostics
-    go to stderr; the return value is the bicep deployments array.
+    The registry is read from storage; known entries resolve
+    with no Foundry/catalog
+    call. Unknown selections are discovered (Foundry + quota +
+    catalog) and written to the storage registry before
+    returning, so selection proceeds in the same deploy run; any
+    discovery failure raises CatalogError and writes nothing.
+    ``store=None`` is first bootstrap, when no spend table exists
+    yet: resolution runs against an empty registry, discovery
+    happens in
+    memory, and the caller writes the returned table to storage
+    after the deployment creates the table (merge_registry). The
+    working tree is never modified. Diagnostics go to stderr;
+    returns (bicep deployments array, final registry table).
     """
     role_model = env.get("VARSITY_ROLE_MODEL", "")
     judge_model = env.get("VARSITY_JUDGE_MODEL", "")
@@ -669,9 +726,7 @@ def resolve_deployments(
             raise CatalogError(f"{var}={capacity} must be positive")
         capacities[name] = max(capacities.get(name, 0), capacity)
 
-    table = PriceTable.model_validate(
-        json.loads(registry_path.read_text(encoding="utf-8"))
-    )
+    table = ensure_registry(store).table if store is not None else empty_table()
     unknown = [name for name in capacities if name not in table.deployments]
     if unknown:
         # Fetch each source once, only because discovery needs it.
@@ -680,9 +735,9 @@ def resolve_deployments(
             usage_limits if usage_limits is not None else _usage_limits(location)
         )
         meters = dedup_meters(items if items is not None else fetch_catalog())
-        deployments = dict(table.deployments)
-        catalog_names = dict(table.catalog_names)
-        aliases = dict(table.aliases)
+        discovered: dict[str, DeploymentPrices] = {}
+        discovered_names: dict[str, str] = {}
+        discovered_aliases: dict[str, str] = {}
         for name in unknown:
             entry, display, new_aliases = discover_entry(
                 name,
@@ -692,10 +747,10 @@ def resolve_deployments(
                 usage_limits=limits,
                 meters=meters,
             )
-            deployments[name] = entry
+            discovered[name] = entry
             if display is not None:
-                catalog_names[name] = display
-            aliases.update(new_aliases)
+                discovered_names[name] = display
+            discovered_aliases.update(new_aliases)
             print(
                 f"discovered {name!r}: format={entry.format} "
                 f"model={entry.model} version={entry.version} "
@@ -704,25 +759,33 @@ def resolve_deployments(
                 f"tiered={entry.tiered}",
                 file=sys.stderr,
             )
+
+        def merge(current: PriceTable) -> PriceTable:
+            # Add only what storage still lacks: an entry a
+            # concurrent writer landed (or refreshed) wins over
+            # this run's discovery-time copy.
+            return PriceTable(
+                deployments={**discovered, **current.deployments},
+                catalog_names={**discovered_names, **current.catalog_names},
+                aliases={**discovered_aliases, **current.aliases},
+            )
+
         # Write only after every unknown discovered cleanly.
-        refreshed = PriceTable(
-            deployments=deployments,
-            catalog_names=catalog_names,
-            aliases=aliases,
-        )
-        registry_path.write_text(
-            refreshed.model_dump_json(indent=2, exclude_none=True) + "\n",
-            encoding="utf-8",
-        )
-        table = refreshed
-        print(
-            f"registry updated: {registry_path} -- commit it so the "
-            "runtime image carries the discovered entry (the "
-            "deployment proceeds in this run; pricing/endpoint "
-            "lookup in the running apps reads the registry from "
-            "the image)",
-            file=sys.stderr,
-        )
+        if store is not None:
+            table = update_registry(store, merge)
+            print(
+                "registry updated in storage; runtime reads the "
+                "discovered entry from there",
+                file=sys.stderr,
+            )
+        else:
+            table = merge(table)
+            print(
+                "no spend table yet (first bootstrap); registry "
+                "write deferred until after the deployment "
+                "creates it",
+                file=sys.stderr,
+            )
 
     resolved: list[dict[str, Any]] = []
     for role, name in selections.items():
@@ -744,7 +807,7 @@ def resolve_deployments(
                 "capacity": capacity,
             }
         )
-    return resolved
+    return resolved, table
 
 
 def _parse_model_spec(spec: str) -> tuple[str, str | None]:
@@ -760,59 +823,126 @@ def _parse_model_spec(spec: str) -> tuple[str, str | None]:
     return deployment.strip(), display
 
 
-def main(argv: list[str] | None = None, *, items: list[CatalogItem] | None = None) -> int:
-    """CLI entry point. ``items`` injects a fake catalog in tests.
+def main(
+    argv: list[str] | None = None,
+    *,
+    items: list[CatalogItem] | None = None,
+    store: RegistryStore | None = None,
+) -> int:
+    """CLI entry point. ``items``/``store`` inject fakes in tests.
 
     ``resolve-deployments`` is deploy.sh selection resolution
-    (discovery included); anything else is the price refresh.
+    (discovery included, writing the storage registry);
+    ``write-registry`` merges a resolved registry file into
+    storage (first-bootstrap deferral); anything else is the
+    price refresh, updating storage. No path writes the repo
+    repo file.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "resolve-deployments":
-        resolve_parser = argparse.ArgumentParser(
-            description="Resolve selected model deployments, discovering unknown models into the registry."
+    command = argv[0] if argv and argv[0] in (
+        "resolve-deployments",
+        "write-registry",
+    ) else None
+    if command is not None:
+        argv = argv[1:]
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Model registry in storage (#236): resolve selected "
+            "deployments, write a resolved registry, or refresh "
+            "prices from the Azure Retail Prices catalog."
         )
-        resolve_parser.add_argument("--registry", required=True)
-        resolve_parser.add_argument("--location", required=True)
-        resolve_args = resolve_parser.parse_args(argv[1:])
-        try:
-            resolved = resolve_deployments(
-                Path(resolve_args.registry),
+    )
+    parser.add_argument(
+        "--table-url",
+        default=os.environ.get("VARSITY_SPEND_TABLE_URL", ""),
+        help="spend table URL (default: VARSITY_SPEND_TABLE_URL); "
+        "omit on first bootstrap to defer the registry write",
+    )
+    if command == "resolve-deployments":
+        parser.add_argument("--location", required=True)
+        parser.add_argument(
+            "--registry-out",
+            default="",
+            help="also write the resolved registry JSON here "
+            "(deploy.sh temp file for the bootstrap deferral)",
+        )
+    elif command == "write-registry":
+        parser.add_argument("--registry-file", required=True)
+    else:
+        parser.add_argument(
+            "--dry-run", action="store_true",
+            help="print changes, write nothing",
+        )
+        parser.add_argument(
+            "--model",
+            action="append",
+            default=[],
+            metavar="DEPLOYMENT[=DISPLAY_NAME]",
+            help="add/refresh one deployment (repeatable)",
+        )
+    args = parser.parse_args(argv)
+
+    azure_store = None
+    if store is None and args.table_url:
+        from varsity.registry import AzureTableRegistryStore
+
+        azure_store = AzureTableRegistryStore.from_table_url(args.table_url)
+        store = azure_store
+    try:
+        if command == "resolve-deployments":
+            resolved, table = resolve_deployments(
+                store,
                 os.environ,
-                location=resolve_args.location,
+                location=args.location,
                 items=items,
             )
-        except CatalogError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            if args.registry_out:
+                Path(args.registry_out).write_text(
+                    table.model_dump_json(indent=2, exclude_none=True) + "\n",
+                    encoding="utf-8",
+                )
+            print(json.dumps(resolved))
+            return 0
+        if store is None:
+            print(
+                "error: --table-url or VARSITY_SPEND_TABLE_URL "
+                "required (the registry lives in storage)",
+                file=sys.stderr,
+            )
             return 1
-        print(json.dumps(resolved))
-        return 0
-    parser = argparse.ArgumentParser(description="Refresh model_prices.json from the Azure Retail Prices catalog.")
-    parser.add_argument(
-        "--table",
-        default=str(Path(__file__).with_name("model_prices.json")),
-        help="path to model_prices.json (default: bundled varsity table)",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="print changes, write nothing")
-    parser.add_argument(
-        "--model",
-        action="append",
-        default=[],
-        metavar="DEPLOYMENT[=DISPLAY_NAME]",
-        help="add/refresh one deployment (repeatable)",
-    )
-    args = parser.parse_args(argv)
-    table_path = Path(args.table)
-    table = PriceTable.model_validate(json.loads(table_path.read_text(encoding="utf-8")))
-    deployments = {d: table.catalog_names.get(d, d) for d in table.deployments}
-    try:
+        if command == "write-registry":
+            incoming = PriceTable.model_validate(
+                json.loads(
+                    Path(args.registry_file).read_text(encoding="utf-8")
+                )
+            )
+            merged = merge_registry(store, incoming)
+            print(
+                f"registry in storage: {len(merged.deployments)} "
+                "deployment(s)",
+                file=sys.stderr,
+            )
+            return 0
+        table = ensure_registry(store).table
+        deployments = {
+            d: table.catalog_names.get(d, d) for d in table.deployments
+        }
         for spec in args.model:
             deployment, display = _parse_model_spec(spec)
-            deployments[deployment] = display or table.catalog_names.get(deployment, deployment)
+            deployments[deployment] = (
+                display or table.catalog_names.get(deployment, deployment)
+            )
         catalog = items if items is not None else fetch_catalog()
-        changed = refresh_file(table_path, catalog, deployments, dry_run=args.dry_run)
+        changed = refresh_registry(
+            store, catalog, deployments, dry_run=args.dry_run
+        )
     except CatalogError as exc:
-        print(f"price refresh failed: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if azure_store is not None:
+            azure_store.close()
     for deployment, row in sorted(changed.items()):
         print(f"{deployment}: {row.model_dump_json()}")
         for tier in row.tiers:
@@ -821,7 +951,7 @@ def main(argv: list[str] | None = None, *, items: list[CatalogItem] | None = Non
                     f"  warning: {deployment} tier>={tier.min_input_tokens} has no "
                     "catalog cache rate; gate will fail closed on cache tokens"
                 )
-    verb = "would change (dry run)" if args.dry_run else f"changed in {table_path}"
+    verb = "would change (dry run)" if args.dry_run else "changed in storage registry"
     print(f"{len(changed)} deployment(s) {verb}")
     return 0
 

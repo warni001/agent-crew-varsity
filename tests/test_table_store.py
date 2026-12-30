@@ -70,6 +70,7 @@ from varsity.store import (
     UnresolvedRequestStore,
 )
 
+from price_fixture import price_table
 TOTAL = "total|total|*|total"
 
 
@@ -457,7 +458,7 @@ async def test_ambiguous_failure_blocks_admissions_via_gate() -> None:
     """End to end: ultimately-failed write -> gate blocks admissions."""
     fake = FakeTable()
     store = AzureTableSpendStore(fake)
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     fake.fail_next = [(False, ServiceRequestError("table down"))] * 20
     # Drive the gate's blocking wrapper the way SpendLimits does.
     with pytest.raises(ServiceRequestError):
@@ -477,7 +478,7 @@ async def test_concurrent_admissions_near_stop_line_all_recorded() -> None:
     await store.add_many(
         [SpendEntry(key=TOTAL, usd=Decimal("189.50"), requests=1, token="seed")]
     )
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     await gate.check_admission()  # under the line: admitted
     fake.barrier_next_submits(2)
     await asyncio.gather(
@@ -498,7 +499,7 @@ async def test_read_failure_refuses_rather_than_reading_zero() -> None:
     store = AzureTableSpendStore(BrokenRead())
     with pytest.raises(ServiceRequestError):
         await store.get_many([TOTAL])
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     with pytest.raises(ServiceRequestError):
         await gate.check_admission()
 
@@ -573,7 +574,7 @@ def _durable_gate(
     fake = FakeTable(shared)
     gate = SpendGate(
         AzureTableSpendStore(fake),
-        PriceTable.load_default(),
+        price_table(),
         ledger=ledger,
         unresolved=(
             unresolved
@@ -737,7 +738,7 @@ async def test_mark_failure_does_not_refuse_model_invocation(
     fake = FailingCreate()
     gate = SpendGate(
         AzureTableSpendStore(fake),
-        PriceTable.load_default(),
+        price_table(),
         unresolved=AzureTableUnresolvedRequestStore(fake),
         deadline=None,
         task_cap_usd=Decimal("3"),
@@ -784,7 +785,7 @@ async def test_clear_failure_preserves_response_and_does_not_block() -> None:
     _gate, fake = _durable_gate(shared)
     gate = SpendGate(
         AzureTableSpendStore(fake),
-        PriceTable.load_default(),
+        price_table(),
         unresolved=FailingClearStore(fake),
         task_cap_usd=Decimal("3"),
     )

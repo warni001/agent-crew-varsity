@@ -31,6 +31,7 @@ from varsity.agents import (
 from varsity.gate import SpendGate
 from varsity.models import Role
 from varsity.prices import MissingUsageError, PriceTable
+from price_fixture import price_table
 
 
 def test_suite_guards_block_model_requests_and_harness_deprecations() -> None:
@@ -65,7 +66,7 @@ def test_no_role_output_cap() -> None:
         if role is not Role.DIAGNOSIS
     }
     agents = build_role_agents(
-        SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         AgentConfig(foundry_endpoint="https://example.invalid"),
         models=models,
     )
@@ -132,7 +133,7 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
         "FOUNDRY_ENDPOINT": "https://x.openai.azure.com",
         "VARSITY_REVIEWER_MODEL": "gpt-6-luna",
     }
-    default = AgentConfig.from_env(env)
+    default = AgentConfig.from_env(env, price_table())
     assert default.judge_enabled is False
     assert AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"}).judge_enabled is True
     with pytest.raises(ValueError, match="VARSITY_JUDGE must be on or off"):
@@ -165,21 +166,23 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
     with pytest.raises(ValueError, match="VARSITY_JUDGE_REASONING_EFFORT"):
         AgentConfig.from_env({**env, "VARSITY_JUDGE_REASONING_EFFORT": " "})
 
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     # Judge off by default (D3): no capability until opted in.
     off_agents = build_role_agents(gate, default)
     assert not any(
         type(capability).__name__ == "_ChargedTrajectoryJudge"
         for capability in off_agents.builder.root_capability.capabilities
     )
-    default = AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"})
+    default = AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"}, price_table())
     override = AgentConfig.from_env(
         {**env, "VARSITY_JUDGE": "on",
          "VARSITY_JUDGE_MODEL": "gpt-6.2-sol",
-         "VARSITY_JUDGE_REASONING_EFFORT": "HIGH"}
+         "VARSITY_JUDGE_REASONING_EFFORT": "HIGH"},
+        price_table(),
     )
     reviewer_override = AgentConfig.from_env(
-        {**env, "VARSITY_JUDGE": "on", "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"}
+        {**env, "VARSITY_JUDGE": "on", "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"},
+        price_table(),
     )
     for config, deployment, effort, reviewer_deployment in (
         (default, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6-luna"),
@@ -214,7 +217,7 @@ def test_read_file_key_includes_range() -> None:
 
 
 def test_missing_usage_cases_distinct() -> None:
-    table = PriceTable.load_default()
+    table = price_table()
     with pytest.raises(MissingUsageError, match="usage is None"):
         table.price_usage("gpt-6.2-sol", None)
     with pytest.raises(MissingUsageError, match="unmeasured_requests=1"):

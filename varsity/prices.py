@@ -1,4 +1,10 @@
-"""Price table port: deployment rates from model_prices.json.
+"""Price table: deployment rates from the storage registry (#236).
+
+No registry data lives in code: the live registry is the storage
+row varsity/registry.py reads, discovery and price refresh
+write, and runtime pricing uses. An empty registry prices
+nothing -- unknown deployment fails loud until deploy-time
+discovery populates storage.
 
 Exact pricing fails closed: unknown deployment or missing usage
 raises, never $0. The gate's escape for
@@ -8,10 +14,8 @@ conservative bound and keep the work (owner decision, Dec 20, 2026)
 instead of killing the run. Unknown deployment still fails loud.
 """
 
-import json
 import logging
 from decimal import Decimal
-from importlib import resources
 from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -41,10 +45,9 @@ class PriceTier(BaseModel):
 class DeploymentPrices(BaseModel):
     """One registry entry: identity + endpoint + price tiers.
 
-    The registry (model_prices.json) is the catalog of approved
-    models; selection lives in .env (VARSITY_ROLE_MODEL), never
-    here. format/model/version/sku feed deployment creation at
-    deploy; endpoint picks Responses vs Chat Completions wiring
+    The registry lives in storage (#236), never in code;
+    selection lives in .env (VARSITY_ROLE_MODEL), never here.
+    format/model/version/sku feed deployment creation at deploy; endpoint picks Responses vs Chat Completions wiring
     in code. sku also picks the catalog price zone at refresh /
     discovery (GlobalStandard=Gl, DataZoneStandard=Dz,
     Standard=Regnl).
@@ -82,10 +85,16 @@ class PriceTable(BaseModel):
     #: Response model name -> deployment row (dated snapshots etc.).
     aliases: dict[str, str] = Field(default_factory=dict)
 
-    @classmethod
-    def load_default(cls) -> Self:
-        text = resources.files("varsity").joinpath("model_prices.json").read_text()
-        return cls.model_validate(json.loads(text))
+    def endpoint_for(self, deployment: str) -> str:
+        """Endpoint style from the registry; unknown fails loud."""
+        entry = self.deployments.get(self.resolve(deployment))
+        if entry is None:
+            raise UnknownDeploymentError(
+                f"deployment {deployment!r} not in model registry; "
+                "deploy.sh discovers selected models into the "
+                "storage registry"
+            )
+        return entry.endpoint
 
     def has_price_row(self, model_name: str | None) -> bool:
         return self.resolve(model_name) in self.deployments

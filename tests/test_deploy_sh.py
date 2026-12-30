@@ -644,7 +644,12 @@ def test_dotenv_example_and_loader_audit() -> None:
 
 def test_deploy_resolves_registry_identity() -> None:
     deploy = _DEPLOY_SH.read_text()
-    assert "model_prices.json" in deploy
+    # Registry lives in storage (#236): no repo registry file,
+    # discovery writes storage, bootstrap defers the write.
+    assert "model_prices.json" not in deploy
+    assert "--table-url" in deploy
+    assert "write-registry" in deploy
+    assert "Storage Table Data Contributor" in deploy
     # Selection resolution (with registry discovery for unknown
     # models, #232) runs before any Azure write.
     assert "resolve-deployments" in deploy

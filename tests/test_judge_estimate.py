@@ -30,6 +30,7 @@ from varsity.gate import SpendGate
 from varsity.ledger import SpendEvent
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable, UnknownDeploymentError
+from price_fixture import price_table
 
 
 def _capability_names(agent: Agent[AdmissionDeps, Any]) -> list[str]:
@@ -62,7 +63,7 @@ def test_canary_builder_has_deterministic_three_and_no_judge() -> None:
 def test_no_budget_reporting_capability() -> None:
     # Gate enforces silently; no role thinks about money
     # (owner, Dec 25, 2026).
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     names = _capability_names(build_builder_agent(_scripted(), gate=gate))
     assert "ReportRemainingBudget" not in names
 
@@ -93,7 +94,7 @@ async def test_judge_reasoning_effort_reaches_model_request(
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
     }
     agents = build_role_agents(
-        SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         config,
         models=models,
     )
@@ -110,7 +111,7 @@ async def test_judge_reasoning_effort_reaches_model_request(
 
 
 def test_gated_builder_has_charged_judge() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     agent = build_builder_agent(
         _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
@@ -128,7 +129,7 @@ def test_gated_builder_has_charged_judge() -> None:
 
 async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
     usage = RequestUsage(input_tokens=20_000, output_tokens=500)
     charged = await gate.charge_actual(deps, JUDGE_DEFAULT_DEPLOYMENT, usage)
@@ -152,7 +153,7 @@ async def test_judge_actual_usage_charges_gate_and_ledger() -> None:
 
 async def test_charge_estimate_unknown_deployment_charges_nothing() -> None:
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     with pytest.raises(UnknownDeploymentError):
         await gate.charge_estimate(
             AdmissionDeps(admission_id="issue-9", role=Role.BUILDER),
@@ -180,7 +181,7 @@ def test_old_ledger_row_without_estimated_reads_false() -> None:
 
 
 def test_estimate_formula_worked_examples() -> None:
-    table = PriceTable.load_default()
+    table = price_table()
     # Sol builder, 100k input bound: 100k @ $2.5/M cache-write
     # (higher than $2/M uncached) + 32768 @ $10/M.
     assert table.estimate_usage(
@@ -202,7 +203,7 @@ async def test_charge_estimate_past_deadline_refuses_and_charges_nothing() -> No
     store = InMemorySpendStore()
     gate = SpendGate(
         store,
-        PriceTable.load_default(),
+        price_table(),
         deadline=datetime.now(UTC) - timedelta(seconds=1),
         task_cap_usd=Decimal("3"),
     )
@@ -223,7 +224,7 @@ async def test_charge_estimate_at_stop_line_refuses_and_charges_nothing() -> Non
 
     store = InMemorySpendStore()
     gate = SpendGate(
-        store, PriceTable.load_default(), total_stop_usd=Decimal("0.003262"),
+        store, price_table(), total_stop_usd=Decimal("0.003262"),
         task_cap_usd=Decimal("3"),
     )
     deps = AdmissionDeps(admission_id="issue-9", role=Role.BUILDER)
@@ -254,7 +255,7 @@ async def test_judge_refusal_skips_evaluation_without_raising(
     store = InMemorySpendStore()
     gate = SpendGate(
         store,
-        PriceTable.load_default(),
+        price_table(),
         deadline=datetime.now(UTC) - timedelta(seconds=1),
         task_cap_usd=Decimal("3"),
     )
@@ -291,7 +292,7 @@ async def test_judge_failure_never_propagates_to_builder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     agent = build_builder_agent(
         _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
@@ -321,7 +322,7 @@ async def test_judge_failure_never_propagates_to_builder(
 async def test_judge_skips_polling_only_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     agent = build_builder_agent(
         _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
@@ -365,7 +366,7 @@ async def test_judge_skips_polling_only_window(
 async def test_polling_tool_calls_do_not_advance_context_growth() -> None:
     from pydantic_ai.messages import ToolCallPart
 
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     agent = build_builder_agent(
         _scripted("gpt-6.2-sol"), gate=gate, judge_model=_scripted()
     )
@@ -388,7 +389,7 @@ async def test_polling_tool_calls_do_not_advance_context_growth() -> None:
 
 async def test_judge_charge_lands_under_judge_role() -> None:
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     deps = AdmissionDeps(admission_id="issue-149", role=Role.BUILDER)
     usage = RequestUsage(input_tokens=20_000, output_tokens=100)
     await gate.charge_actual(

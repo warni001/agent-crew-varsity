@@ -133,7 +133,7 @@ param judgeModel string = 'gpt-6.3-astra'
 @description('Reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job.')
 param judgeReasoningEffort string = 'medium'
 
-@description('Distinct model deployments to create, resolved by deploy.sh from the registry + .env selections/capacities (unknown selections discovered into the registry first). Objects: name/format/model/version/sku/capacity.')
+@description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
 param modelDeployments array = []
 
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
@@ -363,7 +363,7 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-0
   properties: {}
 }
 
-// Model deployments, identity/SKU/capacity from the registry
+// Model deployments, identity/SKU/capacity from the storage registry
 // via deploy.sh (SKU is per-deployment: discovery picks it by
 // quota, so a model with no GlobalStandard quota can land on
 // DataZoneStandard instead of failing). One per distinct

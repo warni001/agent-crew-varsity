@@ -43,8 +43,11 @@ class DeploymentPrices(BaseModel):
 
     The registry (model_prices.json) is the catalog of approved
     models; selection lives in .env (VARSITY_ROLE_MODEL), never
-    here. format/model/version feed deployment creation at deploy;
-    endpoint picks Responses vs Chat Completions wiring in code.
+    here. format/model/version/sku feed deployment creation at
+    deploy; endpoint picks Responses vs Chat Completions wiring
+    in code. sku also picks the catalog price zone at refresh /
+    discovery (GlobalStandard=Gl, DataZoneStandard=Dz,
+    Standard=Regnl).
     """
 
     format: str = "OpenAI"
@@ -53,6 +56,7 @@ class DeploymentPrices(BaseModel):
     endpoint: str = "responses"
     tiered: bool = False
     capacity_unit: str = "tpm-thousands"
+    sku: str = "GlobalStandard"
     tiers: list[PriceTier] = Field(min_length=1)
 
     @model_validator(mode="after")

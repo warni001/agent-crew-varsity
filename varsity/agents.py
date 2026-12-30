@@ -385,7 +385,8 @@ def _registry_endpoint(deployment: str) -> str:
     if entry is None:
         raise ValueError(
             f"deployment {deployment!r} not in model registry; "
-            "add a registry entry before selecting it"
+            "deploy.sh discovers selected models into the "
+            "registry -- commit it and roll the image"
         )
     return entry.endpoint
 

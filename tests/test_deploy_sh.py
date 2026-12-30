@@ -645,7 +645,12 @@ def test_dotenv_example_and_loader_audit() -> None:
 def test_deploy_resolves_registry_identity() -> None:
     deploy = _DEPLOY_SH.read_text()
     assert "model_prices.json" in deploy
-    assert "not in model registry" in deploy
+    # Selection resolution (with registry discovery for unknown
+    # models, #232) runs before any Azure write.
+    assert "resolve-deployments" in deploy
+    assert deploy.index("resolve-deployments") < deploy.index(
+        "az group create"
+    )
     assert "VARSITY_ROLE_MODEL" in deploy
     assert "VARSITY_ROLE_CAPACITY" in deploy
 

@@ -149,6 +149,15 @@ param judgeModel string = 'gpt-6.3-astra'
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param judgeReasoningEffort string = 'medium'
 
+@description('Trajectory judge trigger: builder spend (USD) since last verdict before evaluating; wired to VARSITY_JUDGE_SPEND_THRESHOLD_USD. Default preserves the owner Dec 24, 2026 $0.20; runtime validates positive and fails loud (issue #240).')
+param judgeSpendThresholdUsd string = '0.20'
+
+@description('Trajectory judge trajectory window in tokens; wired to VARSITY_JUDGE_WINDOW_TOKENS. Default preserves 20000; runtime validates positive and fails loud (issue #240).')
+param judgeWindowTokens string = '20000'
+
+@description('Trajectory judge cadence: evaluate every N threshold-qualified responses; wired to VARSITY_JUDGE_EVERY. Default preserves 1; runtime validates positive and fails loud (issue #240).')
+param judgeEvery string = '1'
+
 @description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
 param modelDeployments array = []
 
@@ -511,6 +520,9 @@ var sharedEnvBase = [
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
+  { name: 'VARSITY_JUDGE_SPEND_THRESHOLD_USD', value: judgeSpendThresholdUsd }
+  { name: 'VARSITY_JUDGE_WINDOW_TOKENS', value: judgeWindowTokens }
+  { name: 'VARSITY_JUDGE_EVERY', value: judgeEvery }
 ]
 
 // Cutoff (issue #13): omitted entirely when unconfigured —

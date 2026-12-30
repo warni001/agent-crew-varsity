@@ -5,6 +5,7 @@ test_settlement_receiver.py against run_admission; here the seam is
 the disposition the consumer acts on.
 """
 
+from decimal import Decimal
 import asyncio
 import json
 import threading
@@ -503,7 +504,7 @@ async def test_receiver_queue_mode_stays_starting_until_claim() -> None:
         KillFence(InMemoryFenceStore(), github),  # type: ignore[arg-type]
         github,
         QueueTaskStarter(queue),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
         repo=REPO,
         webhook_secret="secret",
         defer_running_to_claim=True,
@@ -562,6 +563,7 @@ def _configured(names: tuple[str, ...]) -> dict[str, str]:
     env["VARSITY_GITHUB_INSTALLATION_ID"] = "67890"
     env["VARSITY_GITHUB_APP_PRIVATE_KEY"] = _PEM
     env["VARSITY_SANDBOX_IMAGE"] = _SANDBOX_IMAGE
+    env["VARSITY_TASK_CAP_USD"] = "3"
     return env
 
 

@@ -36,6 +36,7 @@ def _configured(names: tuple[str, ...]) -> dict[str, str]:
     env["VARSITY_GITHUB_APP_PRIVATE_KEY"] = _PEM
     env["VARSITY_ISSUE_NUMBER"] = "7"
     env["VARSITY_SANDBOX_IMAGE"] = _SANDBOX_IMAGE
+    env["VARSITY_TASK_CAP_USD"] = "3"
     return env
 
 
@@ -278,6 +279,9 @@ def test_invalid_gate_knobs_refuse_startup(
     # refuses startup on receiver and task alike, before serving
     # or running -- never silently disables a configured stop.
     for name, bad in (
+        ("VARSITY_TASK_CAP_USD", "three"),
+        ("VARSITY_TASK_CAP_USD", "0"),
+        ("VARSITY_TASK_CAP_USD", "-3"),
         ("VARSITY_BUDGET_USD", "eighty"),
         ("VARSITY_BUDGET_USD", "-80"),
         ("VARSITY_CUTOFF_AT", "next friday"),
@@ -312,8 +316,18 @@ def test_valid_gate_knobs_start(
     env["VARSITY_BUDGET_USD"] = "190"
     env["VARSITY_CUTOFF_AT"] = "2026-12-26T20:08:36Z"
     assert task_main(env, _run=lambda _env: 0) == 0
-    # Unset is also legal startup: that knob is not enforced.
+    # Unset budget/cutoff is also legal startup: those knobs are
+    # not enforced. The cap is required (issue #207): missing
+    # refuses startup naming it, on task and receiver alike.
     assert task_main(_configured(TASK_REQUIRED_ENV), _run=lambda _env: 0) == 0
+    env = _configured(TASK_REQUIRED_ENV)
+    del env["VARSITY_TASK_CAP_USD"]
+    assert task_main(env, _run=lambda _env: 0) == 2
+    assert "VARSITY_TASK_CAP_USD" in capsys.readouterr().err
+    env = _configured(RECEIVER_REQUIRED_ENV)
+    del env["VARSITY_TASK_CAP_USD"]
+    assert receiver_main(env, _serve=lambda _env: 0) == 2
+    assert "VARSITY_TASK_CAP_USD" in capsys.readouterr().err
 
 
 def test_sandbox_refuses_secret_env_and_missing_public_key(

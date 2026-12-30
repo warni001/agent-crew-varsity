@@ -70,6 +70,12 @@ param autoMergeArming = readEnvironmentVariable('VARSITY_AUTO_MERGE_ARMING', 'of
 // is an absolute cap on the durable total counter, not a
 // remaining-spend allowance. Invalid values refuse startup.
 param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
+
+// OWNER NUMBER: per-admission cap (issue #207). Required, no
+// default: export VARSITY_TASK_CAP_USD (deploy.sh loads it from
+// .env) or the receiver/task refuse startup naming it. Owner
+// word on any new number first.
+param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
@@ -78,4 +84,4 @@ param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '
 // Operator assistant SP object ID (not a secret; script-copied live
 // from az ad sp show). Grants Cognitive Services User on Foundry
 // only for operator reviews; env overrides the default.
-param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', 'a37a7577-76c3-4ed1-a0e7-5f41bbd695bc')
+param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', 'b854fdf7-958e-47ee-84a3-a125667e1884')

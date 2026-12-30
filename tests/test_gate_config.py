@@ -1,10 +1,12 @@
-"""Configurable budget stop + cutoff (issue #13).
+"""Gate config: required per-admission cap (issue #207) plus
+configurable budget stop + cutoff (issue #13).
 
-Each knob optional: unset = not enforced, set = admission refuses
-past it naming the configured value, invalid = refuse, never
-silently disable. Bicep sets the $190 stop explicitly so a deploy
-cannot silently drop it; cutoff is deploy config, unset = not
-enforced. Offline, in-memory store, zero spend.
+Cap required: missing/invalid = refuse, no code default. Budget
+and cutoff each optional: unset = not enforced, set = admission
+refuses past it naming the configured value, invalid = refuse,
+never silently disable. Bicep sets the $190 stop explicitly so a
+deploy cannot silently drop it; cutoff is deploy config, unset =
+not enforced. Offline, in-memory store, zero spend.
 """
 
 import logging
@@ -20,12 +22,16 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
-from varsity.gate import TASK_CAP_USD, AdmissionsBlockedError, GateConfig, SpendGate
+from varsity.gate import AdmissionsBlockedError, GateConfig, SpendGate
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
 
 _TOTAL_KEY = "total|total|*|total"
 _FAR_FUTURE = datetime(2999, 1, 1, tzinfo=UTC)
+
+
+def _env(**overrides: str) -> dict[str, str]:
+    return {"VARSITY_TASK_CAP_USD": "3", **overrides}
 
 
 def _gate(store: InMemorySpendStore, config: GateConfig) -> SpendGate:
@@ -44,13 +50,27 @@ async def _seed(store: InMemorySpendStore, usd: str) -> None:
     )
 
 
-def test_admission_cap_default_is_owner_number() -> None:
-    # Owner number (AGENTS.md): $3, back from the Dec 26 $10 raise.
-    assert TASK_CAP_USD == Decimal("3")
+def test_admission_cap_required_no_code_default() -> None:
+    # Issue #207: cap is deploy config; missing refuses naming
+    # the variable, never a code default.
+    with pytest.raises(ValueError, match="VARSITY_TASK_CAP_USD is required"):
+        GateConfig.from_env({})
+    assert GateConfig.from_env(_env()).task_cap_usd == Decimal("3")
+    assert GateConfig.from_env(
+        _env(VARSITY_TASK_CAP_USD="2.50")
+    ).task_cap_usd == Decimal("2.50")
+
+
+@pytest.mark.parametrize(
+    "raw", ["abc", "0", "-1", "-0.01", "NaN", "Infinity", "-Infinity", "", "  "]
+)
+def test_invalid_task_cap_refuses_naming_var(raw: str) -> None:
+    with pytest.raises(ValueError, match="VARSITY_TASK_CAP_USD"):
+        GateConfig.from_env({"VARSITY_TASK_CAP_USD": raw})
 
 
 def test_unset_knobs_parse_to_none() -> None:
-    config = GateConfig.from_env({})
+    config = GateConfig.from_env(_env())
     assert config.total_stop_usd is None
     assert config.deadline is None
 
@@ -58,7 +78,7 @@ def test_unset_knobs_parse_to_none() -> None:
 async def test_unset_budget_and_cutoff_not_enforced() -> None:
     store = InMemorySpendStore()
     await _seed(store, "999999")
-    gate = _gate(store, GateConfig.from_env({}))
+    gate = _gate(store, GateConfig.from_env(_env()))
     # Way past the old $190 line and the old Dec 26 deadline:
     # neither knob is configured, so neither refuses -- including
     # the pipeline's test-gate/ship deadline check (issue #19).
@@ -70,7 +90,7 @@ async def test_unset_budget_still_records_total_counter() -> None:
     # Count-only total budget: spend keeps accruing while the stop
     # is unenforced, so configuring one later does not undercount.
     store = InMemorySpendStore()
-    gate = _gate(store, GateConfig.from_env({}))
+    gate = _gate(store, GateConfig.from_env(_env()))
 
     async def fake(
         messages: list[ModelMessage], info: AgentInfo
@@ -98,7 +118,7 @@ async def test_unset_budget_still_records_total_counter() -> None:
 
 
 async def test_set_budget_refuses_at_and_over_naming_value() -> None:
-    config = GateConfig.from_env({"VARSITY_BUDGET_USD": "80"})
+    config = GateConfig.from_env(_env(VARSITY_BUDGET_USD="80"))
     assert config.total_stop_usd == Decimal("80")
 
     under = InMemorySpendStore()
@@ -113,7 +133,7 @@ async def test_set_budget_refuses_at_and_over_naming_value() -> None:
 
 async def test_set_cutoff_refuses_at_and_after_naming_value() -> None:
     config = GateConfig.from_env(
-        {"VARSITY_CUTOFF_AT": "2027-01-15T12:00:00Z"}
+        _env(VARSITY_CUTOFF_AT="2027-01-15T12:00:00Z")
     )
     assert config.deadline == datetime(2027, 1, 15, 12, tzinfo=UTC)
     gate = _gate(InMemorySpendStore(), config)
@@ -130,7 +150,7 @@ async def test_set_cutoff_refuses_at_and_after_naming_value() -> None:
 
 def test_set_cutoff_accepts_offset_form() -> None:
     config = GateConfig.from_env(
-        {"VARSITY_CUTOFF_AT": "2026-12-26T15:30:00-05:00"}
+        _env(VARSITY_CUTOFF_AT="2026-12-26T15:30:00-05:00")
     )
     assert config.deadline == datetime(2026, 12, 26, 20, 30, tzinfo=UTC)
 
@@ -140,7 +160,7 @@ def test_set_cutoff_accepts_offset_form() -> None:
 )
 def test_invalid_budget_refuses_naming_var(raw: str) -> None:
     with pytest.raises(ValueError, match="VARSITY_BUDGET_USD"):
-        GateConfig.from_env({"VARSITY_BUDGET_USD": raw})
+        GateConfig.from_env(_env(VARSITY_BUDGET_USD=raw))
 
 
 @pytest.mark.parametrize(
@@ -156,18 +176,24 @@ def test_invalid_budget_refuses_naming_var(raw: str) -> None:
 )
 def test_invalid_cutoff_refuses_naming_var(raw: str) -> None:
     with pytest.raises(ValueError, match="VARSITY_CUTOFF_AT"):
-        GateConfig.from_env({"VARSITY_CUTOFF_AT": raw})
+        GateConfig.from_env(_env(VARSITY_CUTOFF_AT=raw))
 
 
 def test_gate_rejects_unenforceable_configured_values() -> None:
     store = InMemorySpendStore()
     prices = PriceTable.load_default()
+    with pytest.raises(ValueError, match="task_cap_usd"):
+        SpendGate(store, prices, task_cap_usd=Decimal("0"))
+    with pytest.raises(ValueError, match="task_cap_usd"):
+        SpendGate(store, prices, task_cap_usd=Decimal("-1"))
+    with pytest.raises(ValueError, match="task_cap_usd"):
+        SpendGate(store, prices, task_cap_usd=Decimal("NaN"))
     with pytest.raises(ValueError, match="total_stop_usd"):
-        SpendGate(store, prices, total_stop_usd=Decimal("-1"))
+        SpendGate(store, prices, total_stop_usd=Decimal("-1"), task_cap_usd=Decimal("3"))
     with pytest.raises(ValueError, match="total_stop_usd"):
-        SpendGate(store, prices, total_stop_usd=Decimal("NaN"))
+        SpendGate(store, prices, total_stop_usd=Decimal("NaN"), task_cap_usd=Decimal("3"))
     with pytest.raises(ValueError, match="timezone-aware"):
-        SpendGate(store, prices, deadline=datetime(2026, 12, 26, 20, 8, 36))
+        SpendGate(store, prices, deadline=datetime(2026, 12, 26, 20, 8, 36), task_cap_usd=Decimal("3"))
 
 
 def test_bicep_sets_stop_explicitly_cutoff_is_deploy_config() -> None:
@@ -178,6 +204,9 @@ def test_bicep_sets_stop_explicitly_cutoff_is_deploy_config() -> None:
     infra = Path(__file__).parents[1] / "infra"
     bicep = (infra / "main.bicep").read_text()
     bicepparam = (infra / "main.bicepparam").read_text()
+    assert "name: 'VARSITY_TASK_CAP_USD'" in bicep
+    assert "param taskCapUsd string = ''" in bicep
+    assert "readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')" in bicepparam
     assert "name: 'VARSITY_BUDGET_USD'" in bicep
     assert "name: 'VARSITY_CUTOFF_AT'" in bicep
     assert "param budgetUsd string = '190'" in bicep

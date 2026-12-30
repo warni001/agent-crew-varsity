@@ -1,5 +1,6 @@
 """Harness configuration: dollar gate is sole cost authority; values pinned."""
 
+from decimal import Decimal
 import asyncio
 import logging
 import warnings
@@ -64,7 +65,7 @@ def test_no_role_output_cap() -> None:
         if role is not Role.DIAGNOSIS
     }
     agents = build_role_agents(
-        SpendGate(InMemorySpendStore(), PriceTable.load_default()),
+        SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
         AgentConfig(foundry_endpoint="https://example.invalid"),
         models=models,
     )
@@ -164,7 +165,7 @@ def test_judge_deployment_is_independent_of_reviewer() -> None:
     with pytest.raises(ValueError, match="VARSITY_JUDGE_REASONING_EFFORT"):
         AgentConfig.from_env({**env, "VARSITY_JUDGE_REASONING_EFFORT": " "})
 
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     # Judge off by default (D3): no capability until opted in.
     off_agents = build_role_agents(gate, default)
     assert not any(

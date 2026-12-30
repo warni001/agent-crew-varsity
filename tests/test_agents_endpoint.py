@@ -10,6 +10,7 @@ then base_url=<classic>/openai/v1/ with api_version="preview".
 These tests pin that wiring so it cannot drift back.
 """
 
+from decimal import Decimal
 from typing import Any, cast
 
 import pytest
@@ -86,7 +87,7 @@ def test_role_agents_request_reasoning_summaries() -> None:
             "VARSITY_JUDGE_REASONING_EFFORT": "minimal",
         }
     )
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     models: dict[Role, Model] = {
         role: TestModel()
         for role in (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)

@@ -178,7 +178,7 @@ def _rig(
     fence = KillFence(InMemoryFenceStore(), gh)
     starter = FakeStarter()
     stopper = FakeStopper()
-    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     receiver = ReceiverService(
         journal,
         fence,
@@ -1063,11 +1063,12 @@ async def test_receiver_refuses_at_spend_stop_and_past_deadline() -> None:
         [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
     )
     gates = [
-        SpendGate(store, PriceTable.load_default()),
+        SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3")),
         SpendGate(
             InMemorySpendStore(),
             PriceTable.load_default(),
             deadline=datetime(2026, 12, 14, tzinfo=UTC),
+            task_cap_usd=Decimal("3"),
         ),
     ]
     for gate in gates:
@@ -1320,7 +1321,8 @@ async def test_unresolved_flag_does_not_defer_admission() -> None:
         )
     )
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), unresolved=unresolved
+        InMemorySpendStore(), PriceTable.load_default(), unresolved=unresolved,
+        task_cap_usd=Decimal("3"),
     )
     rig = _rig(gate=gate)
     body, signature, delivery = _delivery()

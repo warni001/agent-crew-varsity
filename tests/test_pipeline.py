@@ -403,7 +403,7 @@ def make_pipeline(
 ) -> tuple[Pipeline, list[str], list[str], FakeWorkspace]:
     events: list[str] = []
     calls: list[str] = []
-    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     workspace = FakeWorkspace(tmp_path, events)
     if changed is not None:
         workspace.changed = changed
@@ -674,7 +674,7 @@ async def test_budget_refuses_before_any_model_call(tmp_path: Path) -> None:
     await store.add_many(
         [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
     )
-    gate = SpendGate(store, PriceTable.load_default())
+    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
     pipeline, _, calls, _ = make_pipeline(tmp_path, gate=gate)
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.REFUSED
@@ -740,7 +740,7 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     text = raw.decode()
     assert load_ponytail_text() == text  # runtime load, identity by construction
 
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default())
+    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
     from pydantic_ai.models.test import TestModel
 
     from pydantic_ai.models import Model
@@ -1044,6 +1044,7 @@ def _past_deadline_gate() -> SpendGate:
         InMemorySpendStore(),
         PriceTable.load_default(),
         deadline=datetime.now(UTC) - timedelta(seconds=1),
+        task_cap_usd=Decimal("3"),
     )
 
 
@@ -1360,6 +1361,7 @@ async def test_outcome_cost_unknown_while_own_request_unresolved(
         PriceTable.load_default(),
         ledger=ledger,
         unresolved=unresolved,
+        task_cap_usd=Decimal("3"),
     )
     pipeline, _, _, _ = make_pipeline(tmp_path, gate=gate)
     state = _State(admission=ADMISSION)
@@ -1638,6 +1640,7 @@ async def test_connection_errors_retry_for_each_role(
         PriceTable.load_default(),
         total_stop_usd=None,
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     agents = build_role_agents(
         gate,
@@ -1722,6 +1725,7 @@ async def test_rate_limit_rejections_clear_audit_and_admit_next(
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     models = _retry_test_models([rate_limit_error], PLAN, calls)
     agents = build_role_agents(
@@ -1799,6 +1803,7 @@ async def test_ambiguous_model_failures_keep_unresolved_flag(
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     models = _retry_test_models([failure], PLAN, calls)
     agent = Agent(
@@ -1840,6 +1845,7 @@ async def test_connection_retries_exhausted_preserve_original_error(
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     agents = build_role_agents(
         gate,
@@ -1877,6 +1883,7 @@ async def test_non_connection_error_does_not_retry(
         unresolved=unresolved,
         total_stop_usd=None,
         deadline=None,
+        task_cap_usd=Decimal("3"),
     )
     agents = build_role_agents(
         gate,

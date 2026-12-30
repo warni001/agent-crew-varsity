@@ -698,11 +698,17 @@ def test_operator_foundry_review_grant() -> None:
 
 
 def test_drone_swarm_repo_config_and_webhook() -> None:
+    # Issue #242: allowlist is deploy config; the bicep default
+    # derives sandbox apps from baseName, and deploy.sh derives
+    # its webhook repo list from VARSITY_REPO_CONFIGS.
     bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
-    assert '"warni001/drone-swarm"' in bicep
-    assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' in bicep
+    assert "'warni001/drone-swarm'" in bicep
+    assert "sandbox_app: rustSandboxAppName" in bicep
+    assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' not in bicep
     assert "cargo clippy --all-targets" in bicep
-    assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()
+    deploy = _DEPLOY_SH.read_text()
+    assert "for GITHUB_REPO in $WEBHOOK_REPOS; do" in deploy
+    assert "warni001/drone-swarm; do" not in deploy
 
 
 def test_sandbox_language_selection() -> None:

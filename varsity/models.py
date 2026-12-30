@@ -58,9 +58,21 @@ class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+def default_sandbox_app(base_name: str = "varsity") -> str:
+    """Sandbox Container App name derived from the deploy base name.
+
+    Mirrors infra/main.bicep ``sandboxAppName``
+    (``ca-${baseName}-sandbox-app``); the one place code fallbacks
+    derive the name instead of re-typing the live app name.
+    """
+    return f"ca-{base_name}-sandbox-app"
+
+
 class RepoConfig(_Contract):
     """Execution settings snapshotted when a repository is admitted."""
 
+    # Sole home of the default test command; other defaults derive
+    # from this field rather than re-typing the tuple.
     test_command: tuple[str, ...] = Field(
         default=("uv", "run", "pytest", "-q"), min_length=1
     )

@@ -90,6 +90,14 @@ param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
+// Repo allowlist (issue #242): JSON mapping owner/repo to
+// RepoConfig (test_command, sandbox_app), set in .env as
+// VARSITY_REPO_CONFIGS; .env.example shows the current shape.
+// Empty = main.bicep derived default (same onboarded repos,
+// sandbox apps from BASE_NAME), so an unset .env cannot drop a
+// repo. Central config only, never in-repo config.
+param repoConfigs = readEnvironmentVariable('VARSITY_REPO_CONFIGS', '')
+
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
 

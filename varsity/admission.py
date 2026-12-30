@@ -53,7 +53,12 @@ from varsity.gate import (
     SpendGate,
 )
 from varsity.github import Issue
-from varsity.models import RepoConfig, TaskOutcome, TaskStatus
+from varsity.models import (
+    RepoConfig,
+    TaskOutcome,
+    TaskStatus,
+    default_sandbox_app,
+)
 from varsity.settlement import SettlementService
 
 __all__ = [
@@ -238,7 +243,7 @@ class ReceiverService:
             if repo is None:
                 raise ValueError("repo or repo_configs is required")
             self._repo_configs = {
-                repo: RepoConfig(sandbox_app="ca-varsity-sandbox-app")
+                repo: RepoConfig(sandbox_app=default_sandbox_app())
             }
         else:
             if not repo_configs:

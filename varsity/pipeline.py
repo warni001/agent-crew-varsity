@@ -52,11 +52,13 @@ from varsity.models import (
     FaultTarget,
     Plan,
     Prescription,
+    RepoConfig,
     Role,
     ScopeExpansion,
     TaskOutcome,
     TaskStatus,
     Verdict,
+    default_sandbox_app,
 )
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_worker import (
@@ -149,8 +151,10 @@ _TASK_TIMEOUT_SECONDS = 59 * 60
 
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
-    test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
-    sandbox_app: str = "ca-varsity-sandbox-app"
+    # Defaults derive from RepoConfig / the base-name shape; the
+    # admitted repo's RepoConfig overrides both per admission.
+    test_command: tuple[str, ...] = RepoConfig.model_fields["test_command"].default
+    sandbox_app: str = default_sandbox_app()
     # Operator switch, default OFF (issue #7): unattended arming
     # stays off until the owner can actually kill it. Only the
     # exact env value "on" enables; anything else ships to a
@@ -787,23 +791,31 @@ def make_local_workspace_factory(
 def make_remote_sandbox_factory(
     *,
     sandbox_app_url: str = "",
-    sandbox_app: str = "ca-varsity-sandbox-app",
+    sandbox_app: str = "",
     session_signing_key: str = "",
 ) -> SandboxFactory:
     """Production sandbox sessions over HTTP, the only transport.
 
     Signed session-create carries the checkout archive inline
-    (issue #206); no blob storage is involved.
+    (issue #206); no blob storage is involved. An empty
+    ``sandbox_app`` derives from ``sandbox_app_url``'s host.
     """
 
     async def factory(
         checkout: Path, admission: Admission, deadline: float
     ) -> SandboxSession:
-        from varsity.sandbox_http import create_http_session, route_sandbox_app
+        from varsity.sandbox_http import (
+            create_http_session,
+            route_sandbox_app,
+            sandbox_app_name_from_url,
+        )
 
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
         http_transport = await create_http_session(
-            base_url=route_sandbox_app(sandbox_app_url, sandbox_app),
+            base_url=route_sandbox_app(
+                sandbox_app_url,
+                sandbox_app or sandbox_app_name_from_url(sandbox_app_url),
+            ),
             admission_id=admission.admission_id,
             checkout_archive=archive,
             private_key_pem=session_signing_key,

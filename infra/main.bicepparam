@@ -115,6 +115,13 @@ param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
+// Missing-usage estimate conservatism (issue #245): defaults
+// preserve current estimate sizes; bounds size labeled
+// estimates only, never max_tokens.
+param estimateOutputBaseTokens = readEnvironmentVariable('VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', '16384')
+param estimateInputMultiplier = readEnvironmentVariable('VARSITY_ESTIMATE_INPUT_MULTIPLIER', '2')
+param estimateInputSlackTokens = readEnvironmentVariable('VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', '1024')
+
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
 

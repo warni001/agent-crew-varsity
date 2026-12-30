@@ -222,63 +222,6 @@ def live_admissions(payloads: list[str], now: datetime) -> list[str]:
     return live
 
 
-def _admission_payloads(runner, rg: str) -> list[str]:
-    table_url = _env_value(
-        runner, rg, "job", "ca-varsity-task", "VARSITY_SPEND_TABLE_URL"
-    )
-    parsed = urlparse(table_url)
-    account = (parsed.hostname or "").split(".")[0]
-    table = parsed.path.strip("/")
-    if not account or not table:
-        raise RuntimeError(f"cannot derive spend table from {table_url!r}")
-    base = [
-        "az", "storage", "entity", "query",
-        "--account-name", account,
-        "--table-name", table,
-        "--filter",
-        "PartitionKey eq 'control' and RowKey ge 'admission:' "
-        "and RowKey lt 'admission;'",
-        "--query", "items",
-        "-o", "json",
-    ]
-    try:
-        out = runner([*base, "--auth-mode", "login"])
-    except RuntimeError:
-        # Deploy SP has Contributor (management plane) but the
-        # Storage Table Data Reader grant lands via deploy.sh;
-        # until then fall back to the account key, fetched via
-        # ARM and passed in the environment -- never argv, never
-        # printed. shortcut: key is broader than read-only;
-        # upgrade is the deploy.sh role grant, after which the
-        # login path above succeeds and this never runs.
-        print(
-            "warning: table login read failed; falling back to "
-            "account key (run infra/deploy.sh to grant Storage "
-            "Table Data Reader)",
-            file=sys.stderr,
-        )
-        key = runner(
-            ["az", "storage", "account", "keys", "list",
-             "-g", rg, "-n", account, "--query", "[0].value", "-o", "tsv"]
-        ).strip()
-        if not key:
-            raise RuntimeError("storage account key list returned nothing")
-        out = runner(base, env={"AZURE_STORAGE_KEY": key})
-    entities = json.loads(out)
-    if not isinstance(entities, list):
-        raise RuntimeError(f"admission query returned {type(entities).__name__}")
-    # Journal payloads are 30k-char PayloadNN chunks (control.py
-    # _entity/_from_entity); legacy rows carry a single "payload".
-    return [
-        "".join(
-            str(entity[k]) for k in sorted(entity) if k.startswith("Payload")
-        )
-        or str(entity.get("payload") or "")
-        for entity in entities
-        if isinstance(entity, dict)
-    ]
-
-
 def _table(runner, rg: str) -> tuple[str, str]:
     table_url = _env_value(
         runner, rg, "job", "ca-varsity-task", "VARSITY_SPEND_TABLE_URL"
@@ -292,19 +235,40 @@ def _table(runner, rg: str) -> tuple[str, str]:
 
 
 def _table_cmd(runner, rg: str, base: list[str]) -> str:
-    try:
-        return runner([*base, "--auth-mode", "login"])
-    except RuntimeError:
-        # Same fallback as the liveness read: account key via
-        # ARM, environment only, never argv, never printed.
-        account = base[base.index("--account-name") + 1]
-        key = runner(
-            ["az", "storage", "account", "keys", "list",
-             "-g", rg, "-n", account, "--query", "[0].value", "-o", "tsv"]
-        ).strip()
-        if not key:
-            raise RuntimeError("storage account key list returned nothing")
-        return runner(base, env={"AZURE_STORAGE_KEY": key})
+    # Login auth only (deploy SP holds Storage Table Data
+    # Contributor on the table via bicep). No account-key
+    # fallback: key auth is disabled on the storage account,
+    # and the dead fallback masked the real manifest-write
+    # failure Dec 29, 2026. Errors surface to the caller,
+    # which defers the roll.
+    return runner([*base, "--auth-mode", "login"])
+
+
+def _admission_payloads(runner, rg: str) -> list[str]:
+    account, table = _table(runner, rg)
+    out = _table_cmd(runner, rg, [
+        "az", "storage", "entity", "query",
+        "--account-name", account,
+        "--table-name", table,
+        "--filter",
+        "PartitionKey eq 'control' and RowKey ge 'admission:' "
+        "and RowKey lt 'admission;'",
+        "--query", "items",
+        "-o", "json",
+    ])
+    entities = json.loads(out)
+    if not isinstance(entities, list):
+        raise RuntimeError(f"admission query returned {type(entities).__name__}")
+    # Journal payloads are 30k-char PayloadNN chunks (control.py
+    # _entity/_from_entity); legacy rows carry a single "payload".
+    return [
+        "".join(
+            str(entity[k]) for k in sorted(entity) if k.startswith("Payload")
+        )
+        or str(entity.get("payload") or "")
+        for entity in entities
+        if isinstance(entity, dict)
+    ]
 
 
 _MANIFEST_ROW = "release-manifest"

@@ -115,10 +115,13 @@
 # Re-running is safe: the deployment is incremental, existing
 # secrets are reused, and the webhook is updated, not duplicated.
 # Images: explicitly exported digest pins are respected;
-# unset/tag-form values auto-populate from the latest main
-# images.yml run whose publish jobs succeeded (a run whose
-# deploy job fails concludes failure despite publishing; that
-# must not hide its images), via gh, fail loud if unavailable.
+# unset/tag-form values auto-populate from the latest
+# successful main images.yml run, via gh, fail loud if
+# unavailable. A failed run's images are never auto-populated
+# (Dec 29, 2026: failed run 52657237710 published fine, then
+# its deploy job failed; auto-populating it would deploy a
+# release the pipeline rejected). Bootstrap with no successful
+# run yet: export digest pins explicitly.
 # No hand-copied digests, no placeholder restore.
 set -euo pipefail
 
@@ -226,9 +229,7 @@ echo "Sandboxes: ${VARSITY_SANDBOXES:-python}"
 # task entrypoint enforces the sandbox-image pin before planning.
 # A commit-SHA tag can never roll a sandbox (issue #5). Explicitly exported digest pins
 # are respected as-is; anything unset or tag-form is filled
-# from the latest main images.yml run whose publish jobs
-# succeeded (deploy-job failure must not hide published
-# images), so the
+# from the latest successful main images.yml run, so the
 # owner never copies digests by hand. Fail loud before any
 # Azure side effect if gh, the run, or the digests are missing.
 # Registry digest by tag: anonymous GHCR pull token, manifest
@@ -270,11 +271,13 @@ ensure_image_digests() {
     echo "error: VARSITY_IMAGE/VARSITY_SANDBOX_IMAGE/RUST_SANDBOX_IMAGE not digest-pinned and gh CLI not found to fetch them. Install gh, or export them digest-pinned (<image>@sha256:<64 hex>)." >&2
     return 1
   fi
-  # Latest main run whose publish jobs both succeeded. Run
-  # conclusion alone is wrong: a bootstrap run publishes fine,
-  # then its deploy job fails at azure/login, concluding the
-  # whole run failure and hiding the new images (Dec 15).
-  # Digests resolve from the registry by tag=head SHA, never by
+  # Latest successful main run (--status success): a failed
+  # run's images are never auto-populated, even when its
+  # publish jobs succeeded and only the deploy job failed
+  # (Dec 29, 2026, run 52657237710). The publish-job check
+  # below stays as the guard against a successful run that
+  # skipped publishing. Digests resolve from the registry by
+  # tag=head SHA, never by
   # scraping run logs: logs are unavailable until the whole run
   # completes (Dec 15 run 49714526517: publish done, deploy job
   # still running, --log refused), and the deploy log echoes
@@ -318,10 +321,10 @@ ensure_image_digests() {
     _run_id="$_candidate"
     break
   done <<< "$(gh run list --repo "$GITHUB_REPO" --workflow images.yml \
-    --branch main --limit 10 \
+    --branch main --status success --limit 10 \
     --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
   if [ -z "$_run_id" ]; then
-    echo "error: no images.yml run on main with the publish jobs successful and the needed digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE and (with rust selected) RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
+    echo "error: no successful images.yml run on main with the publish jobs successful and the needed digests resolvable in GHCR; refusing to deploy. Export VARSITY_IMAGE, VARSITY_SANDBOX_IMAGE and (with rust selected) RUST_SANDBOX_IMAGE digest-pinned (<image>@sha256:<64 hex>), or fix gh auth." >&2
     return 1
   fi
   if [ "$_need_runtime" -eq 1 ]; then
@@ -734,27 +737,6 @@ fi
 ensure_webhook_secret "$KEY_VAULT_NAME"
 ensure_github_app_pem "$KEY_VAULT_NAME"
 ensure_session_signing "$KEY_VAULT_NAME"
-
-# App-roll reconciler (issue #183) reads admission liveness from
-# the spend table as the deploy SP. Contributor is management
-# plane only; grant the data-plane read on the table alone.
-# Idempotent, like the Contributor ensure above. Until this has
-# run, reconcile_apps.py falls back to the account key.
-if [ -n "${DEPLOY_SP_APP_ID:-}" ]; then
-  STORAGE_ACCOUNT_NAME="$(printf '%s' "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["storageAccountName"]["value"])' 2>/dev/null || true)"
-  SPEND_TABLE_NAME="$(printf '%s' "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spendTableName"]["value"])' 2>/dev/null || true)"
-  if [ -n "$STORAGE_ACCOUNT_NAME" ] && [ -n "$SPEND_TABLE_NAME" ]; then
-    TABLE_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT_NAME/tableServices/default/tables/$SPEND_TABLE_NAME"
-    if [ -z "$(az role assignment list --assignee "$DEPLOY_SP_APP_ID" --role "Storage Table Data Reader" --scope "$TABLE_SCOPE" --query "[0].id" -o tsv 2>/dev/null)" ]; then
-      az role assignment create --assignee "$DEPLOY_SP_APP_ID" --role "Storage Table Data Reader" --scope "$TABLE_SCOPE" -o none
-      echo "Granted Storage Table Data Reader on $SPEND_TABLE_NAME to '$DEPLOY_SP_NAME'."
-    else
-      echo "Storage Table Data Reader on $SPEND_TABLE_NAME already assigned to '$DEPLOY_SP_NAME'."
-    fi
-  else
-    echo "warning: deployment outputs missing storage/table names; Storage Table Data Reader not granted." >&2
-  fi
-fi
 
 # Register/update the webhook (issues events only) against the
 # receiver FQDN. Best-effort: warn + manual steps, never fail

@@ -137,10 +137,12 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     tmp_path: Path,
 ) -> None:
     # Owner: deploy.sh auto-populates image digests. Unset or
-    # tag-form values fill from the latest main images.yml run
-    # whose publish jobs succeeded (stubbed gh) -- a run whose
-    # deploy job failed still counts (Dec 15 bootstrap); explicit
-    # digest pins are respected untouched; absence fails loud.
+    # tag-form values fill from the latest successful main
+    # images.yml run (stubbed gh) -- a failed run's images are
+    # never auto-populated, even when publish succeeded and
+    # only the deploy job failed (Dec 29, 2026, run
+    # 52657237710); explicit digest pins are respected
+    # untouched; absence fails loud.
     source = _DEPLOY_SH.read_text()
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
@@ -246,7 +248,7 @@ def test_ensure_image_digests_auto_populates_and_respects_pins(
     assert f"RUNTIME={runtime}" in result.stdout
     assert f"SANDBOX={sandbox}" in result.stdout
     assert "run list" in log and "--workflow images.yml" in log
-    assert "--branch main" in log and "--status" not in log
+    assert "--branch main" in log and "--status success" in log
     assert "run view 4242" in log
 
     # Newest run published but a publish job failed: skipped for
@@ -603,6 +605,11 @@ def test_queue_reader_role_guid_and_deploy_verification() -> None:
     assert "deploy verification failed" in deploy
     assert "Deploy verified" in deploy
     assert "Cutover verified" not in deploy
+    # Dec 29, 2026 cheap wins: bicep grants the deploy SP
+    # Storage Table Data Contributor on the spend table, so
+    # deploy.sh must not also grant the redundant Reader role.
+    assert "Storage Table Data Reader" not in deploy
+    assert "tableContributorRoleId" in bicep
 
 
 def test_github_app_id_defaults_not_wiped_by_unexported_env() -> None:

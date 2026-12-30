@@ -7,7 +7,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -26,7 +26,7 @@ jobs:
   bicep:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Compile gate: syntax breaks (e.g. unescaped apostrophe in
       # a @description string, Dec 15) fail the PR, not the deploy.
       - run: az bicep build --file infra/main.bicep --stdout > /dev/null

@@ -66,7 +66,7 @@ def _runner(state: dict[str, Any]) -> Any:
         if "storage entity query" in joined:
             if "release-manifest" in joined:
                 if state.get("manifest_raw") is not None:
-                    return state["manifest_raw"]
+                    return str(state["manifest_raw"])
                 if state["manifest"] is None:
                     return "[]"
                 return json.dumps(

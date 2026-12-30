@@ -22,6 +22,8 @@
 #     digest-pinned; the webhook step then prints manual steps.
 #   - Bicep: installed via `az bicep install` if missing.
 #   - openssl, to generate the webhook secret on first ensure.
+#   - python3 from the project venv (pydantic for model
+#     selection/discovery, cryptography for the session key).
 #
 # What it does:
 #   0. git pull --rebase first, so the template deployed is the
@@ -48,7 +50,9 @@
 #      merge (smoke Job + rollback watch included); this script
 #      is for infra/bicep/secrets and first bootstrap, not
 #      image rollouts.
-#   2. Warn-only quota pre-check for gpt-6.2-sol / gpt-6.3-astra / gpt-6-luna.
+#   2. Resolves selected models against the registry before any
+#      Azure write, discovering unknown ones (above). Then a
+#      warn-only quota pre-check for the role/judge models.
 #      Zero quota fails the model deployments; a failed Luna
 #      deployment also blocks taskApp/taskJob updates (they
 #      depend on lunaDeployment). DEPLOY_MODELS=false skips
@@ -95,7 +99,11 @@
 # defaults fallback. Secrets Key Vault only, never .env:
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   VARSITY_ROLE_MODEL + VARSITY_ROLE_CAPACITY (crew model
-#   selection + capacity claim; registry entry required),
+#   selection + capacity claim; a model missing from the
+#   registry is discovered -- Foundry identity + quota-chosen
+#   SKU + catalog rates -- written to varsity/model_prices.json,
+#   and selection proceeds in the same run; commit the updated
+#   registry so the runtime image carries the entry),
 #   DEPLOY_RUST_SANDBOX (true = Rust sandbox app;
 #   RUST_SANDBOX_IMAGE optional digest-pinned override,
 #   auto-fetched like the other images when unset),
@@ -369,6 +377,22 @@ SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
 TENANT_ID="$(az account show --query tenantId -o tsv)"
 echo "Tenant: $TENANT_ID"
 echo "Resource group: $RESOURCE_GROUP ($LOCATION)"
+
+# Resolve selected models (per-role overrides fall back to
+# VARSITY_ROLE_MODEL; judge independent) against the registry
+# and build the distinct deployments array with capacity claims
+# from .env -- BEFORE any Azure write, so a bad selection, a
+# model Foundry does not know, or a missing catalog rate row
+# fails loud with nothing deployed. A selected model missing
+# from the registry is discovered (varsity/catalog.py: Foundry
+# identity/capabilities, quota-chosen SKU, catalog rates in
+# that SKU's price zone), written to varsity/model_prices.json,
+# and proceeds in this same run. Known models resolve with no
+# Azure/catalog call. Defaults below are the standing
+# selections; capacities have no default (owner numbers).
+export VARSITY_ROLE_MODEL="${VARSITY_ROLE_MODEL:-gpt-6-luna}"
+export VARSITY_JUDGE_MODEL="${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}"
+MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --registry "$REPO_ROOT/varsity/model_prices.json" --location "$LOCATION")" || exit 1
 
 echo "Creating resource group $RESOURCE_GROUP in $LOCATION ..."
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
@@ -658,39 +682,8 @@ az bicep build-params --file main.bicepparam --stdout >/dev/null
 
 echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
-# Explicit model capacities (thousands of TPM) keep portal-only
-# changes from becoming the configuration on a later deploy.
-# Resolve selected models (per-role overrides fall back to
-# VARSITY_ROLE_MODEL) against the registry; build the distinct
-# deployments array with capacity claims from .env. Unknown name
-# fails loud before any Azure write.
-ROLE_MODEL="${VARSITY_ROLE_MODEL:-gpt-6-luna}"
-MODEL_DEPLOYMENTS="$(python3 - "$REPO_ROOT/varsity/model_prices.json" <<'PYEOF'
-import json, os, sys
-reg = json.load(open(sys.argv[1]))["deployments"]
-role = os.environ.get("VARSITY_ROLE_MODEL") or "gpt-6-luna"
-selections = {}
-for r in ("PLANNER", "BUILDER", "REVIEWER", "AUDITOR"):
-    selections[r.lower()] = os.environ.get(f"VARSITY_{r}_MODEL") or role
-selections["judge"] = os.environ.get("VARSITY_JUDGE_MODEL") or "gpt-6.3-astra"
-caps = {}
-for r, name in selections.items():
-    if name not in reg:
-        sys.exit(f"error: {name!r} ({r}) not in model registry; add a registry entry first")
-    raw = (os.environ.get("VARSITY_JUDGE_CAPACITY") if r == "judge"
-           else os.environ.get(f"VARSITY_{r.upper()}_CAPACITY")
-           or os.environ.get("VARSITY_ROLE_CAPACITY"))
-    if not raw:
-        var = "VARSITY_JUDGE_CAPACITY" if r == "judge" else "VARSITY_ROLE_CAPACITY"
-        sys.exit(f"error: {var} not set; capacity is an owner number, no default")
-    cap = int(raw)
-    caps[name] = max(caps.get(name, 0), cap)
-    print(f"{r}: {name} capacity {cap} {reg[name].get('capacity_unit','?')}", file=sys.stderr)
-print(json.dumps([{"name": n, "format": reg[n]["format"], "model": reg[n]["model"],
-                   "version": reg[n]["version"], "capacity": c}
-                  for n, c in caps.items()]))
-PYEOF
-)" || exit 1
+# Model deployments were resolved (and unknown models
+# discovered into the registry) before any Azure write, above.
 DEPLOY_ARGS+=(--parameters "modelDeployments=$MODEL_DEPLOYMENTS")
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)

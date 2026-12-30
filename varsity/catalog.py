@@ -73,6 +73,22 @@ partner/AIServices deployments in requests per minute -- the
 binding ceiling, verified live Dec 29, 2026). No model
 identity, format, version, or price is hardcoded anywhere in
 this path; the registry entry is whatever discovery returns.
+
+Supported reasoning efforts are recorded per entry too (issue
+#221: desired effort is config, capability is discovered, and
+runtime clamps desired to supported). Foundry's model list
+publishes no reasoning-effort capability (verified live
+Dec 30, 2026: every capability key across the westus3 list),
+so discovery derives the set from the installed pydantic-ai
+OpenAI model profile -- the profile live-verified against the
+OpenAI API; the Azure provider profile leaves 'minimal' on
+and 'max' unset for models the API answers otherwise, so it
+is not the source. A model the profile does not know (newer
+than the pinned pydantic-ai, or a partner chat model) gets
+the conservative derivation in _supported_efforts, logged at
+discovery; an entry with no recorded capability at all
+(predating this field) is backfilled by resolve_deployments
+and fails loud at runtime until then.
 """
 
 import argparse
@@ -86,12 +102,17 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from varsity.prices import DeploymentPrices, PriceTable, PriceTier
+from varsity.prices import (
+    REASONING_EFFORTS,
+    DeploymentPrices,
+    PriceTable,
+    PriceTier,
+)
 from varsity.registry import (
     RegistryStore,
     empty_table,
@@ -878,6 +899,76 @@ def _near_candidates(
     return near
 
 
+def _supported_efforts(model: _FoundryModel, endpoint: str) -> list[str]:
+    """Reasoning efforts the deployment accepts, derived, not guessed
+    per model name.
+
+    Foundry publishes no effort capability (module docstring),
+    so the source is the installed pydantic-ai OpenAI profile
+    for the model name: a pinned effort set wins; otherwise a
+    reasoning model's set is its none/minimal/max flags around
+    the low..xhigh core every unpinned reasoning family in the
+    profile accepts (xhigh is the profile's generic ceiling --
+    unified 'max' falls back to it without the max flag).
+
+    A model the profile does not know -- newer than the pinned
+    pydantic-ai, or a partner model -- derives conservatively
+    and logs it: chat-endpoint deployments take the full range
+    (the Foundry chat gateway passes reasoning_effort through;
+    partner chat models ran at 'max' with no effort rejection,
+    Dec 29, 2026), responses deployments low..xhigh (every
+    Responses reasoning family accepts low/medium/high; 'none'
+    and 'minimal' are the values always-on families reject, so
+    a desired effort below 'low' fails loud at runtime instead
+    of sending a rejected request, and 'max' clamps to xhigh).
+    A pinned empty set means the model has no effort knob at
+    all: discovery fails loud, because role wiring always
+    sends an effort.
+    shortcut: profile-derived capability, not Foundry-published;
+    upgrade to the Foundry capability field if one appears, or
+    re-derive on pydantic-ai bumps (backfill only fills missing
+    entries, it does not refresh recorded ones).
+    """
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    profile = OpenAIProvider.model_profile(model.name.lower()) or {}
+    pinned = cast(
+        "frozenset[str] | None",
+        profile.get("openai_reasoning_efforts"),
+    )
+    if pinned is not None:
+        if not pinned:
+            raise CatalogError(
+                f"{model.name!r} accepts no reasoning_effort value "
+                "(pinned empty effort set in the pydantic-ai "
+                "profile); role wiring always sends one, refusing "
+                "to record a capability that cannot be used"
+            )
+        return [e for e in REASONING_EFFORTS if e in pinned]
+    if profile.get("openai_supports_reasoning"):
+        efforts = ["low", "medium", "high", "xhigh"]
+        if profile.get("openai_supports_reasoning_effort_none"):
+            efforts.insert(0, "none")
+        if profile.get("openai_supports_minimal_reasoning_effort"):
+            efforts.insert(1 if efforts[0] == "none" else 0, "minimal")
+        if profile.get("openai_responses_supports_max_reasoning_effort"):
+            efforts.append("max")
+        return efforts
+    derived = (
+        list(REASONING_EFFORTS)
+        if endpoint == "chat"
+        else ["low", "medium", "high", "xhigh"]
+    )
+    print(
+        f"warning: {model.name!r} (format {model.format!r}) is not "
+        "in the pydantic-ai reasoning profile and Foundry "
+        "publishes no effort capability; recording derived "
+        f"supported efforts {derived} for the {endpoint} endpoint",
+        file=sys.stderr,
+    )
+    return derived
+
+
 def discover_entry(
     selected: str,
     capacity: int,
@@ -1058,6 +1149,7 @@ def discover_entry(
         tiered=tiered,
         capacity_unit=capacity_unit,
         sku=sku_name,
+        supported_efforts=_supported_efforts(model, endpoint),
         tiers=price_row.tiers,
     )
     aliases: dict[str, str] = {}
@@ -1087,9 +1179,11 @@ def resolve_deployments(
 
     Selections/capacities come from env (per-role overrides fall
     back to the role model/capacity; the judge is independent).
-    The registry is read from storage; known entries resolve
-    with no Foundry/catalog
-    call. Unknown selections are discovered (Foundry + quota +
+    The registry is read from storage; known entries with a
+    recorded effort capability resolve with no Foundry/catalog
+    call. Unknown selections (and known entries predating
+    effort discovery, backfilled capability-only) are
+    discovered (Foundry + quota +
     catalog) and written to the storage registry before
     returning, so selection proceeds in the same deploy run; any
     discovery failure raises CatalogError and writes nothing.
@@ -1135,7 +1229,17 @@ def resolve_deployments(
         capacities[name] = max(capacities.get(name, 0), capacity)
 
     table = ensure_registry(store).table if store is not None else empty_table()
-    unknown = [name for name in capacities if name not in table.deployments]
+    # Unknown selections, plus known entries predating effort
+    # discovery (supported_efforts None): both go through
+    # discovery, the latter only to backfill the capability --
+    # identity, SKU, and rates already in storage stay
+    # authoritative, and runtime fails loud until backfilled.
+    unknown = [
+        name
+        for name in capacities
+        if name not in table.deployments
+        or table.deployments[name].supported_efforts is None
+    ]
     if unknown:
         # Fetch each source once, only because discovery needs it.
         foundry_rows = foundry if foundry is not None else _foundry_models(location)
@@ -1164,16 +1268,29 @@ def resolve_deployments(
                 f"model={entry.model} version={entry.version} "
                 f"sku={entry.sku} endpoint={entry.endpoint} "
                 f"capacity_unit={entry.capacity_unit} "
-                f"tiered={entry.tiered}",
+                f"tiered={entry.tiered} "
+                f"supported_efforts={entry.supported_efforts}",
                 file=sys.stderr,
             )
 
         def merge(current: PriceTable) -> PriceTable:
             # Add only what storage still lacks: an entry a
             # concurrent writer landed (or refreshed) wins over
-            # this run's discovery-time copy.
+            # this run's discovery-time copy. A stored entry
+            # missing only its effort capability keeps its
+            # identity/SKU/rates and takes the discovered
+            # supported_efforts -- backfill, not rediscovery.
+            deployments = {**discovered, **current.deployments}
+            for name, entry in discovered.items():
+                stored = current.deployments.get(name)
+                if stored is not None and stored.supported_efforts is None:
+                    deployments[name] = stored.model_copy(
+                        update={
+                            "supported_efforts": entry.supported_efforts
+                        }
+                    )
             return PriceTable(
-                deployments={**discovered, **current.deployments},
+                deployments=deployments,
                 catalog_names={**discovered_names, **current.catalog_names},
                 aliases={**discovered_aliases, **current.aliases},
             )

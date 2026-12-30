@@ -67,13 +67,11 @@ from varsity.models import (
     Prescription,
     Role,
 )
-from varsity.prices import PriceTable
+from varsity.prices import REASONING_EFFORTS, PriceTable
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-_EFFORTS: frozenset[str] = frozenset(
-    {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-)
+_EFFORTS: frozenset[str] = frozenset(REASONING_EFFORTS)
 JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.3-astra"
 JUDGE_DEFAULT_EFFORT: ReasoningEffort = "medium"
 
@@ -100,9 +98,19 @@ def _connection_retry() -> RetryOnModelErrors[Any]:
     )
 
 
-# Max effort every pipeline role: the dollar gate bounds the cost of
-# thinking harder, and a weaker plan or prescription wastes builder
-# spend downstream of it. The trajectory judge has its own effort.
+# Desired effort is deploy config, not code (owner, Dec 30,
+# 2026): VARSITY_ROLE_REASONING_EFFORT for every pipeline role,
+# VARSITY_<ROLE>_REASONING_EFFORT per role, wired .env ->
+# deploy.sh -> bicep -> task env like the model selection.
+# These defaults only apply when config is absent (bicep and
+# .env.example carry the same max/medium). Desired effort is
+# clamped at agent build to the deployment's discovered
+# supported efforts (registry capability; issue #221), so max
+# desired on a model whose ceiling is xhigh sends xhigh.
+# Max desired every pipeline role: the dollar gate bounds the
+# cost of thinking harder, and a weaker plan or prescription
+# wastes builder spend downstream of it. The trajectory judge
+# has its own effort.
 ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.BUILDER: "max",
     Role.PLANNER: "max",
@@ -250,14 +258,20 @@ class AgentConfig:
             deployment = values.get(
                 f"{prefix}_MODEL", ROLE_DEFAULT_DEPLOYMENT[role]
             ).strip()
+            # Desired effort: per-role override, else the role
+            # setting, else the code default -- mirroring model
+            # selection (VARSITY_<ROLE>_MODEL / VARSITY_ROLE_MODEL).
+            effort_var = f"{prefix}_REASONING_EFFORT"
+            if effort_var not in values:
+                effort_var = "VARSITY_ROLE_REASONING_EFFORT"
             effort = values.get(
-                f"{prefix}_REASONING_EFFORT", ROLE_DEFAULT_EFFORT[role]
+                effort_var, ROLE_DEFAULT_EFFORT[role]
             ).strip().lower()
             if not deployment:
                 raise ValueError(f"{prefix}_MODEL must not be blank")
             if effort not in _EFFORTS:
                 raise ValueError(
-                    f"{prefix}_REASONING_EFFORT must be one of {sorted(_EFFORTS)}"
+                    f"{effort_var} must be one of {sorted(_EFFORTS)}"
                 )
             return RoleModelConfig(
                 deployment=deployment,
@@ -811,6 +825,27 @@ def build_role_agents(
                 f"non-function model for role(s): {', '.join(sorted(billable))}"
             )
 
+    def effort_for(role: Role, model: Model) -> ReasoningEffort:
+        """Desired effort clamped to the deployment's capability.
+
+        Only a real OpenAI chat/responses model sends effort to
+        a deployment; explicit fake models (the test/canary
+        seam) carry the desired value unclamped, since no
+        request exists to reject. A real model whose registry
+        entry lacks a recorded capability, or whose supported
+        efforts are all above desired, fails loud here -- at
+        agent build, before any spend (issue #221).
+        """
+        desired = config.for_role(role).reasoning_effort
+        if not isinstance(model, (OpenAIResponsesModel, OpenAIChatModel)):
+            return desired
+        return cast(
+            ReasoningEffort,
+            config.registry.clamp_effort(
+                config.for_role(role).deployment, desired
+            ),
+        )
+
     def settings(
         role: Role,
     ) -> OpenAIResponsesModelSettings | OpenAIChatModelSettings | None:
@@ -818,11 +853,11 @@ def build_role_agents(
             return None
         if isinstance(resolved[role], OpenAIChatModel):
             return OpenAIChatModelSettings(
-                openai_reasoning_effort=config.for_role(role).reasoning_effort,
+                openai_reasoning_effort=effort_for(role, resolved[role]),
                 max_retries=0,
             )
         return OpenAIResponsesModelSettings(
-            openai_reasoning_effort=config.for_role(role).reasoning_effort,
+            openai_reasoning_effort=effort_for(role, resolved[role]),
             thinking_summary=True,
             max_retries=0,
             cache=True,
@@ -863,7 +898,11 @@ def build_role_agents(
             settings=settings(Role.BUILDER),
             judge_model=judge_model,
             judge_deployment=config.judge.deployment,
-            judge_reasoning_effort=config.judge.reasoning_effort,
+            judge_reasoning_effort=(
+                effort_for(Role.JUDGE, judge_model)
+                if judge_model is not None
+                else config.judge.reasoning_effort
+            ),
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

@@ -190,7 +190,10 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     shared_env = bicep.split("var sharedEnvBase = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
     # All four pipeline roles wire to the roleModel param (default
-    # Luna; VARSITY_ROLE_MODEL in .env selects another deployment).
+    # Luna; VARSITY_ROLE_MODEL in .env selects another deployment)
+    # and to roleReasoningEffort (default max desired effort;
+    # VARSITY_ROLE_REASONING_EFFORT in .env, clamped at runtime
+    # to each deployment's discovered supported efforts).
     assert re.findall(
         r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
         declared_env,
@@ -199,6 +202,10 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         "VARSITY_BUILDER_MODEL",
         "VARSITY_REVIEWER_MODEL",
         "VARSITY_AUDITOR_MODEL",
+        "VARSITY_PLANNER_REASONING_EFFORT",
+        "VARSITY_BUILDER_REASONING_EFFORT",
+        "VARSITY_REVIEWER_REASONING_EFFORT",
+        "VARSITY_AUDITOR_REASONING_EFFORT",
         "VARSITY_JUDGE",
         "VARSITY_JUDGE_MODEL",
         "VARSITY_JUDGE_REASONING_EFFORT",
@@ -226,6 +233,15 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     for name in ("VARSITY_PLANNER_MODEL", "VARSITY_BUILDER_MODEL",
                  "VARSITY_REVIEWER_MODEL", "VARSITY_AUDITOR_MODEL"):
         literals[name] = role_setting[1]
+    role_effort_setting = re.search(
+        r"^param roleReasoningEffort string = '([^']+)'$", bicep, re.MULTILINE
+    )
+    assert role_effort_setting is not None
+    for name in ("VARSITY_PLANNER_REASONING_EFFORT",
+                 "VARSITY_BUILDER_REASONING_EFFORT",
+                 "VARSITY_REVIEWER_REASONING_EFFORT",
+                 "VARSITY_AUDITOR_REASONING_EFFORT"):
+        literals[name] = role_effort_setting[1]
     literals["VARSITY_JUDGE"] = judge_switch[1]
     literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
     literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]

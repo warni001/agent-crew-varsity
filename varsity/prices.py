@@ -25,9 +25,27 @@ from pydantic_ai.usage import RequestUsage
 _PER_MILLION = Decimal(1_000_000)
 _LOG = logging.getLogger(__name__)
 
+#: Reasoning efforts least to most reasoning; the clamp order.
+#: Desired effort is deploy config; supported efforts are a
+#: per-deployment capability discovery records in the registry
+#: (issue #221: 'max' is not accepted by every model).
+REASONING_EFFORTS = (
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+)
+
 
 class UnknownDeploymentError(Exception):
     """Response model has no row in the price table."""
+
+
+class UnsupportedEffortError(Exception):
+    """Desired reasoning effort cannot be sent to the deployment.
+
+    Unknown capability (registry entry predates effort discovery)
+    or no supported effort at or below the desired one: fail
+    loud instead of sending a request the model rejects -- or
+    silently reasoning harder than configured.
+    """
 
 
 class MissingUsageError(Exception):
@@ -50,7 +68,10 @@ class DeploymentPrices(BaseModel):
     format/model/version/sku feed deployment creation at deploy; endpoint picks Responses vs Chat Completions wiring
     in code. sku also picks the catalog price zone at refresh /
     discovery (GlobalStandard=Gl, DataZoneStandard=Dz,
-    Standard=Regnl).
+    Standard=Regnl). supported_efforts is the reasoning-effort
+    capability discovery derives per model (catalog.py); None
+    means the entry predates effort discovery and runtime
+    refuses to guess (deploy.sh resolution backfills it).
     """
 
     format: str = "OpenAI"
@@ -60,6 +81,7 @@ class DeploymentPrices(BaseModel):
     tiered: bool = False
     capacity_unit: str = "tpm-thousands"
     sku: str = "GlobalStandard"
+    supported_efforts: list[str] | None = None
     tiers: list[PriceTier] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -67,6 +89,20 @@ class DeploymentPrices(BaseModel):
         mins = [t.min_input_tokens for t in self.tiers]
         if mins != sorted(mins) or mins[0] != 0:
             raise ValueError("tiers must start at 0 and ascend by min_input_tokens")
+        if self.supported_efforts is not None:
+            unknown = [
+                e for e in self.supported_efforts
+                if e not in REASONING_EFFORTS
+            ]
+            if unknown or not self.supported_efforts:
+                raise ValueError(
+                    "supported_efforts must be a non-empty subset of "
+                    f"{list(REASONING_EFFORTS)}, got {self.supported_efforts}"
+                )
+            # Canonical clamp order, duplicates dropped.
+            self.supported_efforts = [
+                e for e in REASONING_EFFORTS if e in self.supported_efforts
+            ]
         return self
 
     def tier_for(self, input_tokens: int) -> PriceTier:
@@ -95,6 +131,55 @@ class PriceTable(BaseModel):
                 "storage registry"
             )
         return entry.endpoint
+
+    def clamp_effort(self, deployment: str, desired: str) -> str:
+        """Desired effort clamped to the deployment's capability.
+
+        Highest supported effort at or below ``desired``; a clamp
+        is logged, never silent. Unknown deployment, an entry
+        with no recorded capability, or no supported effort at
+        or below desired raises instead of sending a request
+        the model would reject (issue #221).
+        """
+        entry = self.deployments.get(self.resolve(deployment))
+        if entry is None:
+            raise UnknownDeploymentError(
+                f"deployment {deployment!r} not in model registry; "
+                "deploy.sh discovers selected models into the "
+                "storage registry"
+            )
+        if desired not in REASONING_EFFORTS:
+            raise UnsupportedEffortError(
+                f"desired reasoning effort {desired!r} is not one of "
+                f"{list(REASONING_EFFORTS)}"
+            )
+        if entry.supported_efforts is None:
+            raise UnsupportedEffortError(
+                f"deployment {deployment!r} has no supported "
+                "reasoning efforts recorded in the registry; "
+                "re-run deploy.sh so discovery backfills the "
+                "capability instead of guessing"
+            )
+        ceiling = REASONING_EFFORTS.index(desired)
+        supported = [
+            e for e in entry.supported_efforts
+            if REASONING_EFFORTS.index(e) <= ceiling
+        ]
+        if not supported:
+            raise UnsupportedEffortError(
+                f"deployment {deployment!r} supports reasoning "
+                f"efforts {entry.supported_efforts}, none at or "
+                f"below desired {desired!r}; raise the configured "
+                "effort for this deployment"
+            )
+        clamped = supported[-1]
+        if clamped != desired:
+            _LOG.warning(
+                "reasoning effort clamped deployment=%s desired=%s "
+                "supported=%s sending=%s",
+                deployment, desired, entry.supported_efforts, clamped,
+            )
+        return clamped
 
     def has_price_row(self, model_name: str | None) -> bool:
         return self.resolve(model_name) in self.deployments

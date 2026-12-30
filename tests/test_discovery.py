@@ -41,6 +41,9 @@ def registry() -> InMemoryRegistryStore:
         "tiered": False,
         "capacity_unit": "rpm",
         "sku": "GlobalStandard",
+        "supported_efforts": [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        ],
         "tiers": [
             {
                 "min_input_tokens": 0,

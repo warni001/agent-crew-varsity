@@ -37,6 +37,18 @@ param reviewerModel = readEnvironmentVariable('VARSITY_REVIEWER_MODEL', '')
 param auditorModel = readEnvironmentVariable('VARSITY_AUDITOR_MODEL', '')
 param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', 'gpt-6.3-astra')
 
+// Desired reasoning effort is deploy config (issue #221):
+// role default max, judge default medium, per-role overrides
+// empty = role value. Runtime clamps desired to each
+// deployment's discovered supported efforts.
+param roleReasoningEffort = readEnvironmentVariable('VARSITY_ROLE_REASONING_EFFORT', 'max')
+param plannerReasoningEffort = readEnvironmentVariable('VARSITY_PLANNER_REASONING_EFFORT', '')
+param builderReasoningEffort = readEnvironmentVariable('VARSITY_BUILDER_REASONING_EFFORT', '')
+param reviewerReasoningEffort = readEnvironmentVariable('VARSITY_REVIEWER_REASONING_EFFORT', '')
+param auditorReasoningEffort = readEnvironmentVariable('VARSITY_AUDITOR_REASONING_EFFORT', '')
+param judge = readEnvironmentVariable('VARSITY_JUDGE', 'off')
+param judgeReasoningEffort = readEnvironmentVariable('VARSITY_JUDGE_REASONING_EFFORT', 'medium')
+
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,
 // 2026). Live-only portal changes are reset on the next deploy;

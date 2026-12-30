@@ -46,7 +46,7 @@
 # Pinned by digest (Dec 29, 2026): a floating tag busts every
 # layer below it whenever Docker Hub republishes, rustup
 # included. Bump deliberately.
-ARG SEED_IMAGE
+ARG SEED_IMAGE=python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

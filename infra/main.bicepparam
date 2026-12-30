@@ -51,12 +51,16 @@ param receiverConcurrentRequests = readEnvironmentVariable('VARSITY_RECEIVER_CON
 param sandboxConcurrentRequests = readEnvironmentVariable('VARSITY_SANDBOX_CONCURRENT_REQUESTS', '1')
 
 param deployModels = true
-param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')
+// Model defaults have one home (varsity/agents.py, issue
+// #241): deploy.sh exports the resolved selection, and empty
+// here falls through to the bicep var fallback -- no default
+// copy in this file.
+param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', '')
 param plannerModel = readEnvironmentVariable('VARSITY_PLANNER_MODEL', '')
 param builderModel = readEnvironmentVariable('VARSITY_BUILDER_MODEL', '')
 param reviewerModel = readEnvironmentVariable('VARSITY_REVIEWER_MODEL', '')
 param auditorModel = readEnvironmentVariable('VARSITY_AUDITOR_MODEL', '')
-param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', 'gpt-6.3-astra')
+param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')
 
 // Desired reasoning effort is deploy config (issue #221):
 // role default max, judge default medium, per-role overrides

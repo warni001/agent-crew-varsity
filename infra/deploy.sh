@@ -60,7 +60,7 @@
 #      deployment also blocks taskApp/taskJob updates (they
 #      depend on lunaDeployment). DEPLOY_MODELS=false skips
 #      model provisioning to land infra first, but leaves the
-#      reviewer pointed at gpt-6-luna.
+#      reviewer pointed at the selected role model.
 #   3. Ensures the webhook secret (github-webhook-secret) and,
 #      when VARSITY_GITHUB_APP_PEM_FILE points at the downloaded
 #      App private key, the GitHub App PEM
@@ -424,14 +424,23 @@ ensure_deployer_table_access() {
 # identity/capabilities, quota-chosen SKU, catalog rates in
 # that SKU's price zone), written to storage, and proceeds in
 # this same run. Known models resolve with no Foundry/catalog
-# call. Defaults below are the standing selections; capacities
-# have no default (owner numbers). First bootstrap has no
-# spend table yet: resolution discovers against an empty
-# registry and the registry write is deferred to after the
-# deployment creates the table (write-registry below) -- the
-# working tree is never modified either way.
-export VARSITY_ROLE_MODEL="${VARSITY_ROLE_MODEL:-gpt-6-luna}"
-export VARSITY_JUDGE_MODEL="${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}"
+# call. Unset selections derive their defaults from the one
+# home, varsity/agents.py (issue #241) -- never re-typed here;
+# capacities have no default (owner numbers). First bootstrap
+# has no spend table yet: resolution discovers against an
+# empty registry and the registry write is deferred to after
+# the deployment creates the table (write-registry below) --
+# the working tree is never modified either way.
+if [ -z "${VARSITY_ROLE_MODEL:-}" ] || [ -z "${VARSITY_JUDGE_MODEL:-}" ]; then
+  _model_defaults="$(PYTHONPATH="$REPO_ROOT" python3 -c 'from varsity.agents import JUDGE_DEFAULT_DEPLOYMENT, ROLE_DEFAULT_MODEL; print(ROLE_DEFAULT_MODEL); print(JUDGE_DEFAULT_DEPLOYMENT)')" || {
+    echo "error: could not derive model defaults from varsity.agents; run deploy.sh from the project venv." >&2
+    exit 1
+  }
+  VARSITY_ROLE_MODEL="${VARSITY_ROLE_MODEL:-$(printf '%s\n' "$_model_defaults" | sed -n '1p')}"
+  VARSITY_JUDGE_MODEL="${VARSITY_JUDGE_MODEL:-$(printf '%s\n' "$_model_defaults" | sed -n '2p')}"
+  unset _model_defaults
+fi
+export VARSITY_ROLE_MODEL VARSITY_JUDGE_MODEL
 SPEND_TABLE_URL="$(discover_spend_table_url)"
 REGISTRY_TMP=""
 if [ -n "$SPEND_TABLE_URL" ] && [ "$SPEND_TABLE_URL" != "null" ]; then
@@ -516,12 +525,12 @@ fi
 # render as None), so the query pulls name.value out explicitly.
 echo "Quota pre-check (warn-only)..."
 OUT="$(az cognitiveservices usage list --location "$LOCATION" \
-  --query "[?contains(name.value, '${VARSITY_ROLE_MODEL:-gpt-6-luna}') || contains(name.value, '${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}')].{model:name.value, used:currentValue, limit:limit}" \
+  --query "[?contains(name.value, '$VARSITY_ROLE_MODEL') || contains(name.value, '$VARSITY_JUDGE_MODEL')].{model:name.value, used:currentValue, limit:limit}" \
   -o table 2>/dev/null || true)"
 if [ -n "$OUT" ]; then
   echo "$OUT"
 else
-  echo "  (no quota listed for ${VARSITY_ROLE_MODEL:-gpt-6-luna} / ${VARSITY_JUDGE_MODEL:-gpt-6.3-astra} in $LOCATION — allocation may be 0; quota requests are portal/form only, DEPLOY_MODELS=false lands infra without models)"
+  echo "  (no quota listed for $VARSITY_ROLE_MODEL / $VARSITY_JUDGE_MODEL in $LOCATION — allocation may be 0; quota requests are portal/form only, DEPLOY_MODELS=false lands infra without models)"
 fi
 
 # vault_secret_exists <vault> <secret>: 0 exists, 1 definitively

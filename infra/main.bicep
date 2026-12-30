@@ -127,10 +127,26 @@ var builderDeployment = builderModel != '' ? builderModel : roleModel
 var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleModel
 var auditorDeployment = auditorModel != '' ? auditorModel : roleModel
 
+@description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221). Judge stays independent.')
+@allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+param roleReasoningEffort string = 'max'
+
+@description('Per-role desired-effort overrides (VARSITY_<ROLE>_REASONING_EFFORT in .env); empty = roleReasoningEffort.')
+param plannerReasoningEffort string = ''
+param builderReasoningEffort string = ''
+param reviewerReasoningEffort string = ''
+param auditorReasoningEffort string = ''
+
+var plannerEffort = plannerReasoningEffort != '' ? plannerReasoningEffort : roleReasoningEffort
+var builderEffort = builderReasoningEffort != '' ? builderReasoningEffort : roleReasoningEffort
+var reviewerEffort = reviewerReasoningEffort != '' ? reviewerReasoningEffort : roleReasoningEffort
+var auditorEffort = auditorReasoningEffort != '' ? auditorReasoningEffort : roleReasoningEffort
+
 @description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
 param judgeModel string = 'gpt-6.3-astra'
 
-@description('Reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job.')
+@description('Desired reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job. Clamped to the judge deployment supported efforts like the roles.')
+@allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param judgeReasoningEffort string = 'medium'
 
 @description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
@@ -488,6 +504,10 @@ var sharedEnvBase = [
   { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
   { name: 'VARSITY_REVIEWER_MODEL', value: reviewerDeployment }
   { name: 'VARSITY_AUDITOR_MODEL', value: auditorDeployment }
+  { name: 'VARSITY_PLANNER_REASONING_EFFORT', value: plannerEffort }
+  { name: 'VARSITY_BUILDER_REASONING_EFFORT', value: builderEffort }
+  { name: 'VARSITY_REVIEWER_REASONING_EFFORT', value: reviewerEffort }
+  { name: 'VARSITY_AUDITOR_REASONING_EFFORT', value: auditorEffort }
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }

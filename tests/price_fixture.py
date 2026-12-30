@@ -17,6 +17,7 @@ _TABLE = {
             "endpoint": "responses",
             "tiered": True,
             "capacity_unit": "tpm-thousands",
+            "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
             "tiers": [
                 {
                     "min_input_tokens": 0,
@@ -41,6 +42,7 @@ _TABLE = {
             "endpoint": "responses",
             "tiered": True,
             "capacity_unit": "tpm-thousands",
+            "supported_efforts": ["low", "medium", "high", "xhigh"],
             "tiers": [
                 {
                     "min_input_tokens": 0,
@@ -65,6 +67,7 @@ _TABLE = {
             "endpoint": "responses",
             "tiered": True,
             "capacity_unit": "tpm-thousands",
+            "supported_efforts": ["none", "low", "medium", "high", "xhigh", "max"],
             "tiers": [
                 {
                     "min_input_tokens": 0,
@@ -89,6 +92,7 @@ _TABLE = {
             "endpoint": "chat",
             "tiered": False,
             "capacity_unit": "rpm",
+            "supported_efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             "tiers": [
                 {
                     "min_input_tokens": 0,

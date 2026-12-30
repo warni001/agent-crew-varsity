@@ -169,6 +169,12 @@ class FakeWorkspace:
             self.tree = self.tree_sequence.popleft()
         return self.tree
 
+    async def materialize_candidate(self, dest: Path) -> None:
+        # Fake committed tree = the fake root, minus .git.
+        shutil.copytree(
+            self._root, dest, ignore=shutil.ignore_patterns(".git")
+        )
+
     async def close(self) -> None:
         self.events.append("workspace-close")
 

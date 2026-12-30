@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -212,6 +213,11 @@ class FakeWorkspace:
 
     async def tree_sha(self) -> str:
         return self.tree
+
+    async def materialize_candidate(self, dest: Path) -> None:
+        shutil.copytree(
+            self._root, dest, ignore=shutil.ignore_patterns(".git")
+        )
 
     async def close(self) -> None:
         self.events.append("workspace-close")

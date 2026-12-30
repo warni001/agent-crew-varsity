@@ -257,7 +257,41 @@ class GitWorkspace(Protocol):
 
     async def tree_sha(self) -> str: ...
 
+    async def materialize_candidate(self, dest: Path) -> None: ...
+
     async def close(self) -> None: ...
+
+
+def _nul_paths(stdout: str) -> list[str]:
+    """Paths from ``git ... -z`` output (issue #225).
+
+    Line-based parsing corrupts filenames with spaces, quotes, or
+    newlines (git C-quotes them); -z output is raw and NUL-split.
+    Every git invocation whose output paths are parsed uses this.
+    """
+    return [path for path in stdout.split("\0") if path]
+
+
+def parse_branch_lookup(stdout: str, branch: str) -> bool:
+    """Existence from ``git ls-remote origin refs/heads/<branch>``.
+
+    Cardinality is exact (issue #225): 0 tokens means absent, 2
+    tokens is the one ``<sha> <ref>`` pair and the ref must be
+    exactly the branch asked for. ls-remote pattern matching is
+    tail-based, so a decoy branch like ``x/refs/heads/<branch>``
+    also matches the pattern; 1 token, 3+ tokens (multiple
+    matches), or a 2-token answer naming another ref is an error,
+    never a guess.
+    """
+    tokens = stdout.split()
+    if not tokens:
+        return False
+    if len(tokens) == 2 and tokens[1] == f"refs/heads/{branch}":
+        return True
+    raise PipelineStall(
+        f"branch lookup for {branch!r} returned {len(tokens)} tokens "
+        f"({stdout.strip()!r}); refusing to guess existence"
+    )
 
 
 def _files_identical(src: Path, dst: Path) -> bool:
@@ -309,7 +343,11 @@ class LocalGitWorkspace:
         return self._root
 
     async def _git(
-        self, *args: str, network: bool = False, check: bool = True
+        self,
+        *args: str,
+        network: bool = False,
+        check: bool = True,
+        extra_env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         # Exact-name discipline, same convention as the sandbox
         # allowlist (varsity/isolation.py): every inherited
@@ -333,6 +371,8 @@ class LocalGitWorkspace:
                 "GIT_TERMINAL_PROMPT": "0",
             }
         )
+        if extra_env:
+            env.update(extra_env)
         if network:
             token = await self._token_provider()
             basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -378,7 +418,12 @@ class LocalGitWorkspace:
             network=True,
             check=False,
         )
-        existed = remote_branch.returncode == 0
+        # --exit-code: 0 = matched, 2 = no match. Anything else is
+        # a failed lookup (network, auth), not absence (issue #225).
+        if remote_branch.returncode not in (0, 2):
+            detail = (remote_branch.stderr or remote_branch.stdout).strip()[-2000:]
+            raise PipelineStall(f"branch lookup failed: {detail}")
+        existed = parse_branch_lookup(remote_branch.stdout, admission.branch)
         if existed:
             await self._git("fetch", "origin", admission.branch, network=True)
             await self._git(
@@ -392,8 +437,8 @@ class LocalGitWorkspace:
     async def list_files(self) -> list[str]:
         # shortcut: planner sees first 500 tracked files; upgrade to a
         # tree summary when a repo outgrows it.
-        result = await self._git("ls-files")
-        return result.stdout.splitlines()[:500]
+        result = await self._git("ls-files", "-z")
+        return _nul_paths(result.stdout)[:500]
 
     async def apply_export(self, archive: bytes) -> list[str]:
         def apply() -> None:
@@ -406,14 +451,16 @@ class LocalGitWorkspace:
                     if p.is_file() or p.is_symlink()
                 }
                 tracked = set(
-                    subprocess.run(
-                        ["git", "ls-files", "-z"],
-                        cwd=self._root,
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    ).stdout.split("\0")
-                ) - {""}
+                    _nul_paths(
+                        subprocess.run(
+                            ["git", "ls-files", "-z"],
+                            cwd=self._root,
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        ).stdout
+                    )
+                )
 
                 # Validate everything before mutating the privileged
                 # checkout. Protected/archive-excluded paths may be
@@ -518,10 +565,11 @@ class LocalGitWorkspace:
             raise PipelineStall(f"refusing to stage protected paths: {protected}")
         if paths:
             await self._git("add", "--", *paths)
-        staged = await self._git("diff", "--cached", "--name-only")
-        if not staged.stdout.strip():
+        staged = await self._git("diff", "--cached", "--name-only", "-z")
+        staged_paths = _nul_paths(staged.stdout)
+        if not staged_paths:
             return None
-        extra = sorted(set(staged.stdout.splitlines()) - set(paths))
+        extra = sorted(set(staged_paths) - set(paths))
         if extra:
             raise PipelineStall(f"staged paths outside explicit list: {extra}")
         await self._git("commit", "-m", message)
@@ -536,9 +584,11 @@ class LocalGitWorkspace:
             "merge", "--no-edit", f"origin/{base_branch}", check=False
         )
         if result.returncode != 0:
-            unmerged = await self._git("diff", "--name-only", "--diff-filter=U")
+            unmerged = await self._git(
+                "diff", "--name-only", "-z", "--diff-filter=U"
+            )
             await self._git("merge", "--abort", check=False)
-            raise SyncConflict(unmerged.stdout.splitlines())
+            raise SyncConflict(_nul_paths(unmerged.stdout))
         return await self.head_sha()
 
     async def push(self, branch: str) -> None:
@@ -570,6 +620,30 @@ class LocalGitWorkspace:
 
     async def tree_sha(self) -> str:
         return (await self._git("rev-parse", "HEAD^{tree}")).stdout.strip()
+
+    async def materialize_candidate(self, dest: Path) -> None:
+        """Write the committed HEAD tree to ``dest`` (issue #225).
+
+        Read-tree into a throwaway index, then checkout-index:
+        exactly the candidate commit's files, symlinks, and exec
+        bits. Uncommitted edits, staged-but-uncommitted files, and
+        untracked workspace files cannot enter, and the workspace
+        index/worktree are untouched. No .git: the test tree is
+        the shipped tree, not the checkout that produced it.
+        shortcut: gitlink (submodule) entries materialize as
+        nothing, upgrade to submodule init in the materialized
+        tree when a crew repo's suite needs submodule contents.
+        """
+        dest.mkdir(parents=True, exist_ok=True)
+        index = dest.parent / f"{dest.name}.index"
+        env = {"GIT_INDEX_FILE": str(index)}
+        try:
+            await self._git("read-tree", "HEAD", extra_env=env)
+            await self._git(
+                "checkout-index", "-a", "-f", f"--prefix={dest}/", extra_env=env
+            )
+        finally:
+            index.unlink(missing_ok=True)
 
     async def close(self) -> None:
         if self._owned:
@@ -1326,25 +1400,32 @@ class Pipeline:
     ) -> SuiteResult:
         await self._check_not_cancelled(state)
         self._check_deadline(state)
-        # Candidate fingerprint from the shipped checkout itself;
-        # the sandbox reports the fingerprint it materialized.
-        # Archive filtering (protected files, unsafe symlinks) or
-        # any other divergence makes them differ, and proof is
-        # refused rather than asserted (issue #9). A repair cycle
-        # cannot fix divergence, so this stalls, not retries.
-        candidate = await asyncio.to_thread(tree_fingerprint, workspace.root)
-        session = await self.sandbox_factory(
-            workspace.root, state.admission, state.deadline
-        )
-        try:
-            result = await session.run_tests(
-                self.config.test_command,
-                timeout=min(
-                    _TEST_TIMEOUT_SECONDS, self._remaining(state)
-                ),
+        # Tests run against the committed candidate tree, never
+        # the working copy (issue #225): materialize HEAD, ship
+        # that tree to the test sandbox, and fingerprint it. The
+        # sandbox reports the fingerprint it materialized; archive
+        # filtering (protected files, unsafe symlinks) or any
+        # other divergence makes them differ, and proof is refused
+        # rather than asserted (issue #9). A repair cycle cannot
+        # fix divergence, so this stalls, not retries.
+        with tempfile.TemporaryDirectory() as tmp:
+            materialized = Path(tmp) / "candidate"
+            await workspace.materialize_candidate(materialized)
+            candidate = await asyncio.to_thread(
+                tree_fingerprint, materialized
             )
-        finally:
-            await session.close()
+            session = await self.sandbox_factory(
+                materialized, state.admission, state.deadline
+            )
+            try:
+                result = await session.run_tests(
+                    self.config.test_command,
+                    timeout=min(
+                        _TEST_TIMEOUT_SECONDS, self._remaining(state)
+                    ),
+                )
+            finally:
+                await session.close()
         if result.tested_fingerprint != candidate:
             raise PipelineStall(
                 "tested-tree gate: sandbox tree fingerprint "

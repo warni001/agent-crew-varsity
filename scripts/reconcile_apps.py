@@ -328,6 +328,15 @@ def _receiver_revision(runner, rg: str) -> str:
     return revision
 
 
+def _active_revisions(runner, rg: str) -> list[str]:
+    return runner(
+        ["az", "containerapp", "revision", "list",
+         "-g", rg, "-n", RECEIVER,
+         "--query", "[?properties.active==`true`].name",
+         "-o", "tsv"]
+    ).split()
+
+
 def _update_app(runner, rg: str, name: str, image: str, suffix: str,
                 sandbox_image: str = "") -> None:
     cmd = ["az", "containerapp", "update", "-g", rg, "-n", name,
@@ -354,21 +363,48 @@ def _restore(runner, rg: str, previous: dict[str, str],
         try:
             runner(cmd)
         except RuntimeError as exc:
-            if "deactivate" in cmd and "(ResourceNotFound)" in str(exc):
+            if "deactivate" in cmd and (
+                "(ResourceNotFound)" in str(exc)
+                or "(RevisionAlreadyInRequestedState)" in str(exc)
+            ):
+                # New revision never created or already inactive:
+                # that is the desired end state for the new one.
                 return
-            if "(RevisionAlreadyInRequestedState)" in str(exc):
-                # Dec 29 2026: concurrent deploy moved revisions
-                # under the rollback; already-active is the
-                # desired end state, not a failure.
-                return
+            # An activate conflict is never swallowed: in the
+            # observed sequence (issue #259) it meant the
+            # previous revision was NOT active,
+            # deactivating the new one then left the receiver
+            # with zero active revisions, and the verify loop
+            # skipped the receiver, so the rollback reported
+            # verified. Already-active is proven by the read
+            # below, not assumed from the conflict.
             errors.append(f"{label}: {exc}")
 
-    attempt("activate previous receiver revision",
-            ["az", "containerapp", "revision", "activate",
-             "-g", rg, "-n", RECEIVER, "--revision", previous_revision])
+    # Deactivate the new revision before activating the
+    # previous one: in Single active-revision mode activating
+    # the previous while the new one is active conflicts, and
+    # that conflict must not be the thing standing between the
+    # receiver and zero active revisions.
     attempt("deactivate new receiver revision",
             ["az", "containerapp", "revision", "deactivate",
              "-g", rg, "-n", RECEIVER, "--revision", new_revision])
+    try:
+        active = _active_revisions(runner, rg)
+    except RuntimeError as exc:
+        errors.append(f"read receiver active revisions: {exc}")
+        active = []
+    if active != [previous_revision]:
+        # Receiver was not rolled, or a concurrent restore
+        # already put the previous revision back: active is
+        # already exactly the previous revision and activating
+        # it would conflict for no reason. Anything else --
+        # including zero active -- gets the activate attempt,
+        # whose failure is a rollback error, and the verify
+        # below is the authority either way.
+        attempt("activate previous receiver revision",
+                ["az", "containerapp", "revision", "activate",
+                 "-g", rg, "-n", RECEIVER,
+                 "--revision", previous_revision])
     prev_runtime = previous.get("ca-varsity-task-app") or previous[RECEIVER]
     prev_sandbox = previous.get("ca-varsity-sandbox-app", "")
     prev_rust = previous.get("ca-varsity-sandbox-rust-app", "")
@@ -405,6 +441,15 @@ def _restore(runner, rg: str, previous: dict[str, str],
                 errors.append(f"verify {name}: {got!r} != previous {image!r}")
         except RuntimeError as exc:
             errors.append(f"verify {name}: {exc}")
+    try:
+        active = _active_revisions(runner, rg)
+        if set(active) != {previous_revision}:
+            errors.append(
+                f"verify {RECEIVER}: active revisions {active} "
+                f"!= previous [{previous_revision!r}]"
+            )
+    except RuntimeError as exc:
+        errors.append(f"verify {RECEIVER}: {exc}")
     if errors:
         raise RuntimeError("rollback incomplete: " + "; ".join(errors))
 

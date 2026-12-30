@@ -144,6 +144,10 @@ COPY --chown=varsity:varsity pyproject.toml uv.lock ./
 # not survive ephemeral runners; seeding from the registry
 # makes the bake incremental instead of cold.
 FROM ${SEED_IMAGE} AS mypy-seed
+# Seed images published before the bake left its cache mount
+# carry no .mypy_cache in the image; create it so the copy
+# below works across the transition.
+RUN mkdir -p /app/.mypy_cache
 
 FROM sandbox-tools AS sandbox
 

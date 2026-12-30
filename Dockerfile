@@ -152,8 +152,10 @@ USER varsity
 # 0.5 CPU outlives the smoke replica timeout (canary Dec 15).
 # The bake is keyed on the code by construction — it is the one
 # expensive-ish layer a code change legitimately re-runs.
-RUN uv sync --frozen \
-    && .venv/bin/mypy --strict varsity
+RUN --mount=type=cache,target=/home/varsity/.cache/uv,uid=999,gid=999 \
+    uv sync --frozen
+RUN --mount=type=cache,target=/app/.mypy_cache,uid=999,gid=999 \
+    .venv/bin/mypy --strict varsity
 
 COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 
@@ -213,8 +215,10 @@ COPY --chown=varsity:varsity varsity ./varsity
 
 # Same final layers as sandbox: project install + mypy bake,
 # keyed on the code only. Toolchain layers above stay cached.
-RUN uv sync --frozen \
-    && .venv/bin/mypy --strict varsity
+RUN --mount=type=cache,target=/home/varsity/.cache/uv,uid=999,gid=999 \
+    uv sync --frozen
+RUN --mount=type=cache,target=/app/.mypy_cache,uid=999,gid=999 \
+    .venv/bin/mypy --strict varsity
 
 COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 

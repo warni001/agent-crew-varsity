@@ -21,8 +21,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Protocol, cast
 from urllib.parse import quote
@@ -30,7 +32,16 @@ from urllib.parse import quote
 from azure.data.tables import TableEntity
 from pydantic import BaseModel, ConfigDict, Field
 
-from varsity.models import RepoConfig, TaskOutcome, TaskStatus
+from varsity.failures import redact
+from varsity.models import (
+    EVIDENCE_ERROR_MAX_CHARS,
+    EVIDENCE_REPORT_MAX_CHARS,
+    EVIDENCE_TEST_OUTPUT_MAX_CHARS,
+    RepoConfig,
+    TaskOutcome,
+    TaskStatus,
+    bound_evidence,
+)
 from varsity.store import entity_int
 
 __all__ = [
@@ -51,10 +62,13 @@ __all__ = [
     "SettlementStatus",
     "StoredRow",
     "desired_effects",
+    "validate_outcome_aggregate",
     "validate_outcome_payload",
 ]
 
 PARTITION_KEY = "control"
+
+_LOG = logging.getLogger(__name__)
 
 # shortcut: a task claim older than the 59-minute task limit plus
 # margin is presumed dead (hard-killed execution, no outcome will
@@ -174,7 +188,54 @@ def validate_outcome_payload(outcome: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("outcome estimated_by_role must be a mapping")
     if not isinstance(outcome["findings"], list):
         raise ValueError("outcome findings must be a list")
-    return dict(outcome)
+    validate_outcome_aggregate(outcome)
+    payload = dict(outcome)
+    # Bounded evidence (issue #229): cap at the journal boundary
+    # with the settlement render's existing limits, truncation
+    # marked, so the journaled row and the comment agree and
+    # neither grows unbounded. Deterministic, so a replayed
+    # outcome still compares equal to the stored row.
+    for name, cap, tail in (
+        ("evidence_error", EVIDENCE_ERROR_MAX_CHARS, False),
+        ("evidence_report", EVIDENCE_REPORT_MAX_CHARS, False),
+        ("evidence_test_output", EVIDENCE_TEST_OUTPUT_MAX_CHARS, True),
+    ):
+        value = payload[name]
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError(f"outcome {name} must be a string or None")
+            payload[name] = bound_evidence(value, cap, tail=tail)
+    return payload
+
+
+def validate_outcome_aggregate(outcome: Mapping[str, Any]) -> None:
+    """Journal totals reconcile in aggregate, or fail loud (#229).
+
+    ``total_cost_usd`` must equal the sum of ``cost_by_role``
+    exactly (Decimal, unrounded) whenever a per-role report
+    exists; an empty per-role report is the sanctioned
+    no-per-role-report shape and carries no aggregate to check.
+    Tolerant of fields absent in old journaled outcomes, so
+    settlement can run it on any stored row before trusting it.
+    """
+    cost_by_role = outcome.get("cost_by_role") or {}
+    if not isinstance(cost_by_role, Mapping):
+        raise ValueError("outcome cost_by_role must be a mapping")
+    if not cost_by_role:
+        return
+    try:
+        by_role_total = sum(
+            (Decimal(str(value)) for value in cost_by_role.values()),
+            Decimal(0),
+        )
+        total = Decimal(str(outcome.get("total_cost_usd") or 0))
+    except InvalidOperation as exc:
+        raise ValueError(f"outcome cost total is not a number: {exc}") from exc
+    if by_role_total != total:
+        raise ValueError(
+            f"outcome cost total does not reconcile: total_cost_usd="
+            f"{total} but cost_by_role sums to {by_role_total}"
+        )
 
 
 class SettlementStatus(StrEnum):
@@ -405,12 +466,27 @@ class AzureTableControlStore:
         low = _row_key(prefix)
         high = low[:-1] + chr(ord(low[-1]) + 1) if low else low
         rows: list[StoredRow] = []
+        # query_entities is AsyncItemPaged: async-for follows the
+        # SDK continuation tokens to exhaustion (issue #229).
         async for entity in self._client.query_entities(
             "PartitionKey eq @partition and RowKey ge @low "
             "and RowKey lt @high",
             parameters={"partition": PARTITION_KEY, "low": low, "high": high},
         ):
-            row = self._from_entity(entity)
+            try:
+                row = self._from_entity(entity)
+            except Exception as exc:
+                # Per-record fault isolation (#229): one malformed
+                # entity is reported and skipped, never wedging
+                # discovery for every other record. RowKey is the
+                # pointer to investigate.
+                _LOG.warning(
+                    "malformed journal entity %s isolated: %s: %s",
+                    entity.get("RowKey"),
+                    type(exc).__name__,
+                    redact(str(exc)),
+                )
+                continue
             if row.key.startswith(prefix):
                 rows.append(row)
         return sorted(rows, key=lambda row: row.key)
@@ -522,7 +598,7 @@ class ControlJournal:
 
     async def list_admissions(self) -> list[AdmissionRecord]:
         rows = await self._store.list_rows("admission:")
-        return [_hydrate(AdmissionRecord, row) for row in rows]
+        return _hydrate_list(AdmissionRecord, rows, "admission")
 
     async def claim_admission(
         self,
@@ -787,7 +863,7 @@ class ControlJournal:
 
     async def list_outcomes(self) -> list[SettlementRecord]:
         rows = await self._store.list_rows("outcome:")
-        return [_hydrate(SettlementRecord, row) for row in rows]
+        return _hydrate_list(SettlementRecord, rows, "outcome")
 
     async def record_outcome(
         self,
@@ -891,7 +967,7 @@ class ControlJournal:
 
     async def list_effects(self, admission_id: str) -> list[EffectRecord]:
         rows = await self._store.list_rows(f"effect:{admission_id}:")
-        return [_hydrate(EffectRecord, row) for row in rows]
+        return _hydrate_list(EffectRecord, rows, "effect")
 
     async def list_all_effects(self) -> dict[str, list[EffectRecord]]:
         """Every effect row in one prefix scan, grouped (issue #12).
@@ -901,8 +977,9 @@ class ControlJournal:
         bounded scan serves the whole sweep.
         """
         grouped: dict[str, list[EffectRecord]] = {}
-        for row in await self._store.list_rows("effect:"):
-            effect = _hydrate(EffectRecord, row)
+        for effect in _hydrate_list(
+            EffectRecord, await self._store.list_rows("effect:"), "effect"
+        ):
             grouped.setdefault(effect.admission_id, []).append(effect)
         return grouped
 
@@ -1031,6 +1108,30 @@ class ControlJournal:
                 return updated.model_copy(update={"version": stored[0].version})
             return current
         raise JournalConflictError(f"outcome {record.admission_id} kept moving")
+
+
+def _hydrate_list(model_type: Any, rows: list[StoredRow], kind: str) -> list[Any]:
+    """Hydrate a discovery list with per-record fault isolation.
+
+    One malformed journal row is isolated and reported (key +
+    redacted error) while every other record still settles /
+    admits (issue #229); the bad row stays in the journal for
+    investigation, it is not deleted or silently repaired.
+    Single-row reads (get_*) still fail loud.
+    """
+    records: list[Any] = []
+    for row in rows:
+        try:
+            records.append(_hydrate(model_type, row))
+        except Exception as exc:
+            _LOG.warning(
+                "malformed journal %s row %s isolated: %s: %s",
+                kind,
+                row.key,
+                type(exc).__name__,
+                redact(str(exc)),
+            )
+    return records
 
 
 def _hydrate(model_type: Any, row: StoredRow) -> Any:

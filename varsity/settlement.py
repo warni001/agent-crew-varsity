@@ -33,10 +33,18 @@ from varsity.control import (
     SettlementRecord,
     SettlementStatus,
     desired_effects,
+    validate_outcome_aggregate,
 )
 from varsity.failures import log_failure
 from varsity.github import Comment, Issue
-from varsity.models import TaskOutcome, TaskStatus
+from varsity.models import (
+    EVIDENCE_ERROR_MAX_CHARS,
+    EVIDENCE_REPORT_MAX_CHARS,
+    EVIDENCE_TEST_OUTPUT_MAX_CHARS,
+    TaskOutcome,
+    TaskStatus,
+    bound_evidence,
+)
 
 __all__ = [
     "SettlementGitHub",
@@ -143,19 +151,27 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
                 "delete when the issue closes."
             )
         if outcome.get("evidence_error"):
-            error = str(outcome["evidence_error"])[:4000].replace("```", "``\u200b`")
+            error = bound_evidence(
+                str(outcome["evidence_error"]), EVIDENCE_ERROR_MAX_CHARS
+            ).replace("```", "``\u200b`")
             lines.append("- Failure:")
             lines.append("```")
             lines.append(error)
             lines.append("```")
         if outcome.get("evidence_report"):
-            report = str(outcome["evidence_report"])[:12000].replace("```", "``\u200b`")
+            report = bound_evidence(
+                str(outcome["evidence_report"]), EVIDENCE_REPORT_MAX_CHARS
+            ).replace("```", "``\u200b`")
             lines.append("- Builder report:")
             lines.append("```")
             lines.append(report)
             lines.append("```")
         if outcome.get("evidence_test_output"):
-            tail = str(outcome["evidence_test_output"])[-4000:].replace("```", "``\u200b`")
+            tail = bound_evidence(
+                str(outcome["evidence_test_output"]),
+                EVIDENCE_TEST_OUTPUT_MAX_CHARS,
+                tail=True,
+            ).replace("```", "``\u200b`")
             lines.append("- Test gate output (tail):")
             lines.append("```")
             lines.append(tail)
@@ -251,6 +267,10 @@ class SettlementService:
         Reported verified/pending are the journaled effect statuses,
         never assumed from the record's settled flag.
         """
+        # Aggregate validation before settlement trusts the row
+        # (#229): a doctored/mismatched total stalls loud here;
+        # reconcile_all isolates it per-record.
+        validate_outcome_aggregate(record.outcome)
         effects = await self._journal.ensure_effects(record.outcome)
         verified: list[EffectKind] = []
         pending: list[EffectKind] = []
@@ -371,13 +391,19 @@ class SettlementService:
                     "settlement_reconcile", _exc, admission_id=record.admission_id
                 )
                 try:
+                    effects = await self._journal.list_effects(
+                        record.admission_id
+                    )
                     pending = tuple(
                         effect.kind
-                        for effect in await self._journal.list_effects(
-                            record.admission_id
-                        )
+                        for effect in effects
                         if effect.status is not EffectStatus.VERIFIED
                     )
+                    if not effects:
+                        # Settle failed before effects were ensured
+                        # (e.g. aggregate validation, #229): the
+                        # whole desired set is still pending.
+                        pending = tuple(desired_effects(record.outcome))
                 except Exception:
                     _LOG.exception(
                         "settlement effect list failed for %s", record.admission_id

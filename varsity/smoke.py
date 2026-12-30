@@ -12,7 +12,15 @@ died on int(EntityProperty) reading back its own accrual).
 
 200 or 429 is healthy: a 429 is a live endpoint enforcing quota,
 not a broken revision. Anything else fails loud, non-zero, and the
-rollback watch rolls back. Outside admission and task budgets: the
+rollback watch rolls back.
+
+Execution-specific (issue #229): smoke asserts its own Container
+Apps Job execution identity (CONTAINER_APP_JOB_EXECUTION_NAME, the
+same env the task path reads) -- the probe row carries it and the
+read-back must match it, and a run with no execution identity
+fails instead of passing generically. The caller already polls
+the exact execution it started (reconcile_apps/rollback_watch);
+this binds the verdict inside the execution to that identity. Outside admission and task budgets: the
 accrual probe is $0 under its own counter key; the model call is
 deploy overhead, fraction of a cent, not crew work. No issue or PR
 writes, ever.
@@ -60,17 +68,34 @@ async def run_smoke(
 ) -> int:
     """Smoke verdict as an exit code: 0 healthy, 1 loud failure."""
     call = model_call if model_call is not None else _model_call
+    execution = env.get("CONTAINER_APP_JOB_EXECUTION_NAME") or ""
     try:
+        if not execution:
+            raise RuntimeError(
+                "smoke has no CONTAINER_APP_JOB_EXECUTION_NAME; "
+                "refusing a generic pass"
+            )
         # Table write/read probe on the spend table itself: the same
         # client, identity, and table the gate depends on.
         probe_row = f"smoke-{uuid.uuid4().hex}"
         await table_client.create_entity(
-            {"PartitionKey": "smoke", "RowKey": probe_row, "probe": "ok"}
+            {
+                "PartitionKey": "smoke",
+                "RowKey": probe_row,
+                "probe": "ok",
+                "execution": execution,
+            }
         )
         try:
             entity = await table_client.get_entity("smoke", probe_row)
             if str(entity["probe"]) != "ok":
                 raise RuntimeError(f"table probe read back {entity['probe']!r}")
+            if str(entity.get("execution") or "") != execution:
+                raise RuntimeError(
+                    f"smoke probe identity mismatch: execution "
+                    f"{execution!r} read back "
+                    f"{entity.get('execution')!r}"
+                )
         finally:
             await table_client.delete_entity("smoke", probe_row)
 
@@ -97,7 +122,8 @@ async def run_smoke(
             if getattr(exc, "status_code", None) == 429 or (
                 "RateLimit" in type(exc).__name__
             ):
-                _LOG.info("smoke: healthy (throttled)")
+                _LOG.info("smoke: healthy (throttled) execution=%s", execution)
+                print(f"varsity smoke: healthy (throttled) execution={execution}")
                 return 0
             raise
         if not text.strip():
@@ -106,6 +132,6 @@ async def run_smoke(
         _LOG.error("smoke: FAILED: %r", exc)
         print(f"varsity smoke: FAILED: {exc!r}")
         return 1
-    _LOG.info("smoke: healthy (ok)")
-    print("varsity smoke: healthy (ok)")
+    _LOG.info("smoke: healthy (ok) execution=%s", execution)
+    print(f"varsity smoke: healthy (ok) execution={execution}")
     return 0

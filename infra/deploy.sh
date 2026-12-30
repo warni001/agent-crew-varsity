@@ -155,7 +155,7 @@ load_dotenv() {
     case "$_line" in ''|'#'*) continue;; esac
     _key="${_line%%=*}"; _value="${_line#*=}"
     case "$_key" in
-      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|VARSITY_SANDBOXES|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_TASK_CAP_USD|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL|VARSITY_PLANNER_MODEL|VARSITY_BUILDER_MODEL|VARSITY_REVIEWER_MODEL|VARSITY_AUDITOR_MODEL|VARSITY_PLANNER_CAPACITY|VARSITY_BUILDER_CAPACITY|VARSITY_REVIEWER_CAPACITY|VARSITY_AUDITOR_CAPACITY) ;;
+      RESOURCE_GROUP|LOCATION|BASE_NAME|DEPLOY_MODELS|VARSITY_SANDBOXES|RUST_SANDBOX_IMAGE|DEPLOY_SP_NAME|ROTATE_DEPLOY_CREDENTIAL|VARSITY_LOCATION|VARSITY_IMAGE|VARSITY_SANDBOX_IMAGE|VARSITY_ROLE_CAPACITY|VARSITY_JUDGE_CAPACITY|VARSITY_JUDGE_MODEL|VARSITY_DAILY_CAP_GB|VARSITY_GITHUB_APP_ID|VARSITY_GITHUB_INSTALLATION_ID|VARSITY_GITHUB_APP_PEM_FILE|VARSITY_BUDGET_USD|VARSITY_CUTOFF_AT|VARSITY_TASK_CAP_USD|VARSITY_AUTO_MERGE_ARMING|VARSITY_TASK_TRANSPORT|VARSITY_OPERATOR_PRINCIPAL_ID|VARSITY_ROLE_MODEL|VARSITY_PLANNER_MODEL|VARSITY_BUILDER_MODEL|VARSITY_REVIEWER_MODEL|VARSITY_AUDITOR_MODEL|VARSITY_PLANNER_CAPACITY|VARSITY_BUILDER_CAPACITY|VARSITY_REVIEWER_CAPACITY|VARSITY_AUDITOR_CAPACITY) ;;
       *) echo "error: .env key '$_key' not allowlisted (secrets belong in Key Vault, never .env); refusing." >&2; exit 1;;
     esac
     _value="${_value%\"}"; _value="${_value#\"}"
@@ -180,7 +180,7 @@ cd "$(dirname "$0")"
 # A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats set-but-empty as '' and int('')
 # fails the deployment. Unset the empties so defaults apply.
-for _var in VARSITY_SANDBOXES RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_TASK_CAP_USD VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_PLANNER_MODEL VARSITY_BUILDER_MODEL VARSITY_REVIEWER_MODEL VARSITY_AUDITOR_MODEL VARSITY_PLANNER_CAPACITY VARSITY_BUILDER_CAPACITY VARSITY_REVIEWER_CAPACITY VARSITY_AUDITOR_CAPACITY VARSITY_SESSION_PUBLIC_KEY; do
+for _var in VARSITY_SANDBOXES RUST_SANDBOX_IMAGE VARSITY_IMAGE VARSITY_SANDBOX_IMAGE VARSITY_ROLE_CAPACITY VARSITY_JUDGE_CAPACITY VARSITY_JUDGE_MODEL VARSITY_DAILY_CAP_GB VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID VARSITY_BUDGET_USD VARSITY_CUTOFF_AT VARSITY_TASK_CAP_USD VARSITY_AUTO_MERGE_ARMING VARSITY_TASK_TRANSPORT VARSITY_OPERATOR_PRINCIPAL_ID VARSITY_ROLE_MODEL VARSITY_PLANNER_MODEL VARSITY_BUILDER_MODEL VARSITY_REVIEWER_MODEL VARSITY_AUDITOR_MODEL VARSITY_PLANNER_CAPACITY VARSITY_BUILDER_CAPACITY VARSITY_REVIEWER_CAPACITY VARSITY_AUDITOR_CAPACITY VARSITY_SESSION_PUBLIC_KEY; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -200,10 +200,8 @@ for _var in VARSITY_GITHUB_APP_ID VARSITY_GITHUB_INSTALLATION_ID; do
 done
 unset _var _value
 export VARSITY_TASK_TRANSPORT="${VARSITY_TASK_TRANSPORT:-queue}"
-export VARSITY_TRANSPORT="${VARSITY_TRANSPORT:-http}"
 export BASE_NAME
 case "$VARSITY_TASK_TRANSPORT" in job|queue) ;; *) echo "error: VARSITY_TASK_TRANSPORT must be job or queue." >&2; exit 1;; esac
-case "$VARSITY_TRANSPORT" in mailbox|http) ;; *) echo "error: VARSITY_TRANSPORT must be mailbox or http." >&2; exit 1;; esac
 case "${VARSITY_AUTO_MERGE_ARMING:-off}" in on|off) ;; *) echo "error: VARSITY_AUTO_MERGE_ARMING must be on or off." >&2; exit 1;; esac
 # Language sandboxes selected in .env, e.g. VARSITY_SANDBOXES=python,rust
 DEPLOY_PYTHON_SANDBOX=false; DEPLOY_RUST_SANDBOX=false
@@ -225,10 +223,8 @@ echo "Sandboxes: ${VARSITY_SANDBOXES:-python}"
 # manual override and is respected untouched.
 
 # The images are digest pins (<image>@sha256:<64 hex>); the
-# sandbox contract is enforced again by
-# varsity.isolation.validate_sandbox_spec at launch and by the
-# task entrypoint before planning. A commit-SHA tag can never
-# start a sandbox (issue #5). Explicitly exported digest pins
+# task entrypoint enforces the sandbox-image pin before planning.
+# A commit-SHA tag can never roll a sandbox (issue #5). Explicitly exported digest pins
 # are respected as-is; anything unset or tag-form is filled
 # from the latest main images.yml run whose publish jobs
 # succeeded (deploy-job failure must not hide published
@@ -820,22 +816,22 @@ echo "  5. Teardown is manual and enumerated, on the owner's word"
 echo "     only — this script never deletes anything."
 
 # Deploy verification: a Failed deployment that partially landed
-# must not read as Done. When queue/http transports are requested,
+# must not read as Done. When the queue transport is requested,
 # both apps must exist Succeeded and receiver/task env must carry
-# the requested flags; anything else fails loud here.
-if [ "${VARSITY_TASK_TRANSPORT:-}" = "queue" ] || [ "${VARSITY_TRANSPORT:-}" = "http" ]; then
+# the requested flag; anything else fails loud here.
+if [ "${VARSITY_TASK_TRANSPORT:-}" = "queue" ]; then
   for app in "ca-$BASE_NAME-task-app" "ca-$BASE_NAME-sandbox-app"; do
     state="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query properties.provisioningState -o tsv 2>/dev/null || true)"
     [ "$state" = "Succeeded" ] || { echo "error: deploy verification failed: $app provisioningState='$state' (want Succeeded)" >&2; exit 1; }
   done
   for app in "ca-$BASE_NAME-receiver" "ca-$BASE_NAME-task-app"; do
-    flags="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_TASK_TRANSPORT'||name=='VARSITY_TRANSPORT'].value" -o tsv 2>/dev/null || true)"
-    case "$flags" in *queue*http*|*http*queue*) ;; *) echo "error: deploy verification failed: $app transport flags='$flags' (want queue+http)" >&2; exit 1;; esac
+    flags="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_TASK_TRANSPORT'].value" -o tsv 2>/dev/null || true)"
+    case "$flags" in *queue*) ;; *) echo "error: deploy verification failed: $app transport flags='$flags' (want queue)" >&2; exit 1;; esac
     ids="$(az containerapp show -g "$RESOURCE_GROUP" -n "$app" --query "properties.template.containers[0].env[?name=='VARSITY_GITHUB_APP_ID'||name=='VARSITY_GITHUB_INSTALLATION_ID'].value" -o tsv 2>/dev/null || true)"
     case "$ids" in *[!0-9[:space:]]*|'') echo "error: deploy verification failed: $app GitHub App IDs empty/invalid" >&2; exit 1;; esac
     [ "$(printf '%s\n' "$ids" | grep -c '[1-9]')" = 2 ] || { echo "error: deploy verification failed: $app GitHub App IDs not both positive" >&2; exit 1; }
   done
-  echo "Deploy verified: task/sandbox apps Succeeded, queue+http flags live."
+  echo "Deploy verified: task/sandbox apps Succeeded, queue flag live."
 fi
 
 if [ "$DEPLOY_FAILED" = true ]; then

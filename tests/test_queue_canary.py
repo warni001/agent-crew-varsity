@@ -48,7 +48,7 @@ from varsity.github import Comment, Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, Role, TaskOutcome, TaskStatus
 from varsity.pipeline import Pipeline, PipelineConfig, RemoteSandboxSession, SuiteResult
 from varsity.prices import PriceTable
-from varsity.sandbox import RemoteSandboxBackend, SandboxLaunch
+from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_rpc import (
     ExistsResult,
     FileEntryModel,
@@ -447,15 +447,14 @@ async def test_entrypoint_selects_scripted_only_canonical_http(
     monkeypatch.setattr(pipeline_module, "run_task", fake_run_task)
     monkeypatch.setattr(
         entrypoints, "_factories",
-        lambda env, services, executions, config: (object(), object()),
+        lambda env, services, config: (object(), object()),
     )
     env = {
         "FOUNDRY_ENDPOINT": "https://acct.openai.azure.com",
-        "VARSITY_TRANSPORT": "http",
         "VARSITY_AUTO_MERGE_ARMING": "on",  # must be forced off
     }
     services = _fake_services(_record(QUEUE_CANARY_GENERATION))
-    runner = entrypoints._build_pipeline_runner(env, services, [])
+    runner = entrypoints._build_pipeline_runner(env, services)
     assert await runner(_record(QUEUE_CANARY_GENERATION)) == "ran"
     pipeline = captured[-1]
     assert pipeline.config.queue_canary is True
@@ -472,12 +471,6 @@ async def test_entrypoint_selects_scripted_only_canonical_http(
     assert pipeline.config.queue_canary is False
     assert pipeline.config.auto_merge_arming is True
     assert not isinstance(pipeline.agents.planner.model, FunctionModel)
-
-    # Canonical on mailbox raises instead of running rollback/real.
-    mailbox_env = {**env, "VARSITY_TRANSPORT": "mailbox"}
-    runner = entrypoints._build_pipeline_runner(mailbox_env, services, [])
-    with pytest.raises(entrypoints.ConfigurationError, match="VARSITY_TRANSPORT=http"):
-        await runner(_record(QUEUE_CANARY_GENERATION))
 
 
 @pytest.mark.parametrize("path", ["queue", "job"])
@@ -508,16 +501,14 @@ async def test_both_task_paths_use_scripted_runner(
     monkeypatch.setattr(entrypoints, "run_admission", fake_run_admission)
     monkeypatch.setattr(
         entrypoints, "_factories",
-        lambda env, svc, executions, config: (object(), object()),
+        lambda env, svc, config: (object(), object()),
     )
     services.close = lambda: _noop()
     env = {
         "FOUNDRY_ENDPOINT": "https://acct.openai.azure.com",
-        "VARSITY_TRANSPORT": "http",
         "VARSITY_ADMISSION_QUEUE_URL": "https://q.example/varsity-admissions",
         "VARSITY_ADMISSION_ID": record.admission_id,
         "VARSITY_START_ATTEMPT": "attempt-1",
-        "VARSITY_SANDBOX_JOB_NAME": "ca-varsity-sandbox",
     }
     if path == "queue":
         disposition = await entrypoints._run_queued_admission(
@@ -664,13 +655,12 @@ async def test_sandbox_session_closed_marker_only_on_clean_close(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     backend = RemoteSandboxBackend(FakeTransport(), execution_id="exec-1")
-    launch = SandboxLaunch(backend=backend, spec=None, execution_id="exec-1")
 
     async def close_ok() -> None:
         return None
 
     session = RemoteSandboxSession(
-        launch, None, None, close_ok, admission_id="adm-canary"
+        backend, close_ok, admission_id="adm-canary"
     )
     with caplog.at_level(logging.INFO):
         await session.close()
@@ -683,7 +673,7 @@ async def test_sandbox_session_closed_marker_only_on_clean_close(
 
     caplog.clear()
     session = RemoteSandboxSession(
-        launch, None, None, close_bad, admission_id="adm-canary"
+        backend, close_bad, admission_id="adm-canary"
     )
     with caplog.at_level(logging.INFO):
         await session.close()
@@ -764,10 +754,9 @@ if "containerapp" in args and "show" in args:
     if "scale" in joined:
         print('{"minReplicas":0,"maxReplicas":1}')
     else:
-        transport = os.environ.get("FAKE_TRANSPORT", "http")
+        transport = os.environ.get("FAKE_TRANSPORT", "queue")
         print(json.dumps([
-            {"name":"VARSITY_TASK_TRANSPORT","value":"queue"},
-            {"name":"VARSITY_TRANSPORT","value":transport},
+            {"name":"VARSITY_TASK_TRANSPORT","value":transport},
             {"name":"VARSITY_CUTOFF_AT","value":"2999-01-01T00:00:00Z"},
         ]))
     sys.exit(0)
@@ -847,10 +836,10 @@ def test_queue_canary_script_fails_by_stage_and_cleans_up(
     assert "cleanup verified" in result.stdout
 
 
-def test_queue_canary_script_preflight_refuses_mailbox(
+def test_queue_canary_script_preflight_refuses_wrong_transport(
     tmp_path: Path,
 ) -> None:
-    result = _run_queue_canary_script(tmp_path, FAKE_TRANSPORT="mailbox")
+    result = _run_queue_canary_script(tmp_path, FAKE_TRANSPORT="job")
     assert result.returncode == 1
     assert "FAILED stage=preflight" in result.stderr
     assert not (tmp_path / "state" / "issue.json").exists()
@@ -866,7 +855,7 @@ async def test_stale_attempt_message_runs_nothing(
     services = _fake_services(record)
     services.close = lambda: _noop()
     monkeypatch.setattr(entrypoints, "_build_services", lambda env: services)
-    env = {"VARSITY_SANDBOX_JOB_NAME": "ca-varsity-sandbox"}
+    env: dict[str, str] = {}
     disposition = await entrypoints._run_queued_admission(
         env, record.admission_id, record.generation, "attempt-stale",
         "msg-1", lambda claim: None,

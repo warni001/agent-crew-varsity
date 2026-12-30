@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import time
 from pathlib import Path
@@ -32,16 +33,7 @@ def test_repo_config_routes_to_named_sandbox_app() -> None:
         route_sandbox_app(current, "other.example")
 
 
-class FakeCheckout:
-    def __init__(self, archive: bytes) -> None:
-        self.archive = archive
-    def get(self, url: str, *, max_bytes: int | None = None) -> bytes:
-        return self.archive
-    def put(self, url: str, data: bytes) -> None:
-        raise AssertionError
-
-
-def _setup(tmp_path: Path) -> tuple[TestClient, str, Path]:
+def _setup(tmp_path: Path) -> tuple[TestClient, str, Path, bytes]:
     checkout = tmp_path / "checkout"; checkout.mkdir()
     (checkout / "a.txt").write_text("hi")
     (checkout / ".env.example").write_text("KEY=placeholder\n")
@@ -49,31 +41,33 @@ def _setup(tmp_path: Path) -> tuple[TestClient, str, Path]:
     private, public = generate_signing_keypair()
     root = tmp_path / "workspace"; root.mkdir()
     (root / "stale.txt").write_text("old")
-    app = create_sandbox_app(public_key_pem=public, root=root, checkout_http=FakeCheckout(archive))
-    return TestClient(app), private, root
+    app = create_sandbox_app(public_key_pem=public, root=root)
+    return TestClient(app), private, root, archive
 
 
-def _create(private: str, session: str = "s1", token: str = "tok") -> dict[str, object]:
+def _create(private: str, archive: bytes, session: str = "s1", token: str = "tok") -> dict[str, object]:
     body = sign_session(private, SessionCreate(
-        admission_id="adm1", session_id=session, checkout_url="https://x/checkout",
+        admission_id="adm1", session_id=session,
+        checkout_archive_b64=base64.b64encode(archive).decode(),
+        checkout_sha256=hashlib.sha256(archive).hexdigest(),
         token_hash=hashlib.sha256(token.encode()).hexdigest(),
         expires_at=time.time() + 300, signature_b64=""))
     return body.model_dump()
 
 
 def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     assert client.get("/healthz").json()["status"] == "ok"
     tools = client.get("/tools").json()
     assert "run" in tools["rpc_ops"] and "export_tree" in tools["rpc_ops"]
     assert "python3" in tools["shell_binaries"] or "python" in tools["shell_binaries"]
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     assert not (root / "stale.txt").exists()
     assert (root / "a.txt").read_text() == "hi"
     # Stray-env cleanup must not delete the tracked template (#75).
     assert (root / ".env.example").read_text() == "KEY=placeholder\n"
     # busy
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 409
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 409
     headers = {"Authorization": "Bearer tok"}
     ping = client.post("/sessions/s1/rpc", content=PingRequest(id="p1").model_dump_json(), headers=headers)
     assert ping.status_code == 200 and ping.json()["result"]["op"] == "ping"
@@ -92,20 +86,29 @@ def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
 
 
 def test_forged_session_refused(tmp_path: Path) -> None:
-    client, private, _ = _setup(tmp_path)
-    body = _create(private); body["admission_id"] = "evil"
+    client, private, _, archive = _setup(tmp_path)
+    body = _create(private, archive); body["admission_id"] = "evil"
     assert client.post("/sessions", json=body).status_code == 401
+
+
+def test_checkout_archive_hash_mismatch_refused(tmp_path: Path) -> None:
+    # Archive swapped under a valid signature: signed hash no
+    # longer matches the inline bytes, session setup refuses.
+    client, private, root, archive = _setup(tmp_path)
+    body = _create(private, archive)
+    body["checkout_archive_b64"] = base64.b64encode(b"not the archive").decode()
+    assert client.post("/sessions", json=body).status_code == 503
+    assert list(root.iterdir()) == []
 
 
 async def test_http_transport_round_trip(tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"; checkout.mkdir(); (checkout / "a.txt").write_text("hi")
     private, public = generate_signing_keypair()
     root = tmp_path / "workspace"; root.mkdir()
-    app = create_sandbox_app(public_key_pem=public, root=root,
-                             checkout_http=FakeCheckout(make_checkout_archive(checkout)))
+    app = create_sandbox_app(public_key_pem=public, root=root)
     transport_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sandbox")
     transport = await create_http_session(base_url="http://sandbox", admission_id="adm",
-                                          checkout_url="https://x/c", private_key_pem=private,
+                                          checkout_archive=make_checkout_archive(checkout), private_key_pem=private,
                                           client=transport_client)
     resp = await transport.call(WriteBytesRequest(id="w1", path="/workspace/b.txt", data_b64="aGk="), timeout=10)
     assert resp.error is None
@@ -115,9 +118,9 @@ async def test_http_transport_round_trip(tmp_path: Path) -> None:
 
 
 def test_close_kills_shell_no_cross_session_contamination(tmp_path: Path) -> None:
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     shell = client.post(
         "/sessions/s1/shell",
         content=RunRequest(id="r1", command="sleep 1; printf late > late.txt", shell=True).model_dump_json(),
@@ -126,15 +129,15 @@ def test_close_kills_shell_no_cross_session_contamination(tmp_path: Path) -> Non
     assert shell.status_code == 202
     time.sleep(0.2)
     assert client.delete("/sessions/s1", headers=headers).status_code == 200
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
     time.sleep(1.2)
     assert not (root / "late.txt").exists()
 
 
 def test_shell_poll_evicts_result(tmp_path: Path) -> None:
-    client, private, _ = _setup(tmp_path)
+    client, private, _, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     client.post("/sessions/s1/shell", content=RunRequest(id="r1", command="true", shell=True).model_dump_json(), headers=headers)
     for _ in range(50):
         poll = client.get("/sessions/s1/shell/r1", headers=headers)
@@ -167,9 +170,9 @@ def test_close_waits_for_delayed_shell_handler(tmp_path: Path, monkeypatch: pyte
         return original(self, request)
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     shell = client.post(
         "/sessions/s1/shell",
         content=RunRequest(id="r1", command="printf late > late.txt", shell=True).model_dump_json(),
@@ -178,7 +181,7 @@ def test_close_waits_for_delayed_shell_handler(tmp_path: Path, monkeypatch: pyte
     assert shell.status_code == 202
     assert client.delete("/sessions/s1", headers=headers).status_code == 200
     monkeypatch.undo()
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
     time.sleep(0.6)
     assert not (root / "late.txt").exists()
     assert sandbox_http.CLOSE_TIMEOUT_SECONDS > 0
@@ -196,9 +199,9 @@ def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     assert client.post(
         "/sessions/s1/shell",
         content=RunRequest(id="r1", command="printf late > late.txt", shell=True).model_dump_json(),
@@ -206,11 +209,11 @@ def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypa
     ).status_code == 202
     # Thread still alive past the close bound: no release, still busy.
     assert client.delete("/sessions/s1", headers=headers).status_code == 503
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 409
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 409
     time.sleep(1.1)
     monkeypatch.undo()
     assert client.delete("/sessions/s1", headers=headers).status_code == 200
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
     assert not (root / "late.txt").exists()
 
 
@@ -221,15 +224,15 @@ def test_expired_session_released_on_next_create(
     # forever; the next create terminates/wipes/releases it.
     import varsity.sandbox_http as sandbox_http
 
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     (root / "residue.txt").write_text("abandoned")
     monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
     # RPC/keepalive refuse the expired session...
     assert client.post("/sessions/s1/keepalive", headers=headers).status_code == 410
     # ...but create cleans it up and succeeds on a fresh workspace.
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
     assert not (root / "residue.txt").exists()
     assert (root / "a.txt").read_text() == "hi"
 
@@ -240,14 +243,14 @@ def test_expired_session_delete_close_allowed(
     # Issue #79: DELETE on an expired session is cleanup, not RPC.
     import varsity.sandbox_http as sandbox_http
 
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
     assert client.delete("/sessions/s1", headers=headers).status_code == 200
     assert list(root.iterdir()) == []
     monkeypatch.undo()
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
 
 
 def test_expired_cleanup_failure_refuses_reuse(
@@ -265,9 +268,9 @@ def test_expired_cleanup_failure_refuses_reuse(
         time.sleep(1.0)
         return original(self, request)
 
-    client, private, root = _setup(tmp_path)
+    client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
-    assert client.post("/sessions", json=_create(private)).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
     assert client.post(
@@ -276,11 +279,11 @@ def test_expired_cleanup_failure_refuses_reuse(
         headers=headers,
     ).status_code == 202
     monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 503
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 503
     time.sleep(1.1)
     monkeypatch.undo()
     monkeypatch.setattr(sandbox_http, "SESSION_TTL_SECONDS", -1)
-    assert client.post("/sessions", json=_create(private, "s2")).status_code == 201
+    assert client.post("/sessions", json=_create(private, archive, "s2")).status_code == 201
     assert not (root / "late.txt").exists()
 
 

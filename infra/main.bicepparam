@@ -79,10 +79,9 @@ param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
-param sandboxTransport = readEnvironmentVariable('VARSITY_TRANSPORT', 'http')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
 
 // Operator assistant SP object ID (not a secret; script-copied live
 // from az ad sp show). Grants Cognitive Services User on Foundry
 // only for operator reviews; env overrides the default.
-param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', 'a37a7577-76c3-4ed1-a0e7-5f41bbd695bc')
+param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', 'b854fdf7-958e-47ee-84a3-a125667e1884')

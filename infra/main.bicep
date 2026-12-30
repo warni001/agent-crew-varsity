@@ -24,12 +24,6 @@
 //     operator-configurable via budgetUsd/cutoffAt; $190 stop
 //     default, cutoff deploy config unset = unenforced —
 //     enforced in code, counters durable here).
-//   Separate mailbox storage account (LRS) with one private blob
-//     container for the sandbox RPC mailbox. Separate from the
-//     spend account, as in agent-crew: user-delegation SAS
-//     minting needs account-scope blob rights, and that grant
-//     must not reach the spend counters. This template creates
-//     the account and container — no manual step in deploy.sh.
 //   Key Vault (RBAC, purge protection) for the GitHub App
 //     private key (PEM) and the webhook secret. No secret values
 //     in this template; deploy.sh stores them. Receiver and task
@@ -96,8 +90,6 @@ param autoMergeArming string = 'off'
 
 @description('Task transport: job (rollback) or queue (scale-to-zero task app). Owner approved queue design Dec 15; default job until deploy flips it.')
 param taskTransport string = 'job'
-@description('Sandbox transport: mailbox (rollback) or http (FastAPI sandbox app).')
-param sandboxTransport string = 'mailbox'
 @description('Ed25519 public key PEM for sandbox session-create verification. Not a secret; deploy.sh derives/stores pair.')
 param sessionPublicKey string = ''
 
@@ -171,20 +163,15 @@ var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'
 var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
-var mailboxStorageAccountName = 'st${replace(baseName, '-', '')}mb${take(suffix, 8)}'
-var mailboxContainerName = 'sandbox-mailbox'
 var githubAppPemSecretName = 'github-app-private-key'
 var webhookSecretName = 'github-webhook-secret'
 var sessionSigningSecretName = 'session-signing-key'
 
 // Built-in role definition IDs.
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
-var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908' // Cognitive Services User
 var queueSenderRoleId = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' // Storage Queue Data Message Sender
-var queueProcessorRoleId = '8a0f0c08-91a1-4084-bc3d-661d67233fed' // Storage Queue Data Message Processor
-var queueReaderRoleId = '19e7f393-937e-4f77-808e-94535e297925' // Storage Queue Data Reader (KEDA scaler)
 // Storage Queue Data Contributor: messages read/write/delete/process.
 // The write dataAction is what update_message (visibility renewal)
 // requires (issue #76); Processor+Reader lacked it, so renewal died
@@ -311,43 +298,6 @@ resource admissionQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@
   name: '${storage.name}/default/${admissionQueueName}'
 }
 
-// --- Storage: sandbox mailbox --------------------------------------
-
-// Separate account from the spend counters, following the proven
-// agent-crew pattern. Reason is scope, not tidiness: minting
-// user-delegation SAS for the sandbox worker requires blob data
-// rights at account scope (the delegation-key operation lives on
-// the account, above any container), so a container-scoped grant
-// alone cannot mint. Account scope on the spend account would
-// hand the task identity blob rights over the money path's
-// account; account scope here reaches only this mailbox. The
-// account holds nothing else — no ledger, no secrets. Shared-key
-// access off: the task identity reaches it via Entra ID and the
-// sandbox worker only ever sees single-blob, direction-scoped,
-// short-TTL SAS URLs minted by the task (slice D). Declared
-// here so the owner's deploy.sh run creates it; no manual step.
-resource mailboxStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: mailboxStorageAccountName
-  location: location
-  kind: 'StorageV2'
-  sku: {
-    name: 'Standard_LRS'
-  }
-  properties: {
-    accessTier: 'Hot'
-    allowBlobPublicAccess: false
-    allowSharedKeyAccess: false
-    minimumTlsVersion: 'TLS1_2'
-    supportsHttpsTrafficOnly: true
-  }
-}
-
-resource mailboxContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  name: '${mailboxStorage.name}/default/${mailboxContainerName}'
-  properties: {
-    publicAccess: 'None'
-  }
-}
 
 // --- Foundry + models ----------------------------------------------
 
@@ -474,10 +424,6 @@ var sharedEnvBase = [
     value: taskJobName
   }
   {
-    name: 'VARSITY_SANDBOX_JOB_NAME'
-    value: sandboxJobName
-  }
-  {
     name: 'VARSITY_AZURE_SUBSCRIPTION_ID'
     value: subscription().subscriptionId
   }
@@ -527,10 +473,6 @@ var sharedEnvBase = [
   {
     name: 'VARSITY_ADMISSION_QUEUE_URL'
     value: '${storage.properties.primaryEndpoints.queue}${admissionQueueName}'
-  }
-  {
-    name: 'VARSITY_TRANSPORT'
-    value: sandboxTransport
   }
   {
     name: 'VARSITY_REPO_CONFIGS'
@@ -719,20 +661,8 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'githubapppem'
             }
             {
-              // Sandbox mailbox location (not secret), task only:
-              // BlobMailbox.create runs as the task identity. The
-              // receiver must never touch the mailbox, so these
-              // names are not in sharedEnv.
-              name: 'VARSITY_MAILBOX_BLOB_URL'
-              value: mailboxStorage.properties.primaryEndpoints.blob
-            }
-            {
-              name: 'VARSITY_MAILBOX_CONTAINER'
-              value: mailboxContainerName
-            }
-            {
-              // Digest-pinned sandbox image the task starts per
-              // execution; same value as the sandbox job template.
+              // Digest-pinned sandbox image: deployment
+              // pending-record the images workflow rolls from.
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
             }
@@ -829,14 +759,8 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'githubapppem'
             }
             {
-              name: 'VARSITY_MAILBOX_BLOB_URL'
-              value: mailboxStorage.properties.primaryEndpoints.blob
-            }
-            {
-              name: 'VARSITY_MAILBOX_CONTAINER'
-              value: mailboxContainerName
-            }
-            {
+              // Digest-pinned sandbox image: deployment
+              // pending-record the images workflow rolls from.
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
             }
@@ -928,14 +852,8 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
               secretRef: 'githubapppem'
             }
             {
-              name: 'VARSITY_MAILBOX_BLOB_URL'
-              value: mailboxStorage.properties.primaryEndpoints.blob
-            }
-            {
-              name: 'VARSITY_MAILBOX_CONTAINER'
-              value: mailboxContainerName
-            }
-            {
+              // Digest-pinned sandbox image: deployment
+              // pending-record the images workflow rolls from.
               name: 'VARSITY_SANDBOX_IMAGE'
               value: sandboxImage
             }
@@ -986,12 +904,10 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
           name: 'sandbox'
           image: sandboxImage
           // Template default must not do work if started by
-          // hand. Wave-2 pipeline code starts executions with an
-          // explicit per-execution command override, validated
-          // by varsity.isolation.validate_sandbox_spec (digest-
-          // pinned image, allowlisted env, no identity/secrets).
-          // No identity, secrets, or env are declared here and
-          // none may be added (spike #3).
+          // hand. Nothing starts this job since issue #206; its
+          // image is the deployment pending-record the reconciler
+          // rolls the sandbox app from. No identity, secrets, or
+          // env are declared here and none may be added (spike #3).
           command: [
             'false'
           ]
@@ -1058,8 +974,6 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
           env: concat(sharedEnv, [
             { name: 'VARSITY_GITHUB_APP_PRIVATE_KEY', secretRef: 'githubapppem' }
             { name: 'VARSITY_SESSION_SIGNING_KEY', secretRef: 'sessionsigning' }
-            { name: 'VARSITY_MAILBOX_BLOB_URL', value: mailboxStorage.properties.primaryEndpoints.blob }
-            { name: 'VARSITY_MAILBOX_CONTAINER', value: mailboxContainerName }
             { name: 'VARSITY_SANDBOX_IMAGE', value: sandboxImage }
             { name: 'VARSITY_SANDBOX_APP_URL', value: 'https://${sandboxAppName}.internal.${containerEnv.properties.defaultDomain}' }
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
@@ -1121,7 +1035,6 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
           // (measured Dec 16); ACA ties 2 GiB per vCPU.
           resources: { cpu: json('2'), memory: '4Gi' }
           env: [
-            { name: 'VARSITY_SANDBOX_MODE', value: 'app' }
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
@@ -1172,7 +1085,6 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
           // want more -- OWNER NUMBER before first Rust repo.
           resources: { cpu: json('2'), memory: '4Gi' }
           env: [
-            { name: 'VARSITY_SANDBOX_MODE', value: 'app' }
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/home/varsity/.cargo/bin:/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
@@ -1281,11 +1193,9 @@ resource receiverTaskJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-
   }
 }
 
-// Task job: GitHub App PEM secret, spend table, sandbox mailbox,
-// models, starting the sandbox job, and starting itself
-// (next-task handoff). Deliberately no webhook secret. The
-// receiver gets no mailbox grant: BlobMailbox.create runs as the
-// task identity only, and admission never touches the mailbox.
+// Task job: GitHub App PEM secret, spend table, models, and
+// starting itself (next-task handoff). Deliberately no webhook
+// secret.
 resource taskGithubAppPemAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(githubAppPemSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
   scope: githubAppPemSecret
@@ -1301,22 +1211,6 @@ resource taskSpendTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-0
   scope: spendTable
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
-    principalId: taskIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// Account scope, not container scope: user-delegation SAS
-// minting (get_user_delegation_key in slice D) is an account-
-// level operation, so a container-scoped grant cannot mint.
-// Narrow in effect because this account contains only the
-// mailbox container — no spend table, nothing else to reach.
-// Same shape agent-crew proved live.
-resource taskMailboxAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(mailboxStorage.id, taskIdentity.id, storageBlobDataContributorRoleId)
-  scope: mailboxStorage
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: taskIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -1381,33 +1275,6 @@ resource taskQueueContributorAccess 'Microsoft.Authorization/roleAssignments@202
     principalType: 'ServicePrincipal'
   }
 }
-resource taskQueueSenderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(admissionQueue.id, taskIdentity.id, queueSenderRoleId)
-  scope: admissionQueue
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueSenderRoleId)
-    principalId: taskIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-resource taskQueueProcessorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(admissionQueue.id, taskIdentity.id, queueProcessorRoleId)
-  scope: admissionQueue
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueProcessorRoleId)
-    principalId: taskIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-resource taskQueueReaderAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(admissionQueue.id, taskIdentity.id, queueReaderRoleId)
-  scope: admissionQueue
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueReaderRoleId)
-    principalId: taskIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
 resource taskSessionSigningAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(sessionSigningSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
   scope: sessionSigningSecret
@@ -1440,9 +1307,6 @@ output smokeJobName string = smokeJob.name
 output storageAccountName string = storage.name
 output spendTableName string = spendTableName
 output spendTableUrl string = spendTableUrl
-output mailboxStorageAccountName string = mailboxStorage.name
-output mailboxContainerName string = mailboxContainerName
-output mailboxBlobUrl string = mailboxStorage.properties.primaryEndpoints.blob
 output foundryAccountName string = foundry.name
 output foundryEndpoint string = foundry.properties.endpoint
 output foundryProjectEndpoint string = foundryProjectEndpoint

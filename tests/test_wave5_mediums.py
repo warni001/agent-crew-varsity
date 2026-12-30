@@ -1,4 +1,4 @@
-"""Issue #12 mediums: failure records, sandbox stop, bounded scans."""
+"""Issue #12 mediums: failure records, sandbox close, bounded scans."""
 
 import json
 import logging
@@ -9,7 +9,6 @@ import pytest
 from varsity.control import AzureTableControlStore, RowOperation
 from varsity.failures import log_failure, redact
 from varsity.pipeline import RemoteSandboxSession
-from varsity.sandbox import BlobMailbox, SandboxLaunch
 
 _SENTINEL = "SENTINEL-SECRET-DO-NOT-LOG"
 
@@ -60,47 +59,31 @@ def test_log_failure_is_one_redacted_json_record(
     assert record["admission_id"] == "adm-1"
 
 
-class _FakeMailbox:
-    def __init__(self) -> None:
-        self.deleted = 0
-
-    async def delete(self) -> None:
-        self.deleted += 1
+def _session(close: Any) -> RemoteSandboxSession:
+    return RemoteSandboxSession(cast(Any, None), close, admission_id="adm-1")
 
 
-def _session(
-    stopper: Any, mailbox: _FakeMailbox
-) -> RemoteSandboxSession:
-    launch = SandboxLaunch(
-        backend=cast(Any, None), spec=cast(Any, None), execution_id="exec-1"
-    )
-    return RemoteSandboxSession(
-        launch, cast(BlobMailbox, mailbox), stopper
-    )
-
-
-async def test_sandbox_close_stops_execution_then_deletes() -> None:
+async def test_sandbox_close_calls_transport_close_once() -> None:
     events: list[str] = []
-    mailbox = _FakeMailbox()
 
-    async def stopper(execution_id: str) -> None:
-        events.append(f"stop:{execution_id}")
+    async def close() -> None:
+        events.append("close")
 
-    session = _session(stopper, mailbox)
+    session = _session(close)
     await session.close()
     await session.close()  # idempotent
-    assert events == ["stop:exec-1"]
-    assert mailbox.deleted == 1
+    assert events == ["close"]
 
 
-async def test_sandbox_close_stop_failure_still_deletes() -> None:
-    mailbox = _FakeMailbox()
+async def test_sandbox_close_failure_logged_not_raised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def close() -> None:
+        raise RuntimeError(f"delete failed token={_SENTINEL}")
 
-    async def stopper(execution_id: str) -> None:
-        raise RuntimeError(f"arm down token={_SENTINEL}")
-
-    await _session(stopper, mailbox).close()
-    assert mailbox.deleted == 1
+    with caplog.at_level(logging.WARNING):
+        await _session(close).close()
+    assert _SENTINEL not in caplog.text
 
 
 class _RecordingTable:

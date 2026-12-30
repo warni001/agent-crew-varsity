@@ -592,11 +592,13 @@ def test_ensure_session_signing_generates_and_never_prints_private(
 
 
 def test_queue_reader_role_guid_and_deploy_verification() -> None:
-    # Live-verified Dec 15 2026 via az role definition list +
-    # Microsoft Learn built-in roles: ...4f77..., not ...4f78...
+    # Dec 29 2026 trim: task identity keeps only Queue Data
+    # Contributor, which covers read/process/send; the narrower
+    # Sender/Processor/Reader grants were redundant overlap.
     bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
-    assert "19e7f393-937e-4f77-808e-94535e297925" in bicep
-    assert "19e7f393-937e-4f78-808e-94535e297925" not in bicep
+    assert "974c5e8b-45b9-4653-ba55-5f855dd0fb88" in bicep
+    assert "19e7f393-937e-4f77-808e-94535e297925" not in bicep
+    assert "8a0f0c08-91a1-4084-bc3d-661d67233fed" not in bicep
     deploy = (_DEPLOY_SH.parent / "deploy.sh").read_text()
     assert "deploy verification failed" in deploy
     assert "Deploy verified" in deploy
@@ -620,7 +622,7 @@ def test_github_app_id_defaults_not_wiped_by_unexported_env() -> None:
 def test_dotenv_example_and_loader_audit() -> None:
     root = _DEPLOY_SH.parent.parent
     example = (root / ".env.example").read_text()
-    for key in ("VARSITY_TASK_TRANSPORT=queue", "VARSITY_TRANSPORT=http",
+    for key in ("VARSITY_TASK_TRANSPORT=queue",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
                 "VARSITY_ROLE_MODEL=gpt-6-luna",
                 "VARSITY_ROLE_CAPACITY=2000"):
@@ -631,7 +633,6 @@ def test_dotenv_example_and_loader_audit() -> None:
     assert "load_dotenv" in deploy and "not allowlisted" in deploy
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
     assert "'VARSITY_TASK_TRANSPORT', 'queue'" in param
-    assert "'VARSITY_TRANSPORT', 'http'" in param
 
 
 def test_deploy_resolves_registry_identity() -> None:
@@ -673,9 +674,9 @@ def test_operator_foundry_review_grant() -> None:
     assert "scope: foundry" in bicep
     assert "principalId: operatorPrincipalId" in bicep
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
-    assert "VARSITY_OPERATOR_PRINCIPAL_ID', 'a37a7577-76c3-4ed1-a0e7-5f41bbd695bc'" in param
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID', 'b854fdf7-958e-47ee-84a3-a125667e1884'" in param
     root = _DEPLOY_SH.parent.parent
-    assert "VARSITY_OPERATOR_PRINCIPAL_ID=a37a7577-76c3-4ed1-a0e7-5f41bbd695bc" in (root / ".env.example").read_text()
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID=b854fdf7-958e-47ee-84a3-a125667e1884" in (root / ".env.example").read_text()
     assert "VARSITY_OPERATOR_PRINCIPAL_ID" in _DEPLOY_SH.read_text()
 
 

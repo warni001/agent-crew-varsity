@@ -58,13 +58,7 @@ from varsity.models import (
     TaskStatus,
     Verdict,
 )
-from varsity.sandbox import (
-    BlobMailbox,
-    BlobServiceLike,
-    RemoteSandboxBackend,
-    SandboxLaunch,
-    launch_sandbox,
-)
+from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_worker import (
     FINGERPRINT_SCRIPT,
     extract_tree_archive,
@@ -606,33 +600,28 @@ class SandboxSession(Protocol):
 
 
 class RemoteSandboxSession:
-    """One sandbox execution + its mailbox; cleanup is explicit.
+    """One HTTP sandbox session; cleanup is explicit.
 
-    close() stops the execution first (issue #12: deleting blobs
-    alone orphaned the worker until replicaTimeout), then deletes
-    the mailbox. Idempotent; a stop failure is logged redacted and
-    never blocks mailbox deletion or masks the caller's outcome --
-    task-end cleanup in admission._cleanup remains the backstop.
+    close() deletes the session via the transport; a failed DELETE
+    is logged redacted and never masks the caller's outcome -- the
+    unreleased sandbox session expires and is cleaned up on next
+    create (issue #79). Idempotent.
     """
 
     def __init__(
         self,
-        launch: SandboxLaunch,
-        mailbox: BlobMailbox | None,
-        stopper: Callable[[str], Awaitable[None]] | None = None,
+        backend: RemoteSandboxBackend,
         transport_close: Callable[[], Awaitable[None]] | None = None,
         admission_id: str = "",
     ) -> None:
-        self._launch = launch
-        self._mailbox = mailbox
-        self._stopper = stopper
+        self._backend = backend
         self._transport_close = transport_close
         self._admission_id = admission_id
         self._closed = False
 
     @property
     def backend(self) -> RemoteSandboxBackend:
-        return self._launch.backend
+        return self._backend
 
     async def export_tree(self) -> bytes:
         return await self.backend.export_tree()
@@ -667,37 +656,26 @@ class RemoteSandboxSession:
             return
         self._closed = True
         closed_clean = True
-        if self._stopper is not None:
-            try:
-                await self._stopper(self._launch.execution_id)
-            except Exception as exc:
-                closed_clean = False
-                log_failure("sandbox_stop", exc)
         if self._transport_close is not None:
             try:
                 await self._transport_close()
             except Exception as exc:
                 closed_clean = False
-                # Transport close now raises on a failed session
-                # DELETE (issue #85); log it loud like a stopper
-                # failure, but never mask the caller's outcome or
-                # skip mailbox deletion. The unreleased sandbox
-                # session expires and is cleaned up on next create
-                # (issue #79).
+                # Transport close raises on a failed session DELETE
+                # (issue #85); log it loud, never mask the caller's
+                # outcome.
                 log_failure("sandbox_transport_close", exc)
-        if self._mailbox is not None:
-            await self._mailbox.delete()
         if closed_clean:
             # Queue-canary proof marker (also useful on real runs):
-            # emitted only when stop/transport close actually
-            # succeeded -- a failed session DELETE must not read
-            # as a closed sandbox.
+            # emitted only when transport close actually succeeded
+            # -- a failed session DELETE must not read as a closed
+            # sandbox.
             _LOG.info(
                 "%s",
                 format_marker(
                     "sandbox_session_closed",
-                    admission=self._admission_id or self._launch.execution_id,
-                    execution=self._launch.execution_id,
+                    admission=self._admission_id,
+                    execution=self._admission_id,
                     # Builder + test-gate sessions share the
                     # admission/execution ids over http; the
                     # session token keeps their marker lines
@@ -731,60 +709,31 @@ def make_local_workspace_factory(
 
 def make_remote_sandbox_factory(
     *,
-    blob_service: BlobServiceLike,
-    container: str,
-    image: str,
-    env_source: Mapping[str, str],
-    starter: Callable[..., Awaitable[str]],
-    stopper: Callable[[str], Awaitable[None]] | None = None,
-    status_checker: Callable[[str], Awaitable[str]] | None = None,
-    transport: str = "mailbox",
     sandbox_app_url: str = "",
     sandbox_app: str = "ca-varsity-sandbox-app",
     session_signing_key: str = "",
 ) -> SandboxFactory:
-    """Production sandbox sessions; ARM starter is entrypoint-owned.
+    """Production sandbox sessions over HTTP, the only transport.
 
-    transport=http: FastAPI sandbox app, signed session, HTTP RPC;
-    mailbox only carries checkout archive SAS. Default mailbox
-    (job) is reversible rollback.
+    Signed session-create carries the checkout archive inline
+    (issue #206); no blob storage is involved.
     """
 
     async def factory(checkout: Path, admission: Admission) -> SandboxSession:
+        from varsity.sandbox_http import create_http_session, route_sandbox_app
+
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
-        mailbox = await BlobMailbox.create(blob_service, container, archive)
-        if transport == "http":
-            from varsity.sandbox_http import create_http_session, route_sandbox_app
-            try:
-                http_transport = await create_http_session(
-                    base_url=route_sandbox_app(sandbox_app_url, sandbox_app),
-                    admission_id=admission.admission_id,
-                    checkout_url=mailbox.urls.checkout,
-                    private_key_pem=session_signing_key)
-            except Exception:
-                await mailbox.delete()
-                raise
-            backend = RemoteSandboxBackend(http_transport, execution_id=admission.admission_id)
-            launch = SandboxLaunch(backend=backend, spec=None, execution_id=admission.admission_id)
-            return RemoteSandboxSession(
-                launch, mailbox, None, http_transport.close,
-                admission_id=admission.admission_id,
-            )
-        try:
-            launch = await launch_sandbox(
-                image=image,
-                admission_id=admission.admission_id,
-                env_source=env_source,
-                mailbox=mailbox,
-                starter=starter,
-                stopper=stopper,
-                status_checker=status_checker,
-            )
-        except Exception:
-            await mailbox.delete()
-            raise
+        http_transport = await create_http_session(
+            base_url=route_sandbox_app(sandbox_app_url, sandbox_app),
+            admission_id=admission.admission_id,
+            checkout_archive=archive,
+            private_key_pem=session_signing_key,
+        )
+        backend = RemoteSandboxBackend(
+            http_transport, execution_id=admission.admission_id
+        )
         return RemoteSandboxSession(
-            launch, mailbox, stopper, admission_id=admission.admission_id
+            backend, http_transport.close, admission_id=admission.admission_id
         )
 
     return factory

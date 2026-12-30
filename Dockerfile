@@ -155,10 +155,8 @@ RUN uv sync --frozen \
 COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 
 # Image default is the boundary shell, not the backend module:
-# secret-looking env is refused before any worker code runs. The
-# job template defaults to `false`; production executions use an
-# explicit command override validated by
-# varsity.isolation.validate_sandbox_spec.
+# secret-looking env is refused before any worker code runs
+# (varsity.entrypoints.sandbox_main).
 CMD ["varsity-sandbox"]
 
 # Rust toolchain on the code-free sandbox-tools stage (owner

@@ -44,7 +44,6 @@ from varsity.ledger import AdmissionCost, CostBucket, CostReport, SpendEvent
 from varsity.models import RepoConfig, Role
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
-from varsity.isolation import SandboxSpec
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService, render_outcome_comment
 
@@ -476,12 +475,6 @@ async def test_run_admission_settles_and_cleans_up() -> None:
     admission = await rig.journal.update_admission_retry(
         "adm-1", status=AdmissionStatus.STARTING, start_attempt="attempt-1"
     )
-    stopped: list[tuple[str, str]] = []
-
-    class FakeArm:
-        async def stop_execution(self, job_name: str, execution_id: str) -> None:
-            stopped.append((job_name, execution_id))
-
     async def pipeline(record: AdmissionRecord) -> dict[str, Any]:
         assert record.admission_id == "adm-1"
         return _outcome()
@@ -491,19 +484,16 @@ async def test_run_admission_settles_and_cleans_up() -> None:
         journal=rig.journal,
         github=rig.github,
         settlement=rig.settlement,
-        arm=FakeArm(),  # type: ignore[arg-type]
-        sandbox_executions=["sandbox-exec"],
+        arm=None,
     )
     result = await run_admission(
         context,
         pipeline,
         start_attempt="attempt-1",
         execution_id="exec-1",
-        sandbox_job_name="ca-varsity-sandbox",
     )
     assert result.code == 0
     assert result.disposition == "settled"
-    assert stopped == [("ca-varsity-sandbox", "sandbox-exec")]
     assert rig.github.revoked
     settled = await rig.journal.get_admission("adm-1")
     assert settled is not None
@@ -892,7 +882,6 @@ async def test_arm_start_task_merges_env_preserving_secret_refs() -> None:
         subscription_id="sub",
         resource_group="rg",
         task_job_name="ca-varsity-task",
-        sandbox_job_name="ca-varsity-sandbox",
         token_provider=lambda: "arm-token",
         transport=transport,
     )
@@ -914,31 +903,6 @@ async def test_arm_start_task_merges_env_preserving_secret_refs() -> None:
     assert env["VARSITY_ADMISSION_ID"]["value"] == "adm-1"
     assert env["VARSITY_START_ATTEMPT"]["value"] == "attempt-1"
 
-
-async def test_arm_start_sandbox_sizes_2cpu_4gib() -> None:
-    """Owner sizing Dec 16: strict mypy peaks ~1.25 GiB RSS, so the
-    sandbox runs 2 vCPU / 4 GiB (ACA ties 2 GiB per vCPU)."""
-    calls: list[tuple[str, str, Any]] = []
-
-    def transport(method: str, url: str, body: Any, headers: Any) -> dict[str, Any]:
-        calls.append((method, url, body))
-        return {"name": "exec-10"}
-
-    arm = ArmJobClient(
-        subscription_id="sub",
-        resource_group="rg",
-        task_job_name="ca-varsity-task",
-        sandbox_job_name="ca-varsity-sandbox",
-        token_provider=lambda: "arm-token",
-        transport=transport,
-    )
-    spec = SandboxSpec(
-        image="ghcr.io/example/sandbox@sha256:" + "a" * 64,
-        command=("python", "-m", "varsity.sandbox_worker"),
-    )
-    assert await arm.start_sandbox(spec) == "exec-10"
-    container = calls[0][2]["containers"][0]
-    assert container["resources"] == {"cpu": 2, "memory": "4Gi"}
 
 
 async def test_pipeline_crash_settles_stalled_cost_unknown() -> None:

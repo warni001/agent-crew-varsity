@@ -30,6 +30,7 @@ fake did not and masked real bugs:
 """
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -774,6 +775,58 @@ async def test_existing_flag_does_not_refuse_admission_or_request() -> None:
     assert calls == ["ok"]
     current = await flag.current()
     assert current is not None and current.admission_id == "issue-9"
+
+
+async def test_standing_flag_warns_once_per_admission(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Dec 30, 2026: an orphaned flag warned on every request of a
+    # live run. Warn once per admission; repeats log at info, the
+    # request still proceeds, and the standing record is untouched.
+    shared: SharedTable = {}
+    flag = AzureTableUnresolvedRequestStore(FakeTable(shared))
+    assert await flag.mark(
+        UnresolvedRequest(
+            request_id="orphaned-request",
+            admission_id="issue-9",
+            role="planner",
+            created_at=datetime.now(UTC),
+        )
+    )
+    gate, _fake = _durable_gate(shared)
+    calls: list[str] = []
+    with caplog.at_level(logging.INFO, logger="varsity.gate"):
+        for admission_id in ("issue-2", "issue-2", "issue-2", "issue-3"):
+            result = await _flag_agent(gate, _ok_model(calls)).run(
+                "x",
+                deps=AdmissionDeps(admission_id=admission_id, role=Role.PLANNER),
+            )
+            assert result.output == "ok"  # proceeds despite the flag
+    assert calls == ["ok"] * 4
+    standing = [
+        record
+        for record in caplog.records
+        if "already standing" in record.getMessage()
+    ]
+    # One WARNING per admission (issue-2 first, then issue-3);
+    # issue-2's repeats drop to info.
+    assert [
+        (r.levelname, "issue-2" in r.getMessage()) for r in standing
+    ] == [
+        ("WARNING", True),
+        ("INFO", True),
+        ("INFO", True),
+        ("WARNING", False),
+    ]
+    # The orphaned record is unchanged, and own-flag mark/clear
+    # still works once it is reconciled away.
+    current = await flag.current()
+    assert current is not None and current.request_id == "orphaned-request"
+    assert await flag.clear("orphaned-request")
+    await _flag_agent(gate, _ok_model(calls)).run(
+        "x", deps=AdmissionDeps(admission_id="issue-2", role=Role.PLANNER)
+    )
+    assert await flag.current() is None  # own flag marked, then cleared
 
 
 async def test_clear_failure_preserves_response_and_does_not_block() -> None:

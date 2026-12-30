@@ -571,6 +571,11 @@ class SpendGate:
         self._deadline = deadline
         self._estimate = estimate if estimate is not None else EstimatePolicy()
         self._blocked_reason: str | None = None
+        # Admissions already warned about a standing unresolved
+        # flag: warn once per admission, repeats log at info.
+        # shortcut: in-memory per gate process; a restarted task
+        # warns again once, which is the wanted visibility.
+        self._standing_flag_warned: set[str] = set()
 
     def block(self, reason: str) -> None:
         self._blocked_reason = reason
@@ -851,6 +856,9 @@ class SpendGate:
         A standing flag (concurrent or unreconciled request) or a
         failed mark is logged and the request proceeds; the record
         that exists stays visible via unresolved_for/cost_unknown.
+        The standing-flag warning fires once per admission (an
+        orphaned flag otherwise warns on every request of a run);
+        repeats log the same line at info.
         """
         if self._blocked_reason is not None:
             raise AdmissionsBlockedError(
@@ -881,7 +889,12 @@ class SpendGate:
                 request.request_id,
             )
         else:
-            _LOG.warning(
+            # No await between check and add: atomic on the loop,
+            # so concurrent requests of one admission warn once.
+            first = deps.admission_id not in self._standing_flag_warned
+            self._standing_flag_warned.add(deps.admission_id)
+            log = _LOG.warning if first else _LOG.info
+            log(
                 "unresolved-request flag already standing; proceeding "
                 "role=%s admission=%s request=%s",
                 deps.role.value,

@@ -99,3 +99,16 @@ param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '
 param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', '')
 
 param deployPrincipalId = readEnvironmentVariable('VARSITY_DEPLOY_PRINCIPAL_ID', '')
+
+// Log verbosity (issue #248): defaults preserve current live
+// INFO root / WARNING chatty-SDK loggers. Set in .env and
+// redeploy to change; invalid levels refuse the deploy/startup.
+param logLevel = readEnvironmentVariable('VARSITY_LOG_LEVEL', 'INFO')
+param logLevelSdk = readEnvironmentVariable('VARSITY_LOG_LEVEL_SDK', 'WARNING')
+
+// OWNER NUMBER: reconcile cadence (issue #248 wiring only).
+// Default preserves the owner Dec 15, 2026 every-30-minutes
+// decision; each execution is billed compute, so changing
+// VARSITY_RECONCILE_CRON in .env needs the owner word on the
+// new interval before it goes live.
+param reconcileCron = readEnvironmentVariable('VARSITY_RECONCILE_CRON', '*/30 * * * *')

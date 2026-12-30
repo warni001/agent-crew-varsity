@@ -39,7 +39,13 @@ after smoke succeeds, and rejected after a rollback, so an
 interrupted or failed roll is visible state instead of folklore
 and a rejected release is not re-rolled on the next wake-up.
 If the manifest cannot be read or written, the roll defers:
-never roll unrecorded.
+never roll unrecorded. Deployment ownership is a lease on the
+same row (lock_owner/lock_expires, 15 minutes): a second
+reconciler defers while a live lease stands, and an expired
+lease is taken over. shortcut: lease acquisition is
+read-then-write without ETag compare-and-swap; upgrade to
+--if-match conditional merge if two reconcilers ever race
+inside the same second.
 
 shortcut: an admission claimed between the last liveness check
 and an app update can still be rolled under; upgrade to a
@@ -465,6 +471,12 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         print(f"DEFERRED: cannot read release manifest ({exc}); "
               "never roll unrecorded.", file=sys.stderr)
         return EXIT_OK
+    lock_expires = _parse_time(manifest.get("lock_expires"))
+    if (manifest.get("lock_owner") not in (None, suffix)
+            and lock_expires is not None and lock_expires > now()):
+        print(f"DEFERRED: deployment owned by "
+              f"{manifest['lock_owner']} until {lock_expires}.")
+        return EXIT_OK
     if manifest.get("rejected") == targets:
         print("DEFERRED: desired release was rejected by smoke; "
               "a new merge must supersede it.")
@@ -472,7 +484,9 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
     if manifest.get("in_progress") not in (None, targets):
         print(f"note: interrupted roll of {manifest['in_progress']} "
               "superseded by current desired release.")
-    manifest = {**manifest, "desired": targets, "in_progress": targets}
+    manifest = {**manifest, "desired": targets,
+                "in_progress": targets, "lock_owner": suffix,
+                "lock_expires": (now() + timedelta(minutes=15)).isoformat()}
     try:
         manifest_write(runner, rg, manifest, now)
     except Exception as exc:
@@ -507,6 +521,9 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         except Exception as exc:
             print(f"DEFERRED mid-roll: liveness unreadable ({exc}).",
                   file=sys.stderr)
+            manifest = {**manifest, "lock_owner": None,
+                        "lock_expires": None}
+            manifest_write(runner, rg, manifest, now)
             return EXIT_OK
         if live:
             print(
@@ -514,6 +531,9 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
                 f"rolled {rolled}, remaining "
                 f"{[n for n, _ in pending if n not in rolled]} deferred."
             )
+            manifest = {**manifest, "lock_owner": None,
+                        "lock_expires": None}
+            manifest_write(runner, rg, manifest, now)
             return EXIT_OK
         _update_app(
             runner, rg, name, image, suffix,
@@ -531,17 +551,22 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         verdict = _smoke(runner, rg, sleep, now)
     except Exception as exc:
         print(f"cannot verify rolled apps: {exc}", file=sys.stderr)
+        manifest = {**manifest, "lock_owner": None,
+                    "lock_expires": None}
+        manifest_write(runner, rg, manifest, now)
         return EXIT_CANNOT_VERIFY
     if verdict == "Succeeded":
         manifest = {**manifest, "verified": targets,
-                    "in_progress": None, "rejected": None}
+                    "in_progress": None, "rejected": None,
+                    "lock_owner": None, "lock_expires": None}
         manifest_write(runner, rg, manifest, now)
         print(f"apps rolled {rolled}; smoke succeeded.")
         return EXIT_OK
     print(f"smoke {verdict}; rolling back to previous release.",
           file=sys.stderr)
     _restore(runner, rg, apps, previous_revision, new_revision)
-    manifest = {**manifest, "in_progress": None, "rejected": targets}
+    manifest = {**manifest, "in_progress": None, "rejected": targets,
+                "lock_owner": None, "lock_expires": None}
     manifest_write(runner, rg, manifest, now)
     print("rolled back; restoration verified.", file=sys.stderr)
     return EXIT_ROLLED_BACK

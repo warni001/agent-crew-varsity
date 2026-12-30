@@ -229,3 +229,25 @@ def test_interrupted_roll_superseded_by_new_desired() -> None:
     }
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert state["manifest"]["verified"] == _targets(NEW)
+
+
+def test_live_deployment_lease_defers_second_reconciler() -> None:
+    state = _state()
+    state["manifest"] = {
+        "lock_owner": "other-roll",
+        "lock_expires": (NOW + timedelta(minutes=10)).isoformat(),
+    }
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(OLD in image for image in state["apps"].values())
+    assert not any("update" in cmd for cmd in state["calls"])
+
+
+def test_expired_deployment_lease_is_taken_over() -> None:
+    state = _state()
+    state["manifest"] = {
+        "lock_owner": "dead-roll",
+        "lock_expires": (NOW - timedelta(minutes=1)).isoformat(),
+    }
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert state["manifest"]["verified"] == _targets(NEW)
+    assert state["manifest"]["lock_owner"] is None

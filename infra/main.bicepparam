@@ -86,4 +86,4 @@ param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '
 // only for operator reviews; env overrides the default.
 param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', 'b854fdf7-958e-47ee-84a3-a125667e1884')
 
-param deployPrincipalId = readEnvironmentVariable('VARSITY_DEPLOY_PRINCIPAL_ID', 'd0c200b3-c8ee-4699-9484-f94bb77033bc')
+param deployPrincipalId = readEnvironmentVariable('VARSITY_DEPLOY_PRINCIPAL_ID', '')

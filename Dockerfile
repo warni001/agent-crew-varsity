@@ -43,7 +43,10 @@
 # recursive chown over the venv/toolchain duplicates it into a
 # new layer and re-runs on every code change.
 
-FROM python:3.12-slim AS base
+# Pinned by digest (Dec 29, 2026): a floating tag busts every
+# layer below it whenever Docker Hub republishes, rustup
+# included. Bump deliberately.
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -159,21 +162,24 @@ COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 # (varsity.entrypoints.sandbox_main).
 CMD ["varsity-sandbox"]
 
-# Rust toolchain on the code-free sandbox-tools stage (owner
-# Dec 25, 2026). Registry index and a std-only build are
-# pre-warmed so the first admission does not pay cold-toolchain
-# costs; per-repo dependency pre-warm is a shortcut: no target
-# repo yet, upgrade when one is onboarded (bake its Cargo.lock
-# fetch + target/ here). rustup installs as varsity directly —
-# no root install + chown -R duplicating the toolchain layer.
-FROM sandbox-tools AS rust-tools
+# Rust toolchain in its own stage off base (Dec 29, 2026):
+# branching off sandbox-tools put rustup downstream of the
+# pyproject/uv.lock COPY, so any lockfile change reinstalled
+# the toolchain. Off base, only a base digest bump does.
+# Registry index and a std-only build are pre-warmed so the
+# first admission does not pay cold-toolchain costs; per-repo
+# dependency pre-warm is a shortcut: no target repo yet,
+# upgrade when one is onboarded (bake its Cargo.lock fetch +
+# target/ here). rustup installs as varsity directly — no
+# root install + chown -R duplicating the toolchain layer.
+FROM base AS rust-tools
 
 ENV RUSTUP_HOME=/home/varsity/.rustup \
     CARGO_HOME=/home/varsity/.cargo \
     PATH="/home/varsity/.cargo/bin:$PATH"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && apt-get install -y --no-install-recommends build-essential pkg-config curl \
     && rm -rf /var/lib/apt/lists/*
 
 USER varsity
@@ -185,7 +191,23 @@ RUN curl -fsSL https://sh.rustup.rs \
     && cargo build --manifest-path /tmp/warm/Cargo.toml \
     && rm -rf /tmp/warm
 
-FROM rust-tools AS sandbox-rust
+# Final rust image keeps the full sandbox-tools environment
+# (shell tools, gh, dev venv) and copies the toolchain in;
+# lockfile changes bust only this copy, never the install.
+FROM sandbox-tools AS sandbox-rust
+
+ENV RUSTUP_HOME=/home/varsity/.rustup \
+    CARGO_HOME=/home/varsity/.cargo \
+    PATH="/home/varsity/.cargo/bin:$PATH"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust-tools --chown=varsity:varsity /home/varsity/.rustup /home/varsity/.rustup
+COPY --from=rust-tools --chown=varsity:varsity /home/varsity/.cargo /home/varsity/.cargo
+
+USER varsity
 
 COPY --chown=varsity:varsity varsity ./varsity
 

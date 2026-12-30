@@ -86,8 +86,30 @@ EXIT_OK = 0
 EXIT_ROLLED_BACK = 1
 EXIT_CANNOT_VERIFY = 2
 
-DEFAULT_RESOURCE_GROUP = "rg-agent-crew-varsity"
-SMOKE_JOB = "ca-varsity-smoke"
+# Deployment names derive from BASE_NAME / RESOURCE_GROUP (or RG)
+# config (issue #247); unset preserves the live deployment exactly.
+# Standalone script: same derivation as varsity/deployment.py,
+# carried locally because workflows run this file directly.
+BASE_NAME = os.environ.get("BASE_NAME", "").strip() or "varsity"
+DEFAULT_RESOURCE_GROUP = (
+    os.environ.get("RESOURCE_GROUP", "").strip()
+    or os.environ.get("RG", "").strip()
+    or "rg-agent-crew-varsity"
+)
+
+
+def _name(suffix: str) -> str:
+    return f"ca-{BASE_NAME}-{suffix}"
+
+
+TASK_JOB = _name("task")
+RECONCILE_JOB = _name("reconcile")
+SANDBOX_JOB = _name("sandbox")
+SMOKE_JOB = _name("smoke")
+TASK_APP = _name("task-app")
+SANDBOX_APP = _name("sandbox-app")
+RUST_SANDBOX_APP = _name("sandbox-rust-app")
+RECEIVER = _name("receiver")
 SMOKE_WATCH_SECONDS = 600
 SMOKE_POLL_SECONDS = 10
 
@@ -95,12 +117,11 @@ SMOKE_POLL_SECONDS = 10
 # the mid-roll race: task-app (admissions) and receiver (webhooks)
 # roll last.
 APPS = (
-    ("ca-varsity-sandbox-rust-app", "rust"),
-    ("ca-varsity-sandbox-app", "sandbox"),
-    ("ca-varsity-task-app", "runtime"),
-    ("ca-varsity-receiver", "runtime"),
+    (RUST_SANDBOX_APP, "rust"),
+    (SANDBOX_APP, "sandbox"),
+    (TASK_APP, "runtime"),
+    (RECEIVER, "runtime"),
 )
-RECEIVER = "ca-varsity-receiver"
 
 # Only statuses with an execution a roll could SIGTERM block.
 # pending_fence/admitted/start_failed are durable journal queue
@@ -179,10 +200,10 @@ def _claim_stale(runner, rg: str) -> timedelta:
 def pending_targets(runner, rg: str) -> dict[str, str]:
     """Target images from the Job templates (the pending record)."""
     targets = {
-        "runtime": _show(runner, rg, "job", "ca-varsity-task", _IMAGE_QUERY),
-        "sandbox": _show(runner, rg, "job", "ca-varsity-sandbox", _IMAGE_QUERY),
+        "runtime": _show(runner, rg, "job", TASK_JOB, _IMAGE_QUERY),
+        "sandbox": _show(runner, rg, "job", SANDBOX_JOB, _IMAGE_QUERY),
         "rust": _env_value(
-            runner, rg, "job", "ca-varsity-task", "VARSITY_SANDBOX_RUST_IMAGE"
+            runner, rg, "job", TASK_JOB, "VARSITY_SANDBOX_RUST_IMAGE"
         ),
     }
     for key in ("runtime", "sandbox"):
@@ -264,7 +285,7 @@ def live_admissions(
 
 def _table(runner, rg: str) -> tuple[str, str]:
     table_url = _env_value(
-        runner, rg, "job", "ca-varsity-task", "VARSITY_SPEND_TABLE_URL"
+        runner, rg, "job", TASK_JOB, "VARSITY_SPEND_TABLE_URL"
     )
     parsed = urlparse(table_url)
     account = (parsed.hostname or "").split(".")[0]
@@ -368,6 +389,15 @@ def _receiver_revision(runner, rg: str) -> str:
     return revision
 
 
+def _active_revisions(runner, rg: str) -> list[str]:
+    return runner(
+        ["az", "containerapp", "revision", "list",
+         "-g", rg, "-n", RECEIVER,
+         "--query", "[?properties.active==`true`].name",
+         "-o", "tsv"]
+    ).split()
+
+
 def _update_app(runner, rg: str, name: str, image: str, suffix: str,
                 sandbox_image: str = "") -> None:
     cmd = ["az", "containerapp", "update", "-g", rg, "-n", name,
@@ -394,48 +424,75 @@ def _restore(runner, rg: str, previous: dict[str, str],
         try:
             runner(cmd)
         except RuntimeError as exc:
-            if "deactivate" in cmd and "(ResourceNotFound)" in str(exc):
+            if "deactivate" in cmd and (
+                "(ResourceNotFound)" in str(exc)
+                or "(RevisionAlreadyInRequestedState)" in str(exc)
+            ):
+                # New revision never created or already inactive:
+                # that is the desired end state for the new one.
                 return
-            if "(RevisionAlreadyInRequestedState)" in str(exc):
-                # Dec 29 2026: concurrent deploy moved revisions
-                # under the rollback; already-active is the
-                # desired end state, not a failure.
-                return
+            # An activate conflict is never swallowed: in the
+            # observed sequence (issue #259) it meant the
+            # previous revision was NOT active,
+            # deactivating the new one then left the receiver
+            # with zero active revisions, and the verify loop
+            # skipped the receiver, so the rollback reported
+            # verified. Already-active is proven by the read
+            # below, not assumed from the conflict.
             errors.append(f"{label}: {exc}")
 
-    attempt("activate previous receiver revision",
-            ["az", "containerapp", "revision", "activate",
-             "-g", rg, "-n", RECEIVER, "--revision", previous_revision])
+    # Deactivate the new revision before activating the
+    # previous one: in Single active-revision mode activating
+    # the previous while the new one is active conflicts, and
+    # that conflict must not be the thing standing between the
+    # receiver and zero active revisions.
     attempt("deactivate new receiver revision",
             ["az", "containerapp", "revision", "deactivate",
              "-g", rg, "-n", RECEIVER, "--revision", new_revision])
-    prev_runtime = previous.get("ca-varsity-task-app") or previous[RECEIVER]
-    prev_sandbox = previous.get("ca-varsity-sandbox-app", "")
-    prev_rust = previous.get("ca-varsity-sandbox-rust-app", "")
+    try:
+        active = _active_revisions(runner, rg)
+    except RuntimeError as exc:
+        errors.append(f"read receiver active revisions: {exc}")
+        active = []
+    if active != [previous_revision]:
+        # Receiver was not rolled, or a concurrent restore
+        # already put the previous revision back: active is
+        # already exactly the previous revision and activating
+        # it would conflict for no reason. Anything else --
+        # including zero active -- gets the activate attempt,
+        # whose failure is a rollback error, and the verify
+        # below is the authority either way.
+        attempt("activate previous receiver revision",
+                ["az", "containerapp", "revision", "activate",
+                 "-g", rg, "-n", RECEIVER,
+                 "--revision", previous_revision])
+    prev_runtime = previous.get(TASK_APP) or previous[RECEIVER]
+    prev_sandbox = previous.get(SANDBOX_APP, "")
+    prev_rust = previous.get(RUST_SANDBOX_APP, "")
     for name, image in previous.items():
         if name == RECEIVER:
             continue  # revision activation above is the restore
         cmd = ["az", "containerapp", "update", "-g", rg, "-n", name,
                "--image", image]
-        if name == "ca-varsity-task-app" and prev_sandbox:
+        if name == TASK_APP and prev_sandbox:
             cmd += ["--set-env-vars",
                     f"VARSITY_SANDBOX_IMAGE={prev_sandbox}"]
         attempt(name, cmd)
-    for job in ("ca-varsity-task", "ca-varsity-reconcile", SMOKE_JOB):
+    for job in (TASK_JOB, RECONCILE_JOB, SMOKE_JOB):
         cmd = ["az", "containerapp", "job", "update", "-g", rg, "-n", job,
                "--image", prev_runtime]
         env = []
         if prev_sandbox:
             env.append(f"VARSITY_SANDBOX_IMAGE={prev_sandbox}")
-        if job == "ca-varsity-task" and prev_rust:
+        if job == TASK_JOB and prev_rust:
             env.append(f"VARSITY_SANDBOX_RUST_IMAGE={prev_rust}")
         if env:
             cmd += ["--set-env-vars", *env]
         attempt(job, cmd)
     if prev_sandbox:
-        attempt("ca-varsity-sandbox",
+        attempt(SANDBOX_JOB,
                 ["az", "containerapp", "job", "update", "-g", rg,
-                 "-n", "ca-varsity-sandbox", "--image", prev_sandbox])
+                 "-n", SANDBOX_JOB, "--image", prev_sandbox])
     for name, image in previous.items():
         if name == RECEIVER:
             continue
@@ -445,6 +502,15 @@ def _restore(runner, rg: str, previous: dict[str, str],
                 errors.append(f"verify {name}: {got!r} != previous {image!r}")
         except RuntimeError as exc:
             errors.append(f"verify {name}: {exc}")
+    try:
+        active = _active_revisions(runner, rg)
+        if set(active) != {previous_revision}:
+            errors.append(
+                f"verify {RECEIVER}: active revisions {active} "
+                f"!= previous [{previous_revision!r}]"
+            )
+    except RuntimeError as exc:
+        errors.append(f"verify {RECEIVER}: {exc}")
     if errors:
         raise RuntimeError("rollback incomplete: " + "; ".join(errors))
 
@@ -478,11 +544,11 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
               now=lambda: datetime.now(timezone.utc)) -> int:
     targets = pending_targets(runner, rg)
     apps = current_apps(runner, rg)
-    if not targets["rust"] and "ca-varsity-sandbox-rust-app" in apps:
+    if not targets["rust"] and RUST_SANDBOX_APP in apps:
         # Pre-#183 Job templates carry no rust record; the rust
         # app is already wherever it is. First merge deploy with
         # this code records it.
-        targets["rust"] = apps["ca-varsity-sandbox-rust-app"]
+        targets["rust"] = apps[RUST_SANDBOX_APP]
     pending = [
         (name, targets[key])
         for name, key in APPS
@@ -581,7 +647,7 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         _update_app(
             runner, rg, name, image, suffix,
             sandbox_image=targets["sandbox"]
-            if name == "ca-varsity-task-app" else "",
+            if name == TASK_APP else "",
         )
         got = _show(runner, rg, "app", name, _IMAGE_QUERY)
         if got != image:

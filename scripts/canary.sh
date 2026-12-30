@@ -10,7 +10,9 @@
 # start with that override, poll, print logs, exit with the verdict.
 #
 # Usage: scripts/canary.sh [--transform IN OUT]
-# Env: RG, JOB, AZ (az binary), CANARY_TIMEOUT_SECONDS.
+# Env: BASE_NAME, RESOURCE_GROUP/RG, JOB, AZ (az binary),
+#      CANARY_TIMEOUT_SECONDS. Names derive from BASE_NAME
+#      (issue #247); unset preserves the live deployment.
 set -euo pipefail
 
 transform() {
@@ -40,8 +42,9 @@ if [ "${1:-}" = "--transform" ]; then
   exit 0
 fi
 
-RG="${RG:-rg-agent-crew-varsity}"
-JOB="${JOB:-ca-varsity-smoke}"
+BASE_NAME="${BASE_NAME:-varsity}"
+RG="${RG:-${RESOURCE_GROUP:-rg-agent-crew-varsity}}"
+JOB="${JOB:-ca-$BASE_NAME-smoke}"
 AZ="${AZ:-az}"
 TIMEOUT="${CANARY_TIMEOUT_SECONDS:-600}"
 

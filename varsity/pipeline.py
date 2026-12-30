@@ -43,6 +43,7 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 from varsity.agents import NO_USAGE_LIMITS, RoleAgents
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
+from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
@@ -153,7 +154,9 @@ _TASK_TIMEOUT_SECONDS = TASK_LIMIT.total_seconds()
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
     test_command: tuple[str, ...] = ("uv", "run", "pytest", "-q")
-    sandbox_app: str = "ca-varsity-sandbox-app"
+    # Derived from BASE_NAME config (issue #247); unset preserves
+    # the live sandbox app name.
+    sandbox_app: str = field(default_factory=sandbox_app_name)
     # Operator switch, default OFF (issue #7): unattended arming
     # stays off until the owner can actually kill it. Only the
     # exact env value "on" enables; anything else ships to a
@@ -179,8 +182,18 @@ class PipelineConfig:
 
         values = os.environ if env is None else env
         command = values.get("VARSITY_TEST_COMMAND", "").strip()
+        # Sandbox app derives from the configured sandbox URL when
+        # present, else from BASE_NAME (issue #247).
+        from varsity.sandbox_http import sandbox_app_name_from_url
+
+        sandbox_url = values.get("VARSITY_SANDBOX_APP_URL", "").strip()
         return cls(
             test_command=tuple(shlex.split(command)) if command else cls.test_command,
+            sandbox_app=(
+                sandbox_app_name_from_url(sandbox_url)
+                if sandbox_url
+                else sandbox_app_name(values)
+            ),
             auto_merge_arming=values.get("VARSITY_AUTO_MERGE_ARMING") == "on",
         )
 
@@ -790,14 +803,16 @@ def make_local_workspace_factory(
 def make_remote_sandbox_factory(
     *,
     sandbox_app_url: str = "",
-    sandbox_app: str = "ca-varsity-sandbox-app",
+    sandbox_app: str = "",
     session_signing_key: str = "",
 ) -> SandboxFactory:
     """Production sandbox sessions over HTTP, the only transport.
 
     Signed session-create carries the checkout archive inline
-    (issue #206); no blob storage is involved.
+    (issue #206); no blob storage is involved. Empty sandbox_app
+    derives from BASE_NAME config (issue #247).
     """
+    resolved_app = sandbox_app or sandbox_app_name()
 
     async def factory(
         checkout: Path, admission: Admission, deadline: float
@@ -806,7 +821,7 @@ def make_remote_sandbox_factory(
 
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
         http_transport = await create_http_session(
-            base_url=route_sandbox_app(sandbox_app_url, sandbox_app),
+            base_url=route_sandbox_app(sandbox_app_url, resolved_app),
             admission_id=admission.admission_id,
             checkout_archive=archive,
             private_key_pem=session_signing_key,

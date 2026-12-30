@@ -40,11 +40,12 @@
 //     assignments exist before any revision starts). The sandbox
 //     job gets NO identity, NO secrets, NO vault/model access —
 //     builder isolation is the point of the separate job.
-//   Foundry AIServices account + gpt-6.2-sol, gpt-6.3-astra, and
-//     gpt-6-luna deployments, GlobalStandard, per-model toggles.
-//     Model names, versions, and SKUs were verified in the
-//     westus3 catalog (Dec 2026). deploy.sh pre-checks quota
-//     warn-only, and deployModels=false deploys infra first.
+//   Foundry AIServices account + the model deployments
+//     deploy.sh resolved from the storage registry
+//     (modelDeployments param). Model names, versions, and
+//     SKUs were verified in the westus3 catalog (Dec 2026).
+//     deploy.sh pre-checks quota warn-only, and
+//     deployModels=false deploys infra first.
 //
 // Teardown is NOT automated: no resource-group auto-delete, no
 // kill switch in infra. Teardown is enumerated and deleted
@@ -79,6 +80,32 @@ param deployRustSandbox bool = false
 @description('Container image for the Rust sandbox app, digest-pinned once real; placeholder until then. OWNER NUMBER.')
 param rustSandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('Runtime container size for receiver, task job/app, reconcile, and smoke (issue #246). CPU is a string because bicep has no float type (converted with json(), like dailyIngestionCapGb). OWNER NUMBERS: defaults preserve the live 0.5 vCPU / 1Gi exactly; set VARSITY_RUNTIME_CPU / VARSITY_RUNTIME_MEMORY in .env, and any new size needs the owner word on that number. ACA ties memory to CPU (2Gi per vCPU); Azure rejects invalid pairs at deploy.')
+param runtimeCpu string = '0.5'
+param runtimeMemory string = '1Gi'
+
+@description('Python sandbox container size for the sandbox job and sandbox app (issue #246). OWNER NUMBERS: defaults preserve the live 2 vCPU / 4Gi exactly (strict mypy peaks ~1.25GiB RSS measured Dec 16, 2026; 1Gi OOM-killed it); set VARSITY_SANDBOX_CPU / VARSITY_SANDBOX_MEMORY in .env, and any new size needs the owner word on that number.')
+param sandboxCpu string = '2'
+param sandboxMemory string = '4Gi'
+
+@description('Rust sandbox container size, distinct from sandboxCpu/sandboxMemory on purpose: cargo builds may want more than the Python sandbox (issue #246). OWNER NUMBERS: defaults preserve the live 2 vCPU / 4Gi exactly; set VARSITY_RUST_SANDBOX_CPU / VARSITY_RUST_SANDBOX_MEMORY in .env, and any new size needs the owner word on that number.')
+param rustSandboxCpu string = '2'
+param rustSandboxMemory string = '4Gi'
+
+@description('Replica bounds shared by every container app (receiver, task, sandboxes): scale-to-zero, single replica (issue #246). OWNER NUMBERS: defaults preserve live min 0 / max 1 exactly; set VARSITY_SCALE_MIN_REPLICAS / VARSITY_SCALE_MAX_REPLICAS in .env. Raising max is a spend and concurrency decision needing the owner word on that number.')
+param scaleMinReplicas int = 0
+param scaleMaxReplicas int = 1
+
+@description('Scale-in cooldown and KEDA polling interval in seconds, shared by the task and sandbox apps (the receiver HTTP rule sets neither) (issue #246). Defaults preserve live 300 / 30 exactly; set VARSITY_SCALE_COOLDOWN_PERIOD / VARSITY_SCALE_POLLING_INTERVAL in .env.')
+param scaleCooldownPeriod int = 300
+param scalePollingInterval int = 30
+
+@description('Receiver HTTP scale trigger: concurrent requests per replica before scale-out (issue #246). Distinct from the sandbox value on purpose: webhook bursts vs one builder session. Default preserves live 100 exactly; set VARSITY_RECEIVER_CONCURRENT_REQUESTS in .env. String because the scale-rule metadata value is a string.')
+param receiverConcurrentRequests string = '100'
+
+@description('Sandbox HTTP scale trigger shared by the Python and Rust sandbox apps: concurrent requests per replica (issue #246). Default preserves live 1 exactly (one builder session per replica); set VARSITY_SANDBOX_CONCURRENT_REQUESTS in .env. String because the scale-rule metadata value is a string.')
+param sandboxConcurrentRequests string = '1'
+
 @description('GitHub App ID for agent-crew-varsity (docs/github-app-setup.md). Owner-supplied via VARSITY_GITHUB_APP_ID; empty until the owner creates the App, in which case the entrypoints fail loud rather than run unconfigured. Not a secret.')
 param githubAppId string = ''
 
@@ -104,7 +131,6 @@ param cutoffAt string = ''
 
 @description('Task time limit in whole minutes (issue #243), wired to VARSITY_TASK_LIMIT_MINUTES on receiver, task, and sandbox apps. Hang/liveness safety only, not spend enforcement: the dollar gate alone enforces spending, and this changes no gate/cap/stop. Default 59 preserves the current limit; dependent bounds derive from it (claim-stale +6m in code, sandbox session TTL and sandbox-job replicaTimeout +60s below). OWNER NUMBER: set via VARSITY_TASK_LIMIT_MINUTES in .env; changing it needs the owner word on that number.')
 param taskLimitMinutes int = 59
-
 // Derived duration stack (issue #243), mirroring
 // varsity/durations.py margins exactly: session TTL outlives
 // its task by 60s. The sandbox-job replicaTimeout is that same
@@ -117,9 +143,21 @@ var sessionTtlSeconds = taskLimitMinutes * 60 + 60
 var taskJobReplicaTimeoutSeconds = 86400
 var reconcileJobReplicaTimeoutSeconds = 600
 var smokeJobReplicaTimeoutSeconds = 600
+@description('Missing-usage estimate conservatism (issue #245), wired to VARSITY_ESTIMATE_* on receiver and task. Bounds size a labeled estimate only, never sent as max_tokens, not a cap. Defaults preserve current estimate sizes exactly (output base 16384 scaled per role, input bound max(2x estimate, estimate + 1024)); invalid values refuse startup in code.')
+param estimateOutputBaseTokens string = '16384'
+param estimateInputMultiplier string = '2'
+param estimateInputSlackTokens string = '1024'
 
 @description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
 param reconcileCron string = '*/30 * * * *'
+
+@description('Root log level wired to VARSITY_LOG_LEVEL on every workload (issue #248). Default INFO preserves current live verbosity; set VARSITY_LOG_LEVEL in .env (DEBUG to debug a live run, WARNING to quiet a chatty deploy) and redeploy -- no image rebuild. Invalid values are refused here and again at startup in varsity/logsetup.py.')
+@allowed(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'])
+param logLevel string = 'INFO'
+
+@description('Level for the chatty SDK loggers (azure/httpx/httpcore/openai) wired to VARSITY_LOG_LEVEL_SDK on every workload (issue #248). Default WARNING preserves current live behaviour; set VARSITY_LOG_LEVEL_SDK in .env to override.')
+@allowed(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'])
+param logLevelSdk string = 'WARNING'
 
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
@@ -129,19 +167,25 @@ param deployModels bool = true
 @allowed(['on', 'off'])
 param judge string = 'off'
 
-@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Default Luna; set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
-param roleModel string = 'gpt-6-luna'
+@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Empty = the default role model (roleDeployment below, parity-pinned to ROLE_DEFAULT_MODEL in varsity/agents.py, issue #241); set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
+param roleModel string = ''
 
-@description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleModel.')
+@description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleDeployment.')
 param plannerModel string = ''
 param builderModel string = ''
 param reviewerModel string = ''
 param auditorModel string = ''
 
-var plannerDeployment = plannerModel != '' ? plannerModel : roleModel
-var builderDeployment = builderModel != '' ? builderModel : roleModel
-var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleModel
-var auditorDeployment = auditorModel != '' ? auditorModel : roleModel
+// The one structural copy of the default role model name: a
+// template applied without deploy.sh (which derives the
+// default from varsity/agents.py) still needs a literal.
+// Parity test pins this to ROLE_DEFAULT_MODEL; change the
+// default in agents.py and here, nowhere else.
+var roleDeployment = roleModel != '' ? roleModel : 'gpt-6-luna'
+var plannerDeployment = plannerModel != '' ? plannerModel : roleDeployment
+var builderDeployment = builderModel != '' ? builderModel : roleDeployment
+var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleDeployment
+var auditorDeployment = auditorModel != '' ? auditorModel : roleDeployment
 
 @description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221). Judge stays independent.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -158,12 +202,25 @@ var builderEffort = builderReasoningEffort != '' ? builderReasoningEffort : role
 var reviewerEffort = reviewerReasoningEffort != '' ? reviewerReasoningEffort : roleReasoningEffort
 var auditorEffort = auditorReasoningEffort != '' ? auditorReasoningEffort : roleReasoningEffort
 
-@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
-param judgeModel string = 'gpt-6.3-astra'
+@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job. Empty = the default judge model (judgeDeployment below, parity-pinned to JUDGE_DEFAULT_DEPLOYMENT in varsity/agents.py, issue #241).')
+param judgeModel string = ''
+
+// Structural copy of the default judge model name, same
+// parity pin as roleDeployment above.
+var judgeDeployment = judgeModel != '' ? judgeModel : 'gpt-6.3-astra'
 
 @description('Desired reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job. Clamped to the judge deployment supported efforts like the roles.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param judgeReasoningEffort string = 'medium'
+
+@description('Trajectory judge trigger: builder spend (USD) since last verdict before evaluating; wired to VARSITY_JUDGE_SPEND_THRESHOLD_USD. Default preserves the owner Dec 24, 2026 $0.20; runtime validates positive and fails loud (issue #240).')
+param judgeSpendThresholdUsd string = '0.20'
+
+@description('Trajectory judge trajectory window in tokens; wired to VARSITY_JUDGE_WINDOW_TOKENS. Default preserves 20000; runtime validates positive and fails loud (issue #240).')
+param judgeWindowTokens string = '20000'
+
+@description('Trajectory judge cadence: evaluate every N threshold-qualified responses; wired to VARSITY_JUDGE_EVERY. Default preserves 1; runtime validates positive and fails loud (issue #240).')
+param judgeEvery string = '1'
 
 @description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
 param modelDeployments array = []
@@ -176,7 +233,9 @@ param deployPrincipalId string = ''
 
 // Multi-repo allowlist (issue #163): JSON mapping owner/repo to
 // RepoConfig. Authoritative when set; receiver routes by repo.
-param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"ca-varsity-sandbox-rust-app"}}'
+// Empty derives the default allowlist from baseName below
+// (issue #247) instead of hardcoding sandbox app names.
+param repoConfigs string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'
@@ -195,6 +254,8 @@ var smokeJobName = 'ca-${baseName}-smoke'
 var taskAppName = 'ca-${baseName}-task-app'
 var sandboxAppName = 'ca-${baseName}-sandbox-app'
 var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'
+var defaultRepoConfigs = '{"warni001/agent-crew-varsity":{"sandbox_app":"${sandboxAppName}"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"${sandboxAppName}"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"${rustSandboxAppName}"}}'
+var effectiveRepoConfigs = empty(repoConfigs) ? defaultRepoConfigs : repoConfigs
 var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
@@ -519,8 +580,14 @@ var sharedEnvBase = [
     value: '${storage.properties.primaryEndpoints.queue}${admissionQueueName}'
   }
   {
+    // Deployment base name (issue #247): runtime name defaults
+    // derive from this instead of literals.
+    name: 'BASE_NAME'
+    value: baseName
+  }
+  {
     name: 'VARSITY_REPO_CONFIGS'
-    value: repoConfigs
+    value: effectiveRepoConfigs
   }
   { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
   { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
@@ -531,8 +598,16 @@ var sharedEnvBase = [
   { name: 'VARSITY_REVIEWER_REASONING_EFFORT', value: reviewerEffort }
   { name: 'VARSITY_AUDITOR_REASONING_EFFORT', value: auditorEffort }
   { name: 'VARSITY_JUDGE', value: judge }
-  { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
+  { name: 'VARSITY_JUDGE_MODEL', value: judgeDeployment }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
+  { name: 'VARSITY_JUDGE_SPEND_THRESHOLD_USD', value: judgeSpendThresholdUsd }
+  { name: 'VARSITY_JUDGE_WINDOW_TOKENS', value: judgeWindowTokens }
+  { name: 'VARSITY_JUDGE_EVERY', value: judgeEvery }
+  { name: 'VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', value: estimateOutputBaseTokens }
+  { name: 'VARSITY_ESTIMATE_INPUT_MULTIPLIER', value: estimateInputMultiplier }
+  { name: 'VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', value: estimateInputSlackTokens }
+  { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+  { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
 ]
 
 // Cutoff (issue #13): omitted entirely when unconfigured —
@@ -601,8 +676,8 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
             'varsity.receiver'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -628,14 +703,14 @@ resource receiverApp 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
         rules: [
           {
             name: 'http-scale'
             http: {
               metadata: {
-                concurrentRequests: '100'
+                concurrentRequests: receiverConcurrentRequests
               }
             }
           }
@@ -698,8 +773,8 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -798,8 +873,8 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -891,8 +966,8 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
             'varsity.task'
           ]
           resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
+            cpu: json(runtimeCpu)
+            memory: runtimeMemory
           }
           env: concat(sharedEnv, [
             {
@@ -960,13 +1035,13 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
           command: [
             'false'
           ]
-          // 2 vCPU / 4 GiB (owner, Dec 16): strict mypy peaks
-          // ~1.25 GiB RSS measured; 1 GiB OOM-killed it. ACA ties
-          // 2 GiB per vCPU. Keep in sync with sandboxApp and
-          // varsity/admission.py start_sandbox.
+          // sandboxCpu/sandboxMemory (default 2 vCPU / 4 GiB,
+          // owner Dec 16): strict mypy peaks ~1.25 GiB RSS
+          // measured; 1 GiB OOM-killed it. ACA ties 2 GiB per
+          // vCPU. One param pair sizes this job and sandboxApp.
           resources: {
-            cpu: json('2')
-            memory: '4Gi'
+            cpu: json(sandboxCpu)
+            memory: sandboxMemory
           }
         }
       ]
@@ -1019,7 +1094,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
           name: 'task'
           image: containerImage
           command: ['python', '-m', 'varsity.task_app']
-          resources: { cpu: json('0.5'), memory: '1Gi' }
+          resources: { cpu: json(runtimeCpu), memory: runtimeMemory }
           env: concat(sharedEnv, [
             { name: 'VARSITY_GITHUB_APP_PRIVATE_KEY', secretRef: 'githubapppem' }
             { name: 'VARSITY_SESSION_SIGNING_KEY', secretRef: 'sessionsigning' }
@@ -1032,10 +1107,10 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'admission-queue'
@@ -1080,12 +1155,15 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
           name: 'sandbox'
           image: sandboxImage
           command: ['python', '-m', 'varsity.sandbox_http']
-          // 2 vCPU / 4 GiB: strict mypy peaks ~1.25 GiB RSS
-          // (measured Dec 16); ACA ties 2 GiB per vCPU.
-          resources: { cpu: json('2'), memory: '4Gi' }
+          // sandboxCpu/sandboxMemory (default 2 vCPU / 4 GiB):
+          // strict mypy peaks ~1.25 GiB RSS (measured Dec 16);
+          // ACA ties 2 GiB per vCPU.
+          resources: { cpu: json(sandboxCpu), memory: sandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'VARSITY_TASK_LIMIT_MINUTES', value: '${taskLimitMinutes}' }
+            { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+            { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
             { name: 'HOME', value: '/home/varsity' }
@@ -1093,14 +1171,14 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'http-scale'
-            http: { metadata: { concurrentRequests: '1' } }
+            http: { metadata: { concurrentRequests: sandboxConcurrentRequests } }
           }
         ]
       }
@@ -1131,12 +1209,15 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
           name: 'sandbox'
           image: rustSandboxImage
           command: ['python', '-m', 'varsity.sandbox_http']
-          // Same 2 vCPU / 4 GiB as sandboxApp; cargo builds may
+          // rustSandboxCpu/rustSandboxMemory (default 2 vCPU /
+          // 4 GiB, same as sandboxApp today); cargo builds may
           // want more -- OWNER NUMBER before first Rust repo.
-          resources: { cpu: json('2'), memory: '4Gi' }
+          resources: { cpu: json(rustSandboxCpu), memory: rustSandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
             { name: 'VARSITY_TASK_LIMIT_MINUTES', value: '${taskLimitMinutes}' }
+            { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+            { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/home/varsity/.cargo/bin:/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
             { name: 'HOME', value: '/home/varsity' }
@@ -1146,14 +1227,14 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
-        cooldownPeriod: 300
-        pollingInterval: 30
+        minReplicas: scaleMinReplicas
+        maxReplicas: scaleMaxReplicas
+        cooldownPeriod: scaleCooldownPeriod
+        pollingInterval: scalePollingInterval
         rules: [
           {
             name: 'http-scale'
-            http: { metadata: { concurrentRequests: '1' } }
+            http: { metadata: { concurrentRequests: sandboxConcurrentRequests } }
           }
         ]
       }

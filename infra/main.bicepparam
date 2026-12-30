@@ -29,13 +29,38 @@ param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1
 param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 
+// OWNER NUMBERS: container sizing and scale (issue #246).
+// Defaults preserve the live sizes exactly (runtime 0.5/1Gi,
+// sandboxes 2/4Gi, min 0/max 1, cooldown 300, polling 30,
+// receiver concurrency 100, sandbox concurrency 1); a value
+// changed only live is reset by the next deploy without the
+// export. Any new size needs the owner word on that number.
+// readEnvironmentVariable returns strings, hence int() for the
+// int params.
+param runtimeCpu = readEnvironmentVariable('VARSITY_RUNTIME_CPU', '0.5')
+param runtimeMemory = readEnvironmentVariable('VARSITY_RUNTIME_MEMORY', '1Gi')
+param sandboxCpu = readEnvironmentVariable('VARSITY_SANDBOX_CPU', '2')
+param sandboxMemory = readEnvironmentVariable('VARSITY_SANDBOX_MEMORY', '4Gi')
+param rustSandboxCpu = readEnvironmentVariable('VARSITY_RUST_SANDBOX_CPU', '2')
+param rustSandboxMemory = readEnvironmentVariable('VARSITY_RUST_SANDBOX_MEMORY', '4Gi')
+param scaleMinReplicas = int(readEnvironmentVariable('VARSITY_SCALE_MIN_REPLICAS', '0'))
+param scaleMaxReplicas = int(readEnvironmentVariable('VARSITY_SCALE_MAX_REPLICAS', '1'))
+param scaleCooldownPeriod = int(readEnvironmentVariable('VARSITY_SCALE_COOLDOWN_PERIOD', '300'))
+param scalePollingInterval = int(readEnvironmentVariable('VARSITY_SCALE_POLLING_INTERVAL', '30'))
+param receiverConcurrentRequests = readEnvironmentVariable('VARSITY_RECEIVER_CONCURRENT_REQUESTS', '100')
+param sandboxConcurrentRequests = readEnvironmentVariable('VARSITY_SANDBOX_CONCURRENT_REQUESTS', '1')
+
 param deployModels = true
-param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')
+// Model defaults have one home (varsity/agents.py, issue
+// #241): deploy.sh exports the resolved selection, and empty
+// here falls through to the bicep var fallback -- no default
+// copy in this file.
+param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', '')
 param plannerModel = readEnvironmentVariable('VARSITY_PLANNER_MODEL', '')
 param builderModel = readEnvironmentVariable('VARSITY_BUILDER_MODEL', '')
 param reviewerModel = readEnvironmentVariable('VARSITY_REVIEWER_MODEL', '')
 param auditorModel = readEnvironmentVariable('VARSITY_AUDITOR_MODEL', '')
-param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', 'gpt-6.3-astra')
+param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')
 
 // Desired reasoning effort is deploy config (issue #221):
 // role default max, judge default medium, per-role overrides
@@ -48,6 +73,11 @@ param reviewerReasoningEffort = readEnvironmentVariable('VARSITY_REVIEWER_REASON
 param auditorReasoningEffort = readEnvironmentVariable('VARSITY_AUDITOR_REASONING_EFFORT', '')
 param judge = readEnvironmentVariable('VARSITY_JUDGE', 'off')
 param judgeReasoningEffort = readEnvironmentVariable('VARSITY_JUDGE_REASONING_EFFORT', 'medium')
+// Judge trigger tuning (issue #240); defaults preserve today
+// (0.20 / 20000 / 1). Runtime validates positive, fails loud.
+param judgeSpendThresholdUsd = readEnvironmentVariable('VARSITY_JUDGE_SPEND_THRESHOLD_USD', '0.20')
+param judgeWindowTokens = readEnvironmentVariable('VARSITY_JUDGE_WINDOW_TOKENS', '20000')
+param judgeEvery = readEnvironmentVariable('VARSITY_JUDGE_EVERY', '1')
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,
@@ -94,6 +124,12 @@ param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 // Default preserves today's 59; hang/liveness safety only, not
 // spend enforcement. Dependent bounds derive from it.
 param taskLimitMinutes = int(readEnvironmentVariable('VARSITY_TASK_LIMIT_MINUTES', '59'))
+// Missing-usage estimate conservatism (issue #245): defaults
+// preserve current estimate sizes; bounds size labeled
+// estimates only, never max_tokens.
+param estimateOutputBaseTokens = readEnvironmentVariable('VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', '16384')
+param estimateInputMultiplier = readEnvironmentVariable('VARSITY_ESTIMATE_INPUT_MULTIPLIER', '2')
+param estimateInputSlackTokens = readEnvironmentVariable('VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', '1024')
 
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
@@ -104,3 +140,16 @@ param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '
 param operatorPrincipalId = readEnvironmentVariable('VARSITY_OPERATOR_PRINCIPAL_ID', '')
 
 param deployPrincipalId = readEnvironmentVariable('VARSITY_DEPLOY_PRINCIPAL_ID', '')
+
+// Log verbosity (issue #248): defaults preserve current live
+// INFO root / WARNING chatty-SDK loggers. Set in .env and
+// redeploy to change; invalid levels refuse the deploy/startup.
+param logLevel = readEnvironmentVariable('VARSITY_LOG_LEVEL', 'INFO')
+param logLevelSdk = readEnvironmentVariable('VARSITY_LOG_LEVEL_SDK', 'WARNING')
+
+// OWNER NUMBER: reconcile cadence (issue #248 wiring only).
+// Default preserves the owner Dec 15, 2026 every-30-minutes
+// decision; each execution is billed compute, so changing
+// VARSITY_RECONCILE_CRON in .env needs the owner word on the
+// new interval before it goes live.
+param reconcileCron = readEnvironmentVariable('VARSITY_RECONCILE_CRON', '*/30 * * * *')

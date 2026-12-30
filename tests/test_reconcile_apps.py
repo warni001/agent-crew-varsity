@@ -56,6 +56,10 @@ def _state() -> dict[str, Any]:
         "manifest": None,
         "smoke": "Succeeded",
         "calls": [],
+        # Receiver revisions, Single active-revision mode.
+        "active_revisions": ["ca-varsity-receiver--old"],
+        "known_revisions": {"ca-varsity-receiver--old"},
+        "activate_conflict": False,
     }
 
 
@@ -82,7 +86,39 @@ def _runner(state: dict[str, Any]) -> Any:
                     state["manifest"] = json.loads(arg[len("Payload00="):])
             return ""
         if "revision list" in joined:
-            return "ca-varsity-receiver--old\n"
+            if "sort_by" in joined:
+                active = state["active_revisions"]
+                return f"{active[-1]}\n" if active else ""
+            return "".join(
+                f"{rev}\n" for rev in state["active_revisions"]
+            )
+        if "revision activate" in joined:
+            if state["activate_conflict"]:
+                raise RuntimeError(
+                    "command failed (1): az containerapp revision "
+                    "activate\n(RevisionAlreadyInRequestedState) "
+                    "revision is already in the requested state"
+                )
+            rev = cmd[cmd.index("--revision") + 1]
+            state["known_revisions"].add(rev)
+            state["active_revisions"] = [rev]
+            return ""
+        if "revision deactivate" in joined:
+            rev = cmd[cmd.index("--revision") + 1]
+            if rev not in state["known_revisions"]:
+                raise RuntimeError(
+                    "command failed (1): az containerapp revision "
+                    "deactivate\n(ResourceNotFound) revision "
+                    f"{rev} not found"
+                )
+            if rev not in state["active_revisions"]:
+                raise RuntimeError(
+                    "command failed (1): az containerapp revision "
+                    "deactivate\n(RevisionAlreadyInRequestedState) "
+                    "revision is already in the requested state"
+                )
+            state["active_revisions"].remove(rev)
+            return ""
         if "job start" in joined:
             return json.dumps({"name": "ca-varsity-smoke-abc"})
         if "execution show" in joined:
@@ -102,6 +138,10 @@ def _runner(state: dict[str, Any]) -> Any:
             image = cmd[cmd.index("--image") + 1]
             pool = state["jobs"] if "job" in cmd else state["apps"]
             pool[name] = image
+            if "--revision-suffix" in cmd:
+                rev = f"{name}--{cmd[cmd.index('--revision-suffix') + 1]}"
+                state["known_revisions"].add(rev)
+                state["active_revisions"] = [rev]
             return ""
         return ""
 
@@ -203,7 +243,52 @@ def test_smoke_failure_restores_previous_release() -> None:
         "activate" in cmd and "ca-varsity-receiver--old" in cmd
         for cmd in state["calls"]
     )
+    assert state["active_revisions"] == ["ca-varsity-receiver--old"]
     assert all(OLD in image for image in state["jobs"].values())
+
+
+def test_activate_conflict_rollback_fails_loud_not_verified() -> None:
+    # Issue #259: activate-previous conflicted with
+    # RevisionAlreadyInRequestedState and was swallowed, then
+    # deactivate-new succeeded, leaving zero active receiver
+    # revisions -- and verify skipped the receiver, so the
+    # rollback reported verified. Deactivate must come first,
+    # the activate conflict must surface, and the active-set
+    # verify must catch the zero-active receiver.
+    state = _state()
+    state["smoke"] = "Failed"
+    state["activate_conflict"] = True
+    try:
+        _reconcile(state)
+    except RuntimeError as exc:
+        assert "rollback incomplete" in str(exc)
+        assert "RevisionAlreadyInRequestedState" in str(exc)
+        assert "active revisions []" in str(exc)
+    else:
+        raise AssertionError("activate conflict was swallowed")
+    verbs = [
+        cmd[3] for cmd in state["calls"]
+        if cmd[2] == "revision" and cmd[3] in ("activate", "deactivate")
+    ]
+    assert verbs == ["deactivate", "activate"]
+    assert state["active_revisions"] == []
+
+
+def test_smoke_failure_without_receiver_roll_restores() -> None:
+    # Only the sandbox app is pending: the receiver never
+    # rolled, so the new revision does not exist and the
+    # previous revision is already the only active one.
+    # Rollback must not manufacture an activate conflict.
+    state = _state()
+    state["smoke"] = "Failed"
+    for name in ("ca-varsity-receiver", "ca-varsity-task-app",
+                 "ca-varsity-sandbox-rust-app"):
+        state["apps"][name] = state["apps"][name].replace(OLD, NEW)
+    state["active_revisions"] = ["ca-varsity-receiver--prev"]
+    state["known_revisions"] = {"ca-varsity-receiver--prev"}
+    assert _reconcile(state) == reconcile_apps.EXIT_ROLLED_BACK
+    assert not any("activate" in cmd for cmd in state["calls"])
+    assert state["active_revisions"] == ["ca-varsity-receiver--prev"]
 
 
 def _targets(digest: str) -> dict[str, str]:

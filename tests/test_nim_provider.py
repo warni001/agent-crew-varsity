@@ -44,6 +44,7 @@ from varsity.agents import (
     _role_models,
     build_role_agents,
 )
+from varsity import catalog
 from varsity.catalog import (
     CatalogError,
     fetch_nim_model_ids,
@@ -333,6 +334,58 @@ def test_resolve_nim_discovers_zero_entry_no_deployment() -> None:
     assert entry.supported_efforts == []
     assert entry.tiers[0].input_per_million == Decimal(0)
     assert entry.tiers[0].cached_input_per_million == Decimal(0)
+    snapshot = store.read()
+    assert snapshot is not None
+    assert snapshot.table.deployments[_NIM_MODEL] == entry
+
+
+def test_resolve_nim_capacity_vars_are_inert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #263: the owner's .env keeps VARSITY_ROLE_CAPACITY /
+    # VARSITY_JUDGE_CAPACITY set so switching back to Foundry
+    # needs no config change (capacity is an owner number, no
+    # default on Foundry). The Dec 30, 2026 NIM deploy relied on
+    # those values being inert for NIM selections. The values here
+    # are deliberately unparseable: any path that tried to
+    # validate or claim capacity for a NIM selection would raise
+    # CatalogError and fail this test, never quietly succeed.
+    env = _nim_env()
+    env["VARSITY_ROLE_CAPACITY"] = "inert-owner-number"
+    env["VARSITY_JUDGE_CAPACITY"] = "also-inert"
+    store = InMemoryRegistryStore()
+    # Capacity-claim seam: discover_entry is the only
+    # capacity-dependent call in resolve_deployments and is
+    # reached only for claimed names. Spy on it with empty
+    # Foundry sources so a reorder that puts a NIM skip after
+    # the capacity claim fires this call count, never a live
+    # az call.
+    claims: list[str] = []
+
+    def spy(name: str, capacity: int, **kwargs: Any) -> Any:
+        claims.append(name)
+        raise AssertionError(
+            f"capacity claim reached Foundry discovery for {name!r} "
+            f"({capacity}); NIM selections must be skipped first"
+        )
+
+    monkeypatch.setattr(catalog, "discover_entry", spy)
+    resolved, table = resolve_deployments(
+        store, env, location="testloc",
+        foundry=[], usage_limits={}, items=[],
+        nim_model_ids={_NIM_MODEL, "other/model"},
+    )
+    # No capacity claim for any NIM selection: the spy never
+    # fired, and the resolved deployments list (claim records,
+    # one entry per claimed model, NIM never included) is empty.
+    assert claims == []
+    assert resolved == []
+    # The NIM selection resolved through the NIM path: $0 chat
+    # entry, no Foundry deployment, no capacity in the table entry.
+    entry = table.deployments[_NIM_MODEL]
+    assert entry.provider == "nvidia-nim"
+    assert entry.endpoint == "chat"
+    assert entry.supported_efforts == []
     snapshot = store.read()
     assert snapshot is not None
     assert snapshot.table.deployments[_NIM_MODEL] == entry

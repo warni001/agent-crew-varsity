@@ -160,6 +160,8 @@ def test_unknown_model_discovered_written_and_proceeds() -> None:
     assert entry.tiers[0].input_per_million == Decimal("0.75")
     assert entry.tiers[0].cached_input_per_million == Decimal("0.075")
     assert entry.tiers[0].output_per_million == Decimal("2.25")
+    # Exact normalized match: no catalog_names entry needed.
+    assert "acme-9" not in table.catalog_names
     assert table.aliases["Acme-9"] == "acme-9"
     assert table.aliases["Acme-9-v-acme"] == "acme-9"
 
@@ -336,3 +338,196 @@ def test_cli_resolve_deployments_known_path(
     assert code == 0
     resolved = json.loads(capsys.readouterr().out)
     assert [d["name"] for d in resolved] == ["known-a", "known-judge"]
+
+
+def test_discovery_derives_catalog_display_from_meters() -> None:
+    # Flash-shaped mismatch: catalog meters omit the family
+    # token and join the version token ("V2.5 Flash1017" for
+    # deployment acme-v2.5-flash-1017). Deployment name stays
+    # the model name; only catalog_names records the display.
+    store = registry()
+    resolved, _table = resolve_deployments(
+        store,
+        env("acme-v2.5-flash-1017"),
+        location="testloc",
+        foundry=foundry("Acme-V2.5-Flash-1017"),
+        usage_limits={"AIServices.GlobalStandard.Acme-V2.5-Flash-1017": 50},
+        items=[
+            item("V2.5 Flash1017 Inp Gl 1M Tokens", "0.3"),
+            item("V2.5 Flash1017 cd Inp Gl 1M Tokens", "0.007"),
+            item("V2.5 Flash1017 Opt Gl 1M Tokens", "1.2"),
+            # Decoys: other provider/zone and no-version rows
+            # must not collapse into the derived row.
+            item("FW DS V2.5 Flash Inp - US DZ 1M Tokens", "0.45"),
+            item("FW DS V2.5 Flash Opt - US DZ 1M Tokens", "1.8"),
+            item("V2.5 Flash Input Glbl 1M Tokens", "0.3"),
+            item("V2.5 Flash Output Glbl 1M Tokens", "1.2"),
+            item("V2.5 Flash1017 cached Glbl 1M Tokens", "0.006"),
+        ],
+    )
+    assert resolved[0]["name"] == "acme-v2.5-flash-1017"
+    table = stored(store)
+    entry = table.deployments["acme-v2.5-flash-1017"]
+    assert entry.model == "Acme-V2.5-Flash-1017"
+    assert entry.tiers[0].input_per_million == Decimal("0.3")
+    assert entry.tiers[0].cached_input_per_million == Decimal("0.007")
+    assert entry.tiers[0].output_per_million == Decimal("1.2")
+    assert table.catalog_names["acme-v2.5-flash-1017"] == "V2.5 Flash1017"
+    # Refresh matches through the stored derived display name.
+    refreshed = refresh_table(
+        table,
+        [
+            item("known-a Inp Gl 1M Tokens", "1"),
+            item("known-a Outp Gl 1M Tokens", "2"),
+            item("known-judge Inp Gl 1M Tokens", "1"),
+            item("known-judge Outp Gl 1M Tokens", "2"),
+            item("V2.5 Flash1017 Inp Gl 1M Tokens", "0.31"),
+            item("V2.5 Flash1017 Opt Gl 1M Tokens", "1.24"),
+        ],
+    )
+    row = refreshed.deployments["acme-v2.5-flash-1017"]
+    assert row.tiers[0].input_per_million == Decimal("0.31")
+
+
+def test_discovery_version_date_appended_candidate() -> None:
+    store = registry()
+    resolve_deployments(
+        store,
+        env("acme-4o"),
+        location="testloc",
+        foundry=foundry("acme-4o", version="2024-11-20"),
+        usage_limits={"AIServices.GlobalStandard.acme-4o": 50},
+        items=[
+            item("acme 4o 1120 Inp Glbl 1M Tokens", "2.5"),
+            item("acme 4o 1120 Opt Glbl 1M Tokens", "10"),
+        ],
+    )
+    table = stored(store)
+    assert table.deployments["acme-4o"].version == "2024-11-20"
+    assert table.catalog_names["acme-4o"] == "acme 4o 1120"
+
+
+def test_discovery_disagreeing_rows_fail_loud() -> None:
+    store = registry()
+    before = stored(store)
+    with pytest.raises(CatalogError, match="disagree across"):
+        resolve_deployments(
+            store,
+            env("acme-9"),
+            location="testloc",
+            foundry=foundry("Acme-9"),
+            usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
+            items=[
+                item("Acme 9 Inp Gl 1M Tokens", "1"),
+                item("Acme 9 Opt Gl 1M Tokens", "2"),
+                item("9 Inp Gl 1M Tokens", "3"),
+                item("9 Opt Gl 1M Tokens", "4"),
+            ],
+        )
+    assert stored(store) == before
+
+
+def test_discovery_candidate_claimed_by_other_model_fails() -> None:
+    store = registry()
+    before = stored(store)
+    rows = foundry("Acme-9") + foundry("9", fmt="Other")
+    with pytest.raises(CatalogError, match="also claimed by other"):
+        resolve_deployments(
+            store,
+            env("acme-9"),
+            location="testloc",
+            foundry=rows,
+            usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
+            items=[
+                item("9 Inp Gl 1M Tokens", "1"),
+                item("9 Opt Gl 1M Tokens", "2"),
+            ],
+        )
+    assert stored(store) == before
+
+
+def test_discovery_meter_collision_fails_loud() -> None:
+    # Gl and Glbl are one zone: two prices on one key is a
+    # schema collision, never lowest-wins.
+    store = registry()
+    before = stored(store)
+    with pytest.raises(CatalogError, match="meter collision"):
+        resolve_deployments(
+            store,
+            env("acme-9"),
+            location="testloc",
+            foundry=foundry("Acme-9"),
+            usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
+            items=[
+                item("Acme 9 Inp Gl 1M Tokens", "1"),
+                item("Acme 9 Inp Glbl 1M Tokens", "2"),
+                item("Acme 9 Opt Gl 1M Tokens", "2"),
+            ],
+        )
+    assert stored(store) == before
+
+
+def test_discovery_long_l_meters_fail_loud() -> None:
+    store = registry()
+    before = stored(store)
+    with pytest.raises(CatalogError, match="threshold is unknown"):
+        resolve_deployments(
+            store,
+            env("acme-9"),
+            location="testloc",
+            foundry=foundry("Acme-9"),
+            usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
+            items=[
+                item("9 Inp Glbl 1M Tokens", "1"),
+                item("9 Opt Glbl 1M Tokens", "2"),
+                item("9 Inp Glbl L 1M Tokens", "2"),
+                item("9 Opt Glbl L 1M Tokens", "4"),
+            ],
+        )
+    assert stored(store) == before
+
+
+def test_discovery_plain_plus_longco_is_tiered() -> None:
+    store = registry()
+    resolve_deployments(
+        store,
+        env("acme-9"),
+        location="testloc",
+        foundry=foundry("Acme-9"),
+        usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
+        items=[
+            item("Acme 9 Inp Gl 1M Tokens", "1"),
+            item("Acme 9 Opt Gl 1M Tokens", "2"),
+            item("Acme 9 LongCo Inp Gl 1M Tokens", "2"),
+            item("Acme 9 LongCo Opt Gl 1M Tokens", "3"),
+            item("Acme 9 Inp PP Gl 1M Tokens", "9"),
+            item("Acme 9 Opt Fl Gl 1M Tokens", "9"),
+        ],
+    )
+    entry = stored(store).deployments["acme-9"]
+    assert entry.tiered is True
+    assert [t.input_per_million for t in entry.tiers] == [
+        Decimal("1"), Decimal("2"),
+    ]
+
+
+def test_missing_row_names_near_candidates() -> None:
+    store = registry()
+    before = stored(store)
+    with pytest.raises(
+        CatalogError, match=r"near catalog candidates: 'Acme 3 70B'"
+    ):
+        resolve_deployments(
+            store,
+            env("acme-3-70b-instruct"),
+            location="testloc",
+            foundry=foundry("Acme-3-70B-Instruct"),
+            usage_limits={
+                "AIServices.GlobalStandard.Acme-3-70B-Instruct": 50
+            },
+            items=[
+                item("Acme 3 70B Inp Gl 1M Tokens", "1"),
+                item("Acme 3 70B Opt Gl 1M Tokens", "2"),
+            ],
+        )
+    assert stored(store) == before

@@ -13,6 +13,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from varsity.catalog import (
     CatalogError,
     CatalogItem,
+    _parse_meter,
     dedup_meters,
     main,
     refresh_registry,
@@ -253,3 +254,39 @@ def test_cli_adds_new_model_with_display_name() -> None:
     written = stored(store)
     assert written.deployments["mistral-large-3"].tiers[0].input_per_million == Decimal("3")
     assert written.catalog_names["mistral-large-3"] == "Large 3"
+
+
+@pytest.mark.parametrize(
+    ("meter", "key"),
+    [
+        # Provider prefix stays in the model; zone before kind
+        # moves into the zone field, never dropped.
+        ("FW Acme 5.3 DZ Inp Tokens",
+         ("fwacme53", "input", "", "", "dz", "FW Acme 5.3")),
+        ("Acme 9 Inp - US DZ 1M Tokens",
+         ("acme9", "input", "", "", "usdz", "Acme 9")),
+        ("Acme 9 Input Data Zone Tokens",
+         ("acme9", "input", "", "", "dz", "Acme 9")),
+        ("acme-4-Input Tokens",
+         ("acme4", "input", "", "", "", "acme-4")),
+        ("Acme 9 Inp PP Gl 1M Tokens",
+         ("acme9", "input", "", "pp", "gl", "Acme 9")),
+        ("Acme 9 Opt Fl Gl 1M Tokens",
+         ("acme9", "output", "", "flex", "gl", "Acme 9")),
+        ("Acme 9 Inp DZ L Tokens",
+         ("acme9", "input", "long-l", "", "dz", "Acme 9")),
+        ("Acme 9 ShortCo Cd Wr Std Gl 1M Tokens",
+         ("acme9", "cache_write", "short", "std", "gl", "Acme 9")),
+        # Bare "cached" and cache-write retention variants are
+        # distinct provider/retention rows: unparsed, so they
+        # cannot collapse into the priced key.
+        ("Acme 9 Cached Glbl Tokens", None),
+        ("Acme 9 ShCo CdWr12h Gl 1M Tokens", None),
+        ("Acme 9 Inp FT Gl 1M Tokens", None),
+        ("Acme 9 Batch Inp Gl 1M Tokens", None),
+    ],
+)
+def test_meter_key_is_collision_free(
+    meter: str, key: tuple[str, str, str, str, str, str] | None
+) -> None:
+    assert _parse_meter(meter) == key

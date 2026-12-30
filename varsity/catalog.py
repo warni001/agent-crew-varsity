@@ -11,11 +11,20 @@ untouched because this catalog filter is service 'Foundry Models';
 until that service's meter naming is verified live, a real refresh
 will fail loud on Sol rather than guess. That is the safe direction.
 
-Meter naming is irregular ("DeepSeek V3.2" vs "DeepSeek-V4-Pro",
-"Ch Inp" vs "Cache Inp", "FW " vendor prefixes, zone markers in
-inconsistent positions), so matching is by normalized exact name
-only: lowercase, strip every non-alphanumeric character, compare.
-Use catalog_names when names differ (e.g. "6.3-astra" or "6-luna").
+Meter naming is irregular ("DeepSeek V3.2" vs "V3.2",
+"Ch Inp" vs "Cache Inp", "FW " provider prefixes, zone markers in
+inconsistent positions), so every meter parses to a collision-free
+key -- (normalized model, context, service tier, zone, kind) --
+and matching is normalized exact name only: lowercase, strip
+every non-alphanumeric character, compare. The normalized model
+retains every alphanumeric token, version/date tokens included;
+provider prefixes ("FW") stay in the model, and zone/context/
+service tokens move into their own key fields instead of being
+dropped, so distinct meters cannot collapse into one key. Two
+meters that do land on one key with different prices, or two
+complete rows that disagree, fail loud naming the meters --
+never lowest-wins, never a guessed price. Use catalog_names
+when names differ (e.g. "6.3-astra" or "V4.1 Flash1017").
 No match means no rate row; guessing could silently misprice calls.
 
 Cached/cache-write rates are taken when the catalog exposes those
@@ -44,8 +53,19 @@ deployment creates the table; the working tree is never modified
 either way.
 Nothing guessed: a model Foundry does not know, no known
 endpoint capability/SKU, or no catalog rate row fails loud
-naming what is
-missing, and nothing is written. Endpoint comes from the
+naming the exact unmatched name, the display names tried, and
+the near catalog candidates, and nothing is written. The
+deployment name is the model name (case aside) and is never
+renamed to a catalog display name; the derived display name
+goes in catalog_names only. Catalog display names are derived
+from live meter data by principled transforms of the model
+identity -- full name, leading family token dropped (catalog
+meters omit it: "gpt-5.4-mini" -> "5.4 mini",
+"DeepSeek-V4.1-Flash-1017" -> "V4.1 Flash1017"), format tokens
+dropped, version date appended in catalog formats -- each
+still exact-matching a meter key above, each checked against
+every other Foundry model claiming the same candidate, and
+disagreeing complete rows failing loud. Endpoint comes from the
 model's Foundry capabilities (responses, else chatCompletion);
 capacity unit from the chosen SKU's usageName namespace
 (Azure OpenAI deployments count capacity in thousands of TPM,
@@ -66,7 +86,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -95,20 +115,65 @@ FETCH_TIMEOUT_SECONDS = 30
 # not a hardcoded model list.
 TIER_THRESHOLD_TOKENS = 272_000
 
-_ZONE = r"(?:dz|gl|dzone|glbl|regnl)"
+# Zone spellings canonicalize to one zone field; "us dz" stays
+# distinct from "dz" (different meter set, different prices --
+# collapsing them would be a key collision, not a spelling variant).
+_ZONE = (
+    r"(?:usa?[\s-]+dz|data[\s-]?zone|dzone|dzn|dz|"
+    r"glbl|global|glb|gl|regnl|rgnl|regional|rg)"
+)
+_ZONE_CANON = {
+    "dz": "dz", "dzone": "dz", "dzn": "dz", "datazone": "dz",
+    "gl": "gl", "glbl": "gl", "glb": "gl", "global": "gl",
+    "regnl": "regnl", "rgnl": "regnl", "regional": "regnl",
+    "rg": "regnl", "usdz": "usdz", "usadz": "usdz",
+}
 _CACHED_MARKER = r"(?:ch|cache|cd|cchd|cached)"
 _TOKEN_UNIT = r"([0-9]+)([kmbt]?)"
 _TOKEN_UNIT_RE = re.compile(_TOKEN_UNIT, re.IGNORECASE)
-# <model> [context] <kind> [service tier] [zone] [denomination] Tokens.
+_SEP = r"[\s-]+"
+# <model> [context] [service] [zone] <kind> [service] [zone] [L]
+# [denomination] Tokens. Segments join by space or hyphen
+# ("Phi-4-Input", "gpt-4o-0806-Outp-glbl", "Inp - US DZ").
+# Kind spellings: Inp/Inpt/Input/In, Outp/Outpt/Opt/Output/Out,
+# cached markers + input word (either order), Cd Wr/CdWr.
+# Bare "cached" is deliberately not a kind: those meters are a
+# different provider's row for the same model at a different
+# cached price ("V4.1 Flash1017 cached Glbl" 0.006 vs the
+# "cd Inp Gl" row 0.007, verified live Dec 30, 2026), so parsing
+# it would collide two providers into one key. Models whose only
+# cached meter is bare-"cached" get cached=None and the gate
+# fails closed on cache tokens -- explicit, never guessed.
+# Cache-write retention variants ("CdWr12h", "Cd Wr 12hr") do not
+# parse either: retention is a distinguishing field this schema
+# does not price, so they must not collapse into cache_write.
+_KIND = (
+    rf"(?:cd{_SEP}?wr(?![0-9])"
+    rf"|(?:{_CACHED_MARKER}{_SEP}?(?:input|inpt|inp|in)"
+    rf"|(?:input|inpt|inp){_SEP}?cchd)"
+    r"|input|inpt|inp|in|output|outpt|outp|opt|out)"
+)
+_SERVICE = r"(?:std|flex|fl|pp)"
 _KIND_RE = re.compile(
-    r"(?P<model>.*?)\s+"
-    r"(?:(?P<context>shortco|shco|longco|loco)\s+)?"
-    rf"(?P<kind>cd\s+wr|(?:{_CACHED_MARKER}\s*)?inpt?|outpt?|opt)\s*"
-    r"(?:(?P<service>std|flex)\s+)?"
-    rf"(?P<zone>{_ZONE})?\s*(?:{_TOKEN_UNIT})?\s*tokens",
+    r"(?P<model>.*?)"
+    rf"(?:{_SEP}(?P<context>shortco|shco|longco|loco))?"
+    rf"(?:{_SEP}(?P<service1>{_SERVICE}))?"
+    rf"(?:{_SEP}(?P<zone1>{_ZONE}))?"
+    rf"{_SEP}(?P<kind>{_KIND})"
+    rf"(?:{_SEP}(?P<service2>{_SERVICE}))?"
+    rf"(?:{_SEP}(?P<zone2>{_ZONE}))?"
+    rf"(?:{_SEP}(?P<lcontext>l))?"
+    rf"(?:{_SEP}(?:{_TOKEN_UNIT}))?"
+    rf"{_SEP}tokens",
     re.IGNORECASE,
 )
-_EXCLUDE = re.compile(r"\b(ft|training|batch)\b", re.IGNORECASE)
+# Training/fine-tune/batch/developer meters are different
+# products, never inference rates.
+_EXCLUDE = re.compile(
+    r"\b(ft|training|batch|sft|train|sample|prefill|hosting|"
+    r"grader|rft|finetuned)\b",
+    re.IGNORECASE,
+)
 
 #: Deployment SKU -> catalog meter zone. Rates are zone-priced
 #: (data-zone meters price above global ones for the same
@@ -125,8 +190,6 @@ SKU_ZONE = {
     "Standard": "regnl",
 }
 SKU_PREFERENCE = tuple(SKU_ZONE)
-_LEADING_VENDOR = re.compile(r"^fw\s+", re.IGNORECASE)
-_TRAILING_ZONE = re.compile(rf"\s+{_ZONE}$", re.IGNORECASE)
 
 
 class CatalogError(Exception):
@@ -148,28 +211,87 @@ def normalize_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def _parse_meter(meter_name: str) -> tuple[str, str, str, str, str] | None:
+def _parse_meter(
+    meter_name: str,
+) -> tuple[str, str, str, str, str, str] | None:
+    """Meter -> (model_norm, kind, context, service, zone, display).
+
+    The first five fields are the collision-free meter key:
+    model_norm keeps every alphanumeric token (provider prefix
+    and version/date tokens included), and context/service/zone
+    are their own fields, so meters differing in any of them
+    never collapse. ``display`` is the meter's own model segment,
+    for catalog_names derivation and error messages. A trailing
+    bare "L" is context "long-l": a long-context tier whose
+    threshold this schema does not know, kept distinct from
+    LongCo (known threshold) so it fails loud instead of being
+    priced at plain rates or a guessed threshold.
+    """
     if _EXCLUDE.search(meter_name):
         return None
-    match = _KIND_RE.fullmatch(meter_name.lower())
+    match = _KIND_RE.fullmatch(meter_name.strip())
     if not match:
         return None
-    model = _LEADING_VENDOR.sub("", match["model"].strip())
-    model = normalize_name(_TRAILING_ZONE.sub("", model))
+    display = match["model"].strip(" -")
+    model = normalize_name(display)
     if not model:
         return None
-    kind = match["kind"]
-    if kind in ("inp", "inpt"):
+    kind_raw = normalize_name(match["kind"])
+    if kind_raw in ("inp", "inpt", "input", "in"):
         kind = "input"
-    elif kind in ("outp", "outpt", "opt"):
+    elif kind_raw in ("outp", "outpt", "opt", "output", "out"):
         kind = "output"
-    elif kind.startswith("cd") and kind.endswith("wr"):
+    elif kind_raw == "cdwr":
         kind = "cache_write"
     else:
         kind = "cached_input"
-    context = {"shortco": "short", "shco": "short", "longco": "long", "loco": "long"}
-    zone = {"glbl": "gl", "dzone": "dz"}.get(match["zone"] or "", match["zone"] or "")
-    return model, kind, context.get(match["context"], ""), match["service"] or "", zone
+    context = {
+        "shortco": "short", "shco": "short",
+        "longco": "long", "loco": "long",
+    }.get((match["context"] or "").lower(), "")
+    if match["lcontext"]:
+        if context:
+            return None  # two context markers: unknown shape
+        context = "long-l"
+    service = (match["service1"] or match["service2"] or "").lower()
+    if match["service1"] and match["service2"]:
+        return None  # two service markers: unknown shape
+    if service == "fl":
+        service = "flex"
+    zone_raw = match["zone1"] or match["zone2"] or ""
+    if match["zone1"] and match["zone2"]:
+        return None  # two zone markers: unknown shape
+    zone = _ZONE_CANON[normalize_name(zone_raw)] if zone_raw else ""
+    return model, kind, context, service, zone, display
+
+
+class _MeterRow(NamedTuple):
+    """One parsed meter: key fields + price + source meter name."""
+
+    kind: str
+    context: str
+    service: str
+    zone: str
+    price: Decimal
+    meter_name: str
+    display: str
+
+
+def _meter_index(
+    meters: Mapping[str, Decimal],
+) -> dict[str, list[_MeterRow]]:
+    """Parsed meters grouped by normalized model, parsed once."""
+    index: dict[str, list[_MeterRow]] = {}
+    for meter_name, price in meters.items():
+        parsed = _parse_meter(meter_name)
+        if parsed is None:
+            continue
+        model, kind, context, service, zone, display = parsed
+        index.setdefault(model, []).append(
+            _MeterRow(kind, context, service, zone, price,
+                      meter_name, display)
+        )
+    return index
 
 
 def dedup_meters(items: Iterable[CatalogItem]) -> dict[str, Decimal]:
@@ -210,6 +332,142 @@ def _tier(kinds: Mapping[str, Decimal], min_input_tokens: int) -> PriceTier | No
     )
 
 
+def _rate_row(
+    index: Mapping[str, list[_MeterRow]],
+    norm: str,
+    zone: str | None,
+    *,
+    tiered: bool | None,
+) -> tuple[DeploymentPrices, bool, str] | None:
+    """Complete rate row for one normalized model, or None.
+
+    ``tiered=None`` auto-detects: short+long context tiers when
+    both complete (plain meters are the short tier when no
+    ShortCo meters exist), else the plain row. ``tiered=True``
+    requires the tiered shape, ``False`` the plain shape
+    (refresh, where the registry flag is authoritative).
+
+    Collision-free by construction: rows group by the full
+    meter key (context, service, zone, kind) under ``norm``;
+    exact-zone meters override unzoned ones per kind (zone is
+    the price), flex/pp/batch meters never count, and any key
+    or service group yielding two different prices for one kind
+    raises CatalogError naming the meters -- never lowest-wins.
+    Long-context meters with no complete tiered row, and "L"
+    long-context meters whose threshold is unknown, also raise:
+    pricing those calls at plain rates would silently underprice.
+    Returns (row, tiered, meter display name).
+    """
+    rows = [
+        r for r in index.get(norm, [])
+        if r.service in ("", "std")
+        and (zone is None or r.zone in ("", zone))
+    ]
+    if not rows:
+        return None
+    long_l = [r for r in rows if r.context == "long-l"]
+    if long_l:
+        raise CatalogError(
+            f"catalog meters for {norm!r} include long-context "
+            "'L' meters whose tier threshold is unknown ("
+            + ", ".join(sorted(r.meter_name for r in long_l))
+            + "); refusing to price long-context calls at plain "
+            "rates or a guessed threshold (nothing written)"
+        )
+
+    def kinds(
+        service: str, contexts: frozenset[str]
+    ) -> tuple[dict[str, Decimal], set[str]]:
+        found: dict[str, Decimal] = {}
+        displays: set[str] = set()
+        for kind in ("input", "output", "cached_input", "cache_write"):
+            pool = [
+                r for r in rows
+                if r.service == service and r.context in contexts
+                and r.kind == kind
+            ]
+            if zone is not None:
+                exact = [r for r in pool if r.zone == zone]
+                pool = exact or [r for r in pool if r.zone == ""]
+            prices = {r.price for r in pool}
+            if len(prices) > 1:
+                raise CatalogError(
+                    f"catalog meter collision for {norm!r} kind "
+                    f"{kind} context {sorted(contexts)} service "
+                    f"{service or 'unmarked'!r} zone "
+                    f"{zone or 'any'!r}: "
+                    + ", ".join(
+                        f"{r.meter_name!r}={r.price}"
+                        for r in sorted(pool, key=lambda r: r.meter_name)
+                    )
+                    + "; distinct meters collapse to one key with "
+                    "different prices, refusing to guess "
+                    "(nothing written)"
+                )
+            if pool:
+                found[kind] = pool[0].price
+                displays.update(r.display for r in pool)
+        return found, displays
+
+    complete: dict[str, tuple[DeploymentPrices, bool, str]] = {}
+    long_rows = [r for r in rows if r.context == "long"]
+    for service in ("std", ""):
+        short_kinds, short_disp = kinds(
+            service, frozenset({"short", ""})
+        )
+        long_kinds, long_disp = kinds(service, frozenset({"long"}))
+        plain_kinds, plain_disp = kinds(service, frozenset({""}))
+        shapes: list[tuple[bool, DeploymentPrices, set[str]]] = []
+        short = _tier(short_kinds, 0)
+        long = _tier(long_kinds, TIER_THRESHOLD_TOKENS + 1)
+        if short is not None and long is not None:
+            shapes.append(
+                (True, DeploymentPrices(tiers=[short, long]),
+                 short_disp | long_disp)
+            )
+        plain = _tier(plain_kinds, 0)
+        if plain is not None:
+            shapes.append(
+                (False, DeploymentPrices(tiers=[plain]), plain_disp)
+            )
+        for is_tiered, row, displays in shapes:
+            if tiered is not None and is_tiered != tiered:
+                continue
+            if tiered is None and not is_tiered and long_rows:
+                continue  # tiered shape above is the safe row
+            complete[row.model_dump_json()] = (
+                row, is_tiered, sorted(displays)[0]
+            )
+    if tiered is False and long_rows and complete:
+        raise CatalogError(
+            f"catalog meters for {norm!r} include long-context "
+            "meters ("
+            + ", ".join(sorted(r.meter_name for r in long_rows))
+            + ") but the registry entry is not tiered; refusing "
+            "to price long-context calls at plain rates "
+            "(nothing written; rediscover or correct the entry)"
+        )
+    if not complete:
+        if tiered is not True and long_rows:
+            raise CatalogError(
+                f"catalog meters for {norm!r} include long-context "
+                "meters ("
+                + ", ".join(sorted(r.meter_name for r in long_rows))
+                + ") with no complete short+long tiered row; "
+                "refusing to price long-context calls at plain "
+                "rates (nothing written)"
+            )
+        return None
+    if len(complete) > 1:
+        raise CatalogError(
+            f"catalog rate rows for {norm!r} in zone {zone!r} "
+            "disagree across service/context groups ("
+            + ", ".join(sorted(d for _, _, d in complete.values()))
+            + "); refusing to guess a price (nothing written)"
+        )
+    return next(iter(complete.values()))
+
+
 def rates_for_deployments(
     meters: Mapping[str, Decimal],
     deployments: Mapping[str, str],
@@ -220,65 +478,25 @@ def rates_for_deployments(
 
     ``deployments`` maps deployment -> catalog display name to match.
     ``zones`` maps deployment -> meter zone (see SKU_ZONE); zoned
-    meters from another zone never price the deployment (exact-zone
-    meters win over unzoned ones), while ``zones=None`` keeps the
-    legacy lowest-across-zones behaviour for direct callers.
+    meters from another zone never price the deployment
+    (exact-zone meters win over unzoned ones). ``zones=None``
+    matches any zone but still collision-checks: differing
+    prices across zones raise instead of lowest-wins.
     Only deployments with complete input+output rows are returned;
     the caller decides whether a missing one is fatal (refresh: yes).
-    Flex/batch/training meters never count; short/long context
-    tiers come from Std meters only.
+    Meter collisions and unsafe long-context shapes raise
+    CatalogError naming the meters (see _rate_row).
     """
-    # model -> context -> zone -> kind -> lowest price
-    by_model: dict[str, dict[str, dict[str, dict[str, Decimal]]]] = {}
-    tiered_models = {
-        normalize_name(deployments[d]) for d in deployments if d in tiered
-    }
-    for meter_name, price_per_1m in meters.items():
-        parsed = _parse_meter(meter_name)
-        if parsed is None:
-            continue
-        model, kind, context, service, zone = parsed
-        if service not in ("", "std"):
-            continue  # flex etc. is a different service tier/price
-        if context and (model not in tiered_models or service != "std"):
-            continue
-        entry = by_model.setdefault(model, {}).setdefault(context, {})
-        kinds = entry.setdefault(zone, {})
-        if price_per_1m < kinds.get(kind, Decimal("Infinity")):
-            kinds[kind] = price_per_1m
-
-    def kinds_for(
-        contexts: Mapping[str, Mapping[str, Mapping[str, Decimal]]],
-        context: str,
-        zone: str | None,
-    ) -> dict[str, Decimal]:
-        zoned = contexts.get(context, {})
-        if zone is None:
-            merged: dict[str, Decimal] = {}
-            for kinds in zoned.values():
-                for kind, price in kinds.items():
-                    if price < merged.get(kind, Decimal("Infinity")):
-                        merged[kind] = price
-            return merged
-        # Unzoned meters are the fallback; exact-zone meters
-        # override them even when pricier (zone is the price).
-        return {**zoned.get("", {}), **zoned.get(zone, {})}
-
+    index = _meter_index(meters)
     rates: dict[str, DeploymentPrices] = {}
     for deployment, display in deployments.items():
-        contexts = by_model.get(normalize_name(display), {})
         want_zone = zones.get(deployment) if zones is not None else None
-        if deployment in tiered:
-            short = _tier(kinds_for(contexts, "short", want_zone), 0)
-            long = _tier(
-                kinds_for(contexts, "long", want_zone), TIER_THRESHOLD_TOKENS + 1
-            )
-            if short is not None and long is not None:
-                rates[deployment] = DeploymentPrices(tiers=[short, long])
-        else:
-            tier = _tier(kinds_for(contexts, "", want_zone), 0)
-            if tier is not None:
-                rates[deployment] = DeploymentPrices(tiers=[tier])
+        found = _rate_row(
+            index, normalize_name(display), want_zone,
+            tiered=deployment in tiered,
+        )
+        if found is not None:
+            rates[deployment] = found[0]
     return rates
 
 
@@ -335,7 +553,8 @@ def refresh_table(
                 "price zone is known for it (nothing written)"
             )
         zones[d] = SKU_ZONE[sku]
-    rates = rates_for_deployments(dedup_meters(items), wanted, tiered, zones)
+    meters = dedup_meters(items)
+    rates = rates_for_deployments(meters, wanted, tiered, zones)
     # Preserve registry identity/endpoint; refresh only prices.
     for d, row in rates.items():
         old = table.deployments.get(d)
@@ -343,8 +562,23 @@ def refresh_table(
             rates[d] = old.model_copy(update={"tiers": row.tiers})
     missing = sorted(set(wanted) - set(rates))
     if missing:
+        index = _meter_index(meters)
+        detail = "; ".join(
+            f"{d!r} (tried display {wanted[d]!r} in zone "
+            f"{zones[d]!r}; near catalog candidates: "
+            + (
+                ", ".join(
+                    _near_candidates(
+                        index, [normalize_name(wanted[d])], meters
+                    )
+                )
+                or "none in catalog"
+            )
+            + ")"
+            for d in missing
+        )
         raise CatalogError(
-            "no catalog rate row for: " + ", ".join(missing)
+            "no catalog rate row for: " + detail
             + " (nothing written; check catalog_names / service filter)"
         )
     catalog_names = dict(table.catalog_names)
@@ -500,26 +734,148 @@ def _usage_limits(location: str) -> dict[str, float]:
     }
 
 
-def _catalog_candidates(selected: str, model_name: str) -> list[str]:
-    """Display names to try against catalog meters, in order.
+def _name_tokens(name: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", name.lower())
 
-    The selected name and the Foundry model name, each also with
-    a leading vendor prefix dropped: catalog meters for some
-    models omit it (the registry's catalog_names entries exist
-    for exactly this). Every candidate must still exact-match
-    normalized meter names and yield a complete rate row, and
-    disagreeing complete rows fail loud -- candidates widen
-    matching, they never guess a price.
+
+def _catalog_candidates(model: _FoundryModel) -> list[str]:
+    """Catalog display names to try for a Foundry model, in order.
+
+    Principled transforms of the model identity only -- no
+    hardcoded model names, no trailing-token dropping (that
+    could land on a different model: "Phi-4-multimodal-instruct"
+    must not price as "Phi-4"):
+
+    - full model name;
+    - leading family token dropped (catalog meters omit it:
+      "gpt-5.4-mini" -> "5.4-mini", "DeepSeek-V4.1-Flash-1017"
+      -> "V4.1-Flash-1017", "Kimi-K2.7-Code" -> "K2.7-Code");
+    - format tokens dropped when they prefix the name
+      ("Mistral-Large-3" format "Mistral AI" -> "Large-3");
+    - each of those with the version date appended in catalog
+      formats (2024-11-20 -> "1120", "11202024", "20241120";
+      "gpt-4o" -> "gpt-4o-1120", "gpt-chat-latest" ->
+      "chat-latest-10072026").
+
+    Every candidate must still exact-match a normalized meter
+    key and yield a complete rate row; disagreeing rows and
+    candidates another Foundry model also claims fail loud.
+    Candidates widen matching, they never guess a price.
     """
+    tokens = _name_tokens(model.name)
+    bases: list[list[str]] = [tokens]
+    if len(tokens) > 1:
+        bases.append(tokens[1:])
+    format_tokens = _name_tokens(model.format)
+    for drop in (format_tokens, format_tokens[:1]):
+        if drop and tokens[: len(drop)] == drop and len(tokens) > len(drop):
+            bases.append(tokens[len(drop):])
+    suffixes: list[list[str]] = [[]]
+    date = re.fullmatch(
+        r"(\d{4})-?(\d{2})-?(\d{2})", model.version
+    )
+    if date:
+        year, month, day = date.groups()
+        suffixes += [[month + day], [month + day + year],
+                     [year + month + day]]
     candidates: list[str] = []
     seen: set[str] = set()
-    for base in (selected, model_name):
-        for candidate in (base, re.sub(r"^gpt[- ]", "", base, flags=re.I)):
+    for suffix in suffixes:
+        for base in bases:
+            candidate = "-".join(base + suffix)
             key = normalize_name(candidate)
             if candidate and key not in seen:
                 seen.add(key)
                 candidates.append(candidate)
     return candidates
+
+
+def _candidate_claimants(
+    foundry: list[_FoundryEntry], candidate_norm: str, selected: str
+) -> list[str]:
+    """Other Foundry models whose transforms claim this candidate.
+
+    Namespace collision check: a candidate norm that another
+    distinct model name could also derive is ambiguous by
+    construction, however complete its rate row looks.
+    """
+    claimants: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
+    for row in foundry:
+        model = row.model
+        identity = (model.format, model.name, model.version)
+        if identity in seen or model.name.casefold() == selected.casefold():
+            continue
+        seen.add(identity)
+        if candidate_norm in {
+            normalize_name(c) for c in _catalog_candidates(model)
+        }:
+            claimants.add(
+                f"{model.format}/{model.name}@{model.version}"
+            )
+    return sorted(claimants)
+
+
+def _near_candidates(
+    index: Mapping[str, list[_MeterRow]],
+    candidate_norms: list[str],
+    meters: Mapping[str, Decimal] | None = None,
+) -> list[str]:
+    """Near catalog model names for a fail-loud error, capped.
+
+    Prefix-related meter models (one norm a prefix of the other)
+    or sharing a >=4-char prefix, deterministic order, with the
+    zones/kinds present so the operator can see why each is not
+    a complete row in the deployment's zone.
+    """
+    scored: list[tuple[int, str]] = []
+    for norm in index:
+        best = 0
+        for candidate in candidate_norms:
+            common = 0
+            for a, b in zip(norm, candidate):
+                if a != b:
+                    break
+                common += 1
+            if norm.startswith(candidate) or candidate.startswith(norm):
+                common = max(common, min(len(norm), len(candidate)))
+            best = max(best, common)
+        if best >= 4:
+            scored.append((-best, norm))
+    near: list[str] = []
+    for _, norm in sorted(scored)[:12]:
+        rows = index[norm]
+        display = sorted({r.display for r in rows})[0]
+        zones = ",".join(sorted({r.zone or "unzoned" for r in rows}))
+        kinds = ",".join(sorted({r.kind for r in rows}))
+        near.append(f"{display!r} (zones {zones}; kinds {kinds})")
+    if meters is not None and len(near) < 12:
+        # Unparsed meters (FT-only, bare-cached, modality) still
+        # tell the operator what the catalog actually has.
+        raw: list[tuple[int, str]] = []
+        for meter_name in meters:
+            if _parse_meter(meter_name) is not None:
+                continue
+            norm = normalize_name(meter_name)
+            best = 0
+            for candidate in candidate_norms:
+                common = 0
+                for a, b in zip(norm, candidate):
+                    if a != b:
+                        break
+                    common += 1
+                if norm.startswith(candidate) or candidate.startswith(
+                    norm
+                ):
+                    common = max(
+                        common, min(len(norm), len(candidate))
+                    )
+                best = max(best, common)
+            if best >= 6:
+                raw.append((-best, meter_name))
+        for _, meter_name in sorted(raw)[: 12 - len(near)]:
+            near.append(f"{meter_name!r} (unparsed meter)")
+    return near
 
 
 def discover_entry(
@@ -533,9 +889,14 @@ def discover_entry(
 ) -> tuple[DeploymentPrices, str | None, dict[str, str]]:
     """Registry entry for a selected model Foundry/catalog know.
 
-    Returns (entry, catalog display name if it differs from the
-    selected name, aliases). Raises CatalogError naming what is
-    missing; the caller writes nothing on failure.
+    Deployment name = model name invariant: ``selected`` must
+    match a Foundry model name (case aside), the registry key
+    stays ``selected`` unchanged, and the catalog display name
+    is stored separately in catalog_names -- matching layer
+    only, nothing renamed. Returns (entry, catalog display
+    name if it does not normalize to the selected name,
+    aliases). Raises CatalogError naming the exact unmatched
+    name and near candidates; the caller writes nothing.
     """
     matches: dict[tuple[str, str, str], _FoundryModel] = {}
     for row in foundry:
@@ -575,7 +936,29 @@ def discover_entry(
             "Foundry; no endpoint wiring is known for it"
         )
 
-    offered = {sku.name: sku for sku in model.skus}
+    # Duplicate SKU rows differ only by a "-finetune" usageName
+    # (verified live Dec 30, 2026); the inference usageName is
+    # the quota/capacity identity, finetune quota is not.
+    offered: dict[str, _FoundrySku] = {}
+    for sku in model.skus:
+        prior = offered.get(sku.name)
+        if prior is None:
+            offered[sku.name] = sku
+        elif prior.usage_name.lower().endswith("-finetune") and not (
+            sku.usage_name.lower().endswith("-finetune")
+        ):
+            offered[sku.name] = sku
+        elif (
+            sku.usage_name != prior.usage_name
+            and not sku.usage_name.lower().endswith("-finetune")
+            and not prior.usage_name.lower().endswith("-finetune")
+        ):
+            raise CatalogError(
+                f"{selected!r} SKU {sku.name} has multiple "
+                f"usageNames ({prior.usage_name!r}, "
+                f"{sku.usage_name!r}); refusing to guess quota "
+                "identity"
+            )
     known = [name for name in SKU_PREFERENCE if name in offered]
     if not known:
         raise CatalogError(
@@ -617,37 +1000,55 @@ def discover_entry(
     )
 
     zone = SKU_ZONE[sku_name]
-    found: dict[tuple[bool, str], tuple[str, DeploymentPrices]] = {}
-    for display in _catalog_candidates(selected, model.name):
-        # Tiered (short/long context) is the more specific row
-        # when both shapes exist for the same display name.
-        for tiered in (True, False):
-            rates = rates_for_deployments(
-                meters,
-                {selected: display},
-                frozenset({selected}) if tiered else frozenset(),
-                {selected: zone},
+    index = _meter_index(meters)
+    candidates = _catalog_candidates(model)
+    found: dict[tuple[bool, str], tuple[str, str, DeploymentPrices]] = {}
+    for candidate in candidates:
+        result = _rate_row(
+            index, normalize_name(candidate), zone, tiered=None
+        )
+        if result is None:
+            continue
+        price_row, tiered, display = result
+        claimants = _candidate_claimants(
+            foundry, normalize_name(candidate), selected
+        )
+        if claimants:
+            raise CatalogError(
+                f"catalog candidate {candidate!r} for "
+                f"{selected!r} is also claimed by other Foundry "
+                "models (" + ", ".join(claimants) + "); "
+                "ambiguous by construction, refusing to guess "
+                "a price (nothing written)"
             )
-            price_row = rates.get(selected)
-            if price_row is not None:
-                key = (tiered, price_row.model_dump_json())
-                found.setdefault(key, (display, price_row))
-                break
+        key = (tiered, price_row.model_dump_json())
+        found.setdefault(key, (candidate, display, price_row))
     if not found:
+        near = _near_candidates(
+            index, [normalize_name(c) for c in candidates], meters
+        )
         raise CatalogError(
-            f"no catalog rate row for {selected!r} in zone "
-            f"{zone!r} (SKU {sku_name}); tried display names: "
-            + ", ".join(_catalog_candidates(selected, model.name))
+            f"no catalog rate row for {selected!r} "
+            f"(format {model.format!r}, model {model.name!r}, "
+            f"version {model.version!r}) in zone {zone!r} "
+            f"(SKU {sku_name}); tried display names: "
+            + ", ".join(candidates)
+            + "; near catalog candidates: "
+            + (", ".join(near) if near else "none in catalog")
             + " (nothing written)"
         )
     if len(found) > 1:
         raise CatalogError(
             f"catalog rate rows for {selected!r} disagree across "
             "display names ("
-            + ", ".join(sorted(d for d, _ in found.values()))
-            + "); refusing to guess a price"
+            + ", ".join(
+                sorted(f"{c} -> {d!r}" for c, d, _ in found.values())
+            )
+            + "); refusing to guess a price (nothing written)"
         )
-    (tiered, _), (display, price_row) = next(iter(found.items()))
+    (tiered, _), (_candidate, display, price_row) = next(
+        iter(found.items())
+    )
 
     entry = DeploymentPrices(
         format=model.format,
@@ -663,7 +1064,14 @@ def discover_entry(
     for alias in (model.name, f"{model.name}-{model.version}"):
         if alias != selected:
             aliases[alias] = selected
-    return entry, (display if display != selected else None), aliases
+    # Store the derived display name only when refresh matching
+    # needs it (it does not normalize to the deployment name).
+    derived = (
+        display
+        if normalize_name(display) != normalize_name(selected)
+        else None
+    )
+    return entry, derived, aliases
 
 
 def resolve_deployments(

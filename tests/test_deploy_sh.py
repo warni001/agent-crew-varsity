@@ -674,9 +674,9 @@ def test_operator_foundry_review_grant() -> None:
     assert "scope: foundry" in bicep
     assert "principalId: operatorPrincipalId" in bicep
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
-    assert "VARSITY_OPERATOR_PRINCIPAL_ID', 'b854fdf7-958e-47ee-84a3-a125667e1884'" in param
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID', ''" in param  # no config in code (Dec 29)
     root = _DEPLOY_SH.parent.parent
-    assert "VARSITY_OPERATOR_PRINCIPAL_ID=b854fdf7-958e-47ee-84a3-a125667e1884" in (root / ".env.example").read_text()
+    assert "VARSITY_OPERATOR_PRINCIPAL_ID=\n" in (root / ".env.example").read_text()
     assert "VARSITY_OPERATOR_PRINCIPAL_ID" in _DEPLOY_SH.read_text()
 
 

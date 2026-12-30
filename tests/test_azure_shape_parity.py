@@ -323,3 +323,69 @@ def test_model_defaults_have_one_home() -> None:
         assert JUDGE_DEFAULT_DEPLOYMENT not in text
     assert bicep.count(ROLE_DEFAULT_MODEL) == 1
     assert bicep.count(JUDGE_DEFAULT_DEPLOYMENT) == 1
+
+
+def test_container_sizing_and_scale_are_params() -> None:
+    # Issue #246: sizing/scale are named params per workload
+    # class, defaults exactly the live values; no repeated
+    # literals left at the use sites.
+    bicep = _BICEP.read_text()
+    defaults = dict(
+        re.findall(r"^param (\w+) (?:string|int) = ('[^']*'|\d+)$", bicep, re.MULTILINE)
+    )
+    assert {name: defaults[name] for name in (
+        "runtimeCpu", "runtimeMemory", "sandboxCpu", "sandboxMemory",
+        "rustSandboxCpu", "rustSandboxMemory", "scaleMinReplicas",
+        "scaleMaxReplicas", "scaleCooldownPeriod", "scalePollingInterval",
+        "receiverConcurrentRequests", "sandboxConcurrentRequests",
+    )} == {
+        "runtimeCpu": "'0.5'", "runtimeMemory": "'1Gi'",
+        "sandboxCpu": "'2'", "sandboxMemory": "'4Gi'",
+        "rustSandboxCpu": "'2'", "rustSandboxMemory": "'4Gi'",
+        "scaleMinReplicas": "0", "scaleMaxReplicas": "1",
+        "scaleCooldownPeriod": "300", "scalePollingInterval": "30",
+        "receiverConcurrentRequests": "'100'",
+        "sandboxConcurrentRequests": "'1'",
+    }
+    # Use-site counts: runtime x5 (receiver/task job/reconcile/
+    # smoke/task app), sandbox x2 (job/app), rust x1; scale
+    # bounds x4 apps, cooldown/polling x3 (receiver sets neither).
+    for needle, count in (
+        ("cpu: json(runtimeCpu)", 5), ("memory: runtimeMemory", 5),
+        ("cpu: json(sandboxCpu)", 2), ("memory: sandboxMemory", 2),
+        ("cpu: json(rustSandboxCpu)", 1), ("memory: rustSandboxMemory", 1),
+        ("minReplicas: scaleMinReplicas", 4),
+        ("maxReplicas: scaleMaxReplicas", 4),
+        ("cooldownPeriod: scaleCooldownPeriod", 3),
+        ("pollingInterval: scalePollingInterval", 3),
+        ("concurrentRequests: receiverConcurrentRequests", 1),
+        ("concurrentRequests: sandboxConcurrentRequests", 2),
+    ):
+        assert bicep.count(needle) == count, needle
+    for literal in ("json('0.5')", "json('2')", "memory: '1Gi'",
+                    "memory: '4Gi'", "minReplicas: 0", "maxReplicas: 1",
+                    "cooldownPeriod: 300", "pollingInterval: 30",
+                    "concurrentRequests: '100'", "concurrentRequests: '1'"):
+        assert literal not in bicep, literal
+    # Deploy surfaces: bicepparam env wiring with the same
+    # defaults, deploy.sh allowlist + blank-unset, .env.example.
+    root = _BICEP.parents[1]
+    param = (root / "infra" / "main.bicepparam").read_text()
+    deploy = (root / "infra" / "deploy.sh").read_text()
+    example = (root / ".env.example").read_text()
+    for var, default in (
+        ("VARSITY_RUNTIME_CPU", "0.5"), ("VARSITY_RUNTIME_MEMORY", "1Gi"),
+        ("VARSITY_SANDBOX_CPU", "2"), ("VARSITY_SANDBOX_MEMORY", "4Gi"),
+        ("VARSITY_RUST_SANDBOX_CPU", "2"),
+        ("VARSITY_RUST_SANDBOX_MEMORY", "4Gi"),
+        ("VARSITY_SCALE_MIN_REPLICAS", "0"),
+        ("VARSITY_SCALE_MAX_REPLICAS", "1"),
+        ("VARSITY_SCALE_COOLDOWN_PERIOD", "300"),
+        ("VARSITY_SCALE_POLLING_INTERVAL", "30"),
+        ("VARSITY_RECEIVER_CONCURRENT_REQUESTS", "100"),
+        ("VARSITY_SANDBOX_CONCURRENT_REQUESTS", "1"),
+    ):
+        assert f"readEnvironmentVariable('{var}', '{default}')" in param, var
+        assert f"|{var}|" in deploy or f"|{var})" in deploy, var
+        assert f" {var} " in deploy or f" {var};" in deploy, var
+        assert f"# {var}=" in example, var

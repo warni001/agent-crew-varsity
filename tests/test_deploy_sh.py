@@ -717,3 +717,60 @@ def test_sandbox_language_selection() -> None:
     # Unset image auto-fetches; no hand-copied digest required.
     assert "warni001/agent-crew-varsity-sandbox-rust" in deploy
     assert "DEPLOY_RUST_SANDBOX=true needs" not in deploy
+
+
+def test_log_level_and_reconcile_cron_wiring(tmp_path: Path) -> None:
+    # Issue #248: log level + reconcile cron are reachable deploy
+    # config; defaults preserve current live values exactly and
+    # the cron interval (owner spend number) is wiring only.
+    root = _DEPLOY_SH.parent.parent
+    deploy = _DEPLOY_SH.read_text()
+    for key in ("VARSITY_LOG_LEVEL", "VARSITY_LOG_LEVEL_SDK",
+                "VARSITY_RECONCILE_CRON"):
+        # .env allowlist and the unset-empty list both carry it,
+        # so a blank export cannot override the bicepparam default.
+        assert deploy.count(key) >= 2, key
+    param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
+    assert "param logLevel = readEnvironmentVariable('VARSITY_LOG_LEVEL', 'INFO')" in param
+    assert "param logLevelSdk = readEnvironmentVariable('VARSITY_LOG_LEVEL_SDK', 'WARNING')" in param
+    assert "param reconcileCron = readEnvironmentVariable('VARSITY_RECONCILE_CRON', '*/30 * * * *')" in param
+    bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
+    assert "param logLevel string = 'INFO'" in bicep
+    assert "param logLevelSdk string = 'WARNING'" in bicep
+    assert "param reconcileCron string = '*/30 * * * *'" in bicep
+    # Every workload env: sharedEnv (receiver/task/reconcile/
+    # smoke/queue app) plus both sandbox apps.
+    assert bicep.count("name: 'VARSITY_LOG_LEVEL', value: logLevel") == 3
+    assert bicep.count("name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk") == 3
+    example = (root / ".env.example").read_text().splitlines()
+    for line in ("VARSITY_LOG_LEVEL=INFO", "VARSITY_LOG_LEVEL_SDK=WARNING",
+                 "VARSITY_RECONCILE_CRON=*/30 * * * *"):
+        assert line in example
+    # The cron value carries spaces and stars: prove the .env
+    # parser round-trips it (and the levels) into the environment
+    # bicepparam reads.
+    (tmp_path / ".env").write_text(
+        "VARSITY_LOG_LEVEL=DEBUG\n"
+        "VARSITY_LOG_LEVEL_SDK=ERROR\n"
+        "VARSITY_RECONCILE_CRON=*/30 * * * *\n"
+    )
+    env = dict(os.environ)
+    for key in ("VARSITY_LOG_LEVEL", "VARSITY_LOG_LEVEL_SDK",
+                "VARSITY_RECONCILE_CRON"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'set -euo pipefail\nREPO_ROOT="$1"\n'
+            + _extract_function(deploy, "load_dotenv")
+            + "load_dotenv\n"
+            + "printenv VARSITY_LOG_LEVEL VARSITY_LOG_LEVEL_SDK "
+            + "VARSITY_RECONCILE_CRON\n",
+            "test", str(tmp_path),
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-3:] == [
+        "DEBUG", "ERROR", "*/30 * * * *",
+    ]

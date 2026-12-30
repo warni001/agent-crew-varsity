@@ -3,9 +3,12 @@
 No live NIM call: client wiring is construction-only, request
 shape runs through an httpx MockTransport, discovery IDs are
 injected. The exact structured-output mode is pinned here:
-PromptedOutput (response_format json_object), no
-reasoning_effort, no final_result tool, reasoning_content as a
-separate ThinkingPart, content as the payload.
+NativeOutput strict=True (response_format json_schema, nested
+schema enforced by the provider; verified live Dec 30, 2026 on
+qwen/qwen4-35b-a3b and nvidia/nemotron-3-ultra-550b-a55b), no
+reasoning_effort, no final_result tool, no schema in the
+prompt, reasoning_content as a separate ThinkingPart, content
+as the payload.
 """
 
 import json
@@ -437,7 +440,7 @@ def test_refresh_skips_nim_and_explicit_nim_refresh_fails() -> None:
         refresh_table(table, items, {_NIM_MODEL: _NIM_MODEL})
 
 
-# --- request shape: effort omit, PromptedOutput, reasoning_content ---------
+# --- request shape: effort omit, NativeOutput, reasoning_content -----------
 
 
 def _mock_nim_model(
@@ -473,7 +476,7 @@ def _nim_agents(
         Role.PLANNER: mock,
         Role.BUILDER: TestModel(),
         Role.REVIEWER: mock,
-        Role.AUDITOR: TestModel(),
+        Role.AUDITOR: mock,
     }
     return build_role_agents(gate, config, models=models), gate
 
@@ -525,9 +528,21 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert len(seen) == 1
     body = seen[0]
     assert body["model"] == _NIM_MODEL
-    # Exact mode: PromptedOutput json_object, no strict schema,
-    # no final_result tool, no reasoning_effort enum.
-    assert body["response_format"] == {"type": "json_object"}
+    # Exact mode: NativeOutput strict json_schema carrying the
+    # nested Plan schema, no final_result tool, no
+    # reasoning_effort enum, no schema pasted into the prompt.
+    response_format = body["response_format"]
+    assert response_format["type"] == "json_schema"
+    json_schema = response_format["json_schema"]
+    assert json_schema["name"] == "Plan"
+    assert json_schema["strict"] is True
+    schema = json_schema["schema"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {
+        "files_touched", "acceptance_criteria", "scenarios", "approach",
+    }
+    assert {"FileChange", "Scenario"} <= set(schema["$defs"])
+    assert "$defs" not in json.dumps(body["messages"])
     assert "reasoning_effort" not in body
     tool_names = [
         t.get("function", {}).get("name") for t in body.get("tools", [])
@@ -547,6 +562,66 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert events[0].usd == Decimal(0)
     assert events[0].reasoning_tokens == 125
     assert events[0].cache_read_tokens == 5
+
+
+async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
+    # The other structured shapes through the same output_for
+    # path: fault-router single type, auditor union (wrapped in
+    # the generated result envelope). Builder shares the path;
+    # it is not run here (Coder needs the sandbox workspace).
+    seen: list[dict[str, Any]] = []
+    payloads = {
+        "FaultRoute": {"fault_target": "build", "quote": "must fix"},
+        "final_result": {
+            "result": {"kind": "None", "data": {"response": None}}
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        name = body["response_format"]["json_schema"]["name"]
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 0,
+            "model": _NIM_MODEL,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(payloads[name]),
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 5,
+                "total_tokens": 15,
+            },
+        })
+
+    agents, _gate = _nim_agents(handler)
+    with override_allow_model_requests(True):
+        route = await agents.fault_router.run(
+            "route it",
+            deps=AdmissionDeps(admission_id="issue-261", role=Role.REVIEWER),
+        )
+        prescription = await agents.auditor.run(
+            "audit it",
+            deps=AdmissionDeps(admission_id="issue-261", role=Role.AUDITOR),
+        )
+    assert route.output.fault_target.value == "build"
+    assert prescription.output is None
+    assert [
+        body["response_format"]["json_schema"]["name"] for body in seen
+    ] == ["FaultRoute", "final_result"]
+    for body in seen:
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["response_format"]["json_schema"]["strict"] is True
+        assert "reasoning_effort" not in body
+        tool_names = [
+            t.get("function", {}).get("name")
+            for t in body.get("tools", [])
+        ]
+        assert "final_result" not in tool_names
 
 
 def test_nim_judge_settings_omit_effort() -> None:

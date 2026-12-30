@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent, PromptedOutput, RunContext
+from pydantic_ai import Agent, NativeOutput, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -1324,15 +1324,20 @@ def build_role_agents(
         """Structured output mode per provider.
 
         Foundry keeps the existing tool-output contract. NIM
-        uses PromptedOutput: response_format json_object (the
-        shape smoke-verified on NIM) with the schema in the
-        prompt, not strict json_schema and not a final_result
-        tool the model was never verified to call (issue #261).
-        Content is the payload; reasoning_content rides as a
-        separate ThinkingPart and cannot corrupt the JSON.
+        uses NativeOutput strict=True: response_format
+        json_schema with the nested schema enforced by the
+        provider, no schema in the prompt and no final_result
+        tool. Strict nested schema verified live Dec 30, 2026
+        on qwen/qwen4-35b-a3b and
+        nvidia/nemotron-3-ultra-550b-a55b (issue #261). The
+        installed pydantic-ai OpenAI profile already reports
+        supports_json_schema_output for these model IDs, so no
+        profile override is needed. Content is the payload;
+        reasoning_content rides as a separate ThinkingPart and
+        cannot corrupt the JSON.
         """
         if is_nim(role, resolved[role]):
-            return PromptedOutput(default)
+            return NativeOutput(default, strict=True)
         return default
 
     judge_model: Model | None = None

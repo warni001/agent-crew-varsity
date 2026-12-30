@@ -1321,22 +1321,37 @@ def build_role_agents(
         return settings_for(role, resolved[role])
 
     def output_for(role: Role, default: Any) -> Any:
-        """Structured output mode per provider.
+        """Structured output mode per provider and role.
 
-        Foundry keeps the existing tool-output contract. NIM
-        uses NativeOutput strict=True: response_format
-        json_schema with the nested schema enforced by the
-        provider, no schema in the prompt and no final_result
-        tool. Strict nested schema verified live Dec 30, 2026
-        on qwen/qwen4-35b-a3b and
+        Foundry keeps the existing tool-output contract for
+        every role. NIM tool-free roles (planner,
+        fault-router, auditor) use NativeOutput strict=True:
+        response_format json_schema with the nested schema
+        enforced by the provider, no schema in the prompt and
+        no final_result tool. Strict nested schema verified
+        live Dec 30, 2026 on qwen/qwen4-35b-a3b and
         nvidia/nemotron-3-ultra-550b-a55b (issue #261). The
         installed pydantic-ai OpenAI profile already reports
         supports_json_schema_output for these model IDs, so no
         profile override is needed. Content is the payload;
         reasoning_content rides as a separate ThinkingPart and
         cannot corrupt the JSON.
+
+        Builder on NIM is the exception: plain BuildReport
+        tool-output (final_result alongside the Coder tools,
+        no response_format), the Foundry contract. Live
+        probes Dec 30, 2026: with tools plus response_format
+        json_schema strict=True, both qwen/qwen4-35b-a3b and
+        nvidia/nemotron-3-ultra-550b-a55b returned
+        finish=stop, tool_calls=None, and JSON claiming a.py
+        was read successfully (never read) -- strict
+        NativeOutput suppresses builder tool use on NIM, a
+        silent false-done. With tools (read_file +
+        final_result) and no response_format, both models
+        emitted the read_file tool call for a.py
+        (finish_reason=tool_calls, content None on Qwen).
         """
-        if is_nim(role, resolved[role]):
+        if role is not Role.BUILDER and is_nim(role, resolved[role]):
             return NativeOutput(default, strict=True)
         return default
 

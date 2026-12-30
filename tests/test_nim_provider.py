@@ -3,12 +3,17 @@
 No live NIM call: client wiring is construction-only, request
 shape runs through an httpx MockTransport, discovery IDs are
 injected. The exact structured-output mode is pinned here:
-NativeOutput strict=True (response_format json_schema, nested
-schema enforced by the provider; verified live Dec 30, 2026 on
-qwen/qwen4-35b-a3b and nvidia/nemotron-3-ultra-550b-a55b), no
-reasoning_effort, no final_result tool, no schema in the
-prompt, reasoning_content as a separate ThinkingPart, content
-as the payload.
+tool-free roles use NativeOutput strict=True (response_format
+json_schema, nested schema enforced by the provider; verified
+live Dec 30, 2026 on qwen/qwen4-35b-a3b and
+nvidia/nemotron-3-ultra-550b-a55b), no reasoning_effort, no
+final_result tool, no schema in the prompt, reasoning_content
+as a separate ThinkingPart, content as the payload. Builder
+keeps plain BuildReport tool-output (Coder tools +
+final_result, no response_format): live probes Dec 30, 2026
+showed strict json_schema suppressing tool use on both models
+(finish=stop, tool_calls=None, JSON claiming a.py was read),
+while tools with no response_format made both call read_file.
 """
 
 import json
@@ -30,6 +35,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai.workspaces.local import LocalWorkspaceBackend
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
@@ -462,7 +468,7 @@ def _mock_nim_model(
 
 
 def _nim_agents(
-    handler: Any, *, judge: bool = False
+    handler: Any, *, judge: bool = False, builder_nim: bool = False
 ) -> tuple[Any, SpendGate]:
     config = nim_config(judge=RoleModelConfig(
         deployment=_NIM_MODEL, provider="nvidia-nim",
@@ -474,7 +480,7 @@ def _nim_agents(
     mock = _mock_nim_model(handler)
     models: dict[Role, Model] = {
         Role.PLANNER: mock,
-        Role.BUILDER: TestModel(),
+        Role.BUILDER: mock if builder_nim else TestModel(),
         Role.REVIEWER: mock,
         Role.AUDITOR: mock,
     }
@@ -565,10 +571,10 @@ async def test_nim_planner_request_shape_and_reasoning_content(
 
 
 async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
-    # The other structured shapes through the same output_for
-    # path: fault-router single type, auditor union (wrapped in
-    # the generated result envelope). Builder shares the path;
-    # it is not run here (Coder needs the sandbox workspace).
+    # The other tool-free structured shapes through the same
+    # output_for path: fault-router single type, auditor union
+    # (wrapped in the generated result envelope). Builder is
+    # the exception, pinned separately below.
     seen: list[dict[str, Any]] = []
     payloads = {
         "FaultRoute": {"fault_target": "build", "quote": "must fix"},
@@ -622,6 +628,76 @@ async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
             for t in body.get("tools", [])
         ]
         assert "final_result" not in tool_names
+
+
+async def test_nim_builder_tool_output_no_response_format(
+    tmp_path: Path,
+) -> None:
+    # Builder exception (live probes Dec 30, 2026, both
+    # qwen/qwen4-35b-a3b and nvidia/nemotron-3-ultra-550b-a55b):
+    # strict json_schema suppresses tool use (silent
+    # false-done); tools with no response_format call read_file.
+    # So builder on NIM keeps the Foundry contract: Coder tools
+    # plus final_result, no response_format.
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        # Builder runs streamed; answer with SSE chunks carrying
+        # one final_result tool call.
+        def chunk(delta: dict[str, Any], finish: Any = None) -> str:
+            return "data: " + json.dumps({
+                "id": "x", "object": "chat.completion.chunk",
+                "created": 0, "model": _NIM_MODEL,
+                "choices": [{
+                    "index": 0, "delta": delta, "finish_reason": finish,
+                }],
+            }) + "\n\n"
+
+        arguments = json.dumps({"summary": "done", "scope_expansions": []})
+        body = (
+            chunk({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": "call-1", "type": "function",
+                "function": {"name": "final_result", "arguments": ""},
+            }]})
+            + chunk({"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": arguments},
+            }]})
+            + chunk({}, finish="tool_calls")
+            + "data: " + json.dumps({
+                "id": "x", "object": "chat.completion.chunk",
+                "created": 0, "model": _NIM_MODEL, "choices": [],
+                "usage": {
+                    "prompt_tokens": 10, "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            }) + "\n\n"
+            + "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200, content=body,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    agents, _gate = _nim_agents(handler, builder_nim=True)
+    with override_allow_model_requests(True):
+        result = await agents.builder.run(
+            "build it",
+            deps=AdmissionDeps(admission_id="issue-261", role=Role.BUILDER),
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+    assert result.output.summary == "done"
+    assert len(seen) == 1
+    body = seen[0]
+    assert body["model"] == _NIM_MODEL
+    assert "response_format" not in body
+    assert "reasoning_effort" not in body
+    tool_names = [
+        t.get("function", {}).get("name") for t in body.get("tools", [])
+    ]
+    assert "final_result" in tool_names
+    assert "read_file" in tool_names
 
 
 def test_nim_judge_settings_omit_effort() -> None:

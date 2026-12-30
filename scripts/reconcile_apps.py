@@ -31,6 +31,16 @@ the previous release was restored, 2 cannot verify (smoke Job
 could not start or be read; no rollback on an unverifiable
 signal, matching rollback_watch.py).
 
+Release manifest (Wave 0 deployment slice, manifest first): a
+control-partition row in the spend table records desired,
+verified, in-progress, and rejected (smoke-failed) target sets.
+The reconciler writes in-progress before rolling, verified only
+after smoke succeeds, and rejected after a rollback, so an
+interrupted or failed roll is visible state instead of folklore
+and a rejected release is not re-rolled on the next wake-up.
+If the manifest cannot be read or written, the roll defers:
+never roll unrecorded.
+
 shortcut: an admission claimed between the last liveness check
 and an app update can still be rolled under; upgrade to a
 claim-side fence (admission refuses to claim while a roll is
@@ -248,6 +258,71 @@ def _admission_payloads(runner, rg: str) -> list[str]:
     ]
 
 
+def _table(runner, rg: str) -> tuple[str, str]:
+    table_url = _env_value(
+        runner, rg, "job", "ca-varsity-task", "VARSITY_SPEND_TABLE_URL"
+    )
+    parsed = urlparse(table_url)
+    account = (parsed.hostname or "").split(".")[0]
+    table = parsed.path.strip("/")
+    if not account or not table:
+        raise RuntimeError(f"cannot derive spend table from {table_url!r}")
+    return account, table
+
+
+def _table_cmd(runner, rg: str, base: list[str]) -> str:
+    try:
+        return runner([*base, "--auth-mode", "login"])
+    except RuntimeError:
+        # Same fallback as the liveness read: account key via
+        # ARM, environment only, never argv, never printed.
+        account = base[base.index("--account-name") + 1]
+        key = runner(
+            ["az", "storage", "account", "keys", "list",
+             "-g", rg, "-n", account, "--query", "[0].value", "-o", "tsv"]
+        ).strip()
+        if not key:
+            raise RuntimeError("storage account key list returned nothing")
+        return runner(base, env={"AZURE_STORAGE_KEY": key})
+
+
+_MANIFEST_ROW = "release-manifest"
+
+
+def manifest_read(runner, rg: str) -> dict:
+    account, table = _table(runner, rg)
+    out = _table_cmd(runner, rg, [
+        "az", "storage", "entity", "query",
+        "--account-name", account, "--table-name", table,
+        "--filter",
+        f"PartitionKey eq 'control' and RowKey eq '{_MANIFEST_ROW}'",
+        "--query", "items", "-o", "json",
+    ])
+    entities = json.loads(out)
+    if not isinstance(entities, list) or not entities:
+        return {}
+    entity = entities[0]
+    payload = "".join(
+        str(entity[k]) for k in sorted(entity) if k.startswith("Payload")
+    ) or str(entity.get("payload") or "")
+    record = json.loads(payload)
+    if not isinstance(record, dict):
+        raise RuntimeError("release manifest is not an object")
+    return record
+
+
+def manifest_write(runner, rg: str, record: dict, now) -> None:
+    account, table = _table(runner, rg)
+    record = {**record, "updated_at": now().isoformat()}
+    _table_cmd(runner, rg, [
+        "az", "storage", "entity", "merge",
+        "--account-name", account, "--table-name", table,
+        "--entity", "PartitionKey=control", f"RowKey={_MANIFEST_ROW}",
+        f"Payload00={json.dumps(record, sort_keys=True)}",
+    ])
+
+
+
 def _receiver_revision(runner, rg: str) -> str:
     revision = runner(
         ["az", "containerapp", "revision", "list",
@@ -288,6 +363,11 @@ def _restore(runner, rg: str, previous: dict[str, str],
             runner(cmd)
         except RuntimeError as exc:
             if "deactivate" in cmd and "(ResourceNotFound)" in str(exc):
+                return
+            if "(RevisionAlreadyInRequestedState)" in str(exc):
+                # Dec 29 2026: concurrent deploy moved revisions
+                # under the rollback; already-active is the
+                # desired end state, not a failure.
                 return
             errors.append(f"{label}: {exc}")
 
@@ -380,6 +460,26 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         print("apps already run the Job-template images; no-op.")
         return EXIT_OK
     try:
+        manifest = manifest_read(runner, rg)
+    except Exception as exc:
+        print(f"DEFERRED: cannot read release manifest ({exc}); "
+              "never roll unrecorded.", file=sys.stderr)
+        return EXIT_OK
+    if manifest.get("rejected") == targets:
+        print("DEFERRED: desired release was rejected by smoke; "
+              "a new merge must supersede it.")
+        return EXIT_OK
+    if manifest.get("in_progress") not in (None, targets):
+        print(f"note: interrupted roll of {manifest['in_progress']} "
+              "superseded by current desired release.")
+    manifest = {**manifest, "desired": targets, "in_progress": targets}
+    try:
+        manifest_write(runner, rg, manifest, now)
+    except Exception as exc:
+        print(f"DEFERRED: cannot write release manifest ({exc}); "
+              "never roll unrecorded.", file=sys.stderr)
+        return EXIT_OK
+    try:
         live = live_admissions(_admission_payloads(runner, rg), now())
     except Exception as exc:
         print(
@@ -433,11 +533,16 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         print(f"cannot verify rolled apps: {exc}", file=sys.stderr)
         return EXIT_CANNOT_VERIFY
     if verdict == "Succeeded":
+        manifest = {**manifest, "verified": targets,
+                    "in_progress": None, "rejected": None}
+        manifest_write(runner, rg, manifest, now)
         print(f"apps rolled {rolled}; smoke succeeded.")
         return EXIT_OK
     print(f"smoke {verdict}; rolling back to previous release.",
           file=sys.stderr)
     _restore(runner, rg, apps, previous_revision, new_revision)
+    manifest = {**manifest, "in_progress": None, "rejected": targets}
+    manifest_write(runner, rg, manifest, now)
     print("rolled back; restoration verified.", file=sys.stderr)
     return EXIT_ROLLED_BACK
 

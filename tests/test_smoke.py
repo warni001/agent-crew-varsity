@@ -4,13 +4,18 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+from azure.data.tables import TableEntity
+
 from test_table_store import FakeTable
 
 from varsity.operator import clear_unresolved, main as operator_main
 from varsity.smoke import run_smoke
 from varsity.store import AzureTableUnresolvedRequestStore, UnresolvedRequest
 
-ENV = {"FOUNDRY_ENDPOINT": "https://foundry.example.cognitiveservices.azure.com/"}
+ENV = {
+    "FOUNDRY_ENDPOINT": "https://foundry.example.cognitiveservices.azure.com/",
+    "CONTAINER_APP_JOB_EXECUTION_NAME": "ca-varsity-smoke-abc123",
+}
 
 
 async def _ok(_env: Mapping[str, str]) -> str:
@@ -126,3 +131,21 @@ async def test_operator_clear_audit_atomic_on_table_failure() -> None:
     ]
     assert len(audits) == 1
     assert audits[0]["PartitionKey"] == "spend-unresolved"
+
+
+async def test_smoke_wrong_execution_identity_fails() -> None:
+    """Issue #229: a probe read back under another execution fails."""
+
+    class WrongIdentityTable(FakeTable):
+        async def get_entity(self, partition_key: str, row_key: str) -> TableEntity:
+            entity = await super().get_entity(partition_key, row_key)
+            entity["execution"] = "ca-varsity-smoke-other"
+            return entity
+
+    assert await run_smoke(ENV, table_client=WrongIdentityTable(), model_call=_ok) == 1
+
+
+async def test_smoke_without_execution_identity_fails() -> None:
+    """Issue #229: no execution identity, no generic pass."""
+    env = {"FOUNDRY_ENDPOINT": ENV["FOUNDRY_ENDPOINT"]}
+    assert await run_smoke(env, table_client=FakeTable(), model_call=_ok) == 1

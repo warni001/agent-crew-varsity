@@ -723,10 +723,11 @@ def _split_repo(repo: str) -> tuple[str, str]:
 class GitHubClient:
     """Typed GitHub surface for the pipeline; fence protocol included.
 
-    shortcut: pagination not followed (per_page=100; truncation
-    raises instead of returning a subset) except list_issue_comments,
-    whose settlement marker must be found at any depth; upgrade the
-    rest to page following if a crew list ever exceeds 100 entries.
+    shortcut: pagination not followed for list_pull_requests_by_head
+    and list_check_runs (per_page=100; truncation raises instead of
+    returning a subset); issue discovery, comments, and reviews
+    paginate to exhaustion. Upgrade the rest to page following if a
+    crew list ever exceeds 100 entries.
     """
 
     def __init__(
@@ -828,21 +829,31 @@ class GitHubClient:
     async def list_issues(
         self, repo: str, *, label: str, state: str = "open"
     ) -> list[Issue]:
-        """Issues carrying ``label`` (receiver startup-pull / liveness)."""
-        # shortcut: first 100 only, pagination not followed; upgrade
-        # to paginated listing if open crew-task issues pass 100.
+        """Issues carrying ``label`` (receiver startup-pull / liveness).
+
+        Paginated to exhaustion (issue #229): admission discovery
+        reading one page silently never admits issue 101.
+        """
         _split_repo(repo)
-        query = urllib.parse.urlencode(
-            {"labels": label, "state": state, "per_page": 100}
-        )
-        response = await self._request(
-            "GET",
-            f"/repos/{repo}/issues?{query}",
-            idempotent=True,
-            context=f"list issues {repo} label={label}",
-        )
-        issues = [Issue.model_validate(item) for item in response.json()]
-        return [issue for issue in issues if issue.pull_request is None]
+        issues: list[Issue] = []
+        page = 1
+        while True:
+            query = urllib.parse.urlencode(
+                {"labels": label, "state": state, "per_page": 100, "page": page}
+            )
+            response = await self._request(
+                "GET",
+                f"/repos/{repo}/issues?{query}",
+                idempotent=True,
+                context=f"list issues {repo} label={label}",
+            )
+            batch = [Issue.model_validate(item) for item in response.json()]
+            # Page fullness is the raw batch: a full page of PRs
+            # (filtered below) still has a next page.
+            issues.extend(issue for issue in batch if issue.pull_request is None)
+            if len(batch) < 100:
+                return issues
+            page += 1
 
     async def list_issue_comments(self, repo: str, number: int) -> list[Comment]:
         """Issue comments, oldest first (settlement marker check).

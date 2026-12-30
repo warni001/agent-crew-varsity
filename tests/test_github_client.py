@@ -879,6 +879,34 @@ async def test_list_issues_and_comments_for_settlement() -> None:
     assert "labels=crew-task" in transport.calls[1].url
 
 
+async def test_list_issues_paginates_past_page_one() -> None:
+    """Issue #229: admission discovery finds issues past page one."""
+
+    def issue(index: int) -> dict[str, Any]:
+        return {
+            "number": index,
+            "title": f"Task {index}",
+            "body": "Body",
+            "state": "open",
+            "labels": [{"name": "crew-task"}],
+            "html_url": f"https://example.invalid/issues/{index}",
+            "updated_at": NOW.isoformat(),
+        }
+
+    def handler(call: Call) -> HttpResponse:
+        if "page=2" in call.url:
+            return _json(200, [issue(101)])
+        return _json(200, [issue(i) for i in range(1, 101)])
+
+    client, transport = _client(_with_mint(handler))
+    issues = await client.list_issues(REPO, label="crew-task")
+    assert [item.number for item in issues] == list(range(1, 102))
+    pages = [call.url for call in transport.calls if "/issues?" in call.url]
+    assert len(pages) == 2
+    assert "page=1" in pages[0]
+    assert "page=2" in pages[1]
+
+
 async def test_list_issue_comments_paginates_past_page_one() -> None:
     """Issue #11: settlement marker on page two must be found."""
 

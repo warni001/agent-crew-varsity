@@ -252,6 +252,25 @@ class Prescription(_Contract):
     prescribed_change: str
 
 
+# Evidence size bounds (issue #229): the caps settlement's comment
+# render already applied, now also the journal bound, so an outcome
+# row cannot grow unbounded evidence. Not owner numbers: they bound
+# text size, never spend/delete/kill. Truncation is always marked.
+EVIDENCE_ERROR_MAX_CHARS = 4000
+EVIDENCE_REPORT_MAX_CHARS = 12000
+EVIDENCE_TEST_OUTPUT_MAX_CHARS = 4000
+
+
+def bound_evidence(text: str, cap: int, *, tail: bool = False) -> str:
+    """``text`` capped at ``cap`` chars, truncation marked in-band."""
+    if len(text) <= cap:
+        return text
+    marker = f"[truncated: evidence exceeded {cap} chars]"
+    if tail:
+        return marker + "\n" + text[-(cap - len(marker) - 1) :]
+    return text[: cap - len(marker) - 1] + "\n" + marker
+
+
 class TaskStatus(StrEnum):
     READY = "ready"
     ARMED = "armed"

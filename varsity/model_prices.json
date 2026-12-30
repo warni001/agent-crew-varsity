@@ -87,6 +87,22 @@
           "cached_input_per_million": "0.006"
         }
       ]
+    },
+    "gpt-5.4-mini": {
+      "format": "OpenAI",
+      "model": "gpt-5.4-mini",
+      "version": "2026-03-17",
+      "endpoint": "responses",
+      "tiered": false,
+      "capacity_unit": "tpm-thousands",
+      "tiers": [
+        {
+          "min_input_tokens": 0,
+          "input_per_million": "0.825",
+          "output_per_million": "4.95",
+          "cached_input_per_million": "0.0825"
+        }
+      ]
     }
   },
   "catalog_names": {
@@ -100,6 +116,7 @@
     "gpt-6.3-astra-2026-12-11": "gpt-6.3-astra",
     "gpt-6-luna-2026-09-22": "gpt-6-luna",
     "DeepSeek-V4.1-Flash-1017-2026-10-17": "deepseek-v4.1-flash-1017",
-    "DeepSeek-V4.1-Flash-1017": "deepseek-v4.1-flash-1017"
+    "DeepSeek-V4.1-Flash-1017": "deepseek-v4.1-flash-1017",
+    "gpt-5.4-mini-2026-03-17": "gpt-5.4-mini"
   }
 }

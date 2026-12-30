@@ -51,6 +51,9 @@ def tiered_items() -> list[CatalogItem]:
         ("DeepSeek V4.1 Flash 1017 Inp Gl 1M Tokens", "0.3"),
         ("DeepSeek V4.1 Flash 1017 Ch Inp Gl 1M Tokens", "0.006"),
         ("DeepSeek V4.1 Flash 1017 Outp Gl 1M Tokens", "1.2"),
+        ("gpt-5.4-mini Inp Gl 1M Tokens", "0.825"),
+        ("gpt-5.4-mini Ch Inp Gl 1M Tokens", "0.0825"),
+        ("gpt-5.4-mini Outp Gl 1M Tokens", "4.95"),
     ]
     return [item(meter, price) for meter, price in rows]
 

@@ -289,3 +289,32 @@ def test_malformed_manifest_response_fails_closed() -> None:
     state["manifest_raw"] = '{"unexpected": true}'
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert all(OLD in image for image in state["apps"].values())
+
+
+def test_table_login_failure_surfaces_no_account_key_fallback() -> None:
+    # Dec 29, 2026: key auth is disabled on the storage
+    # account; the account-key fallback was dead and masked
+    # the real manifest-write failure. Login failure must
+    # surface, and no key fetch may be attempted.
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], env: dict[str, str] | None = None) -> str:
+        calls.append(cmd)
+        joined = " ".join(cmd)
+        if "VARSITY_SPEND_TABLE_URL" in joined:
+            return "https://stexample.table.core.windows.net/VarsitySpend"
+        raise RuntimeError("login auth failed")
+
+    for read in (reconcile_apps.manifest_read,
+                 reconcile_apps._admission_payloads):
+        try:
+            read(run, "rg")
+        except RuntimeError as exc:
+            assert "login auth failed" in str(exc)
+        else:
+            raise AssertionError("login failure did not surface")
+    assert not any("keys" in cmd for cmd in calls)
+    assert all(
+        "--auth-mode" in cmd and "login" in cmd
+        for cmd in calls if "storage" in cmd
+    )

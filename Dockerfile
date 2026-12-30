@@ -46,6 +46,7 @@
 # Pinned by digest (Dec 29, 2026): a floating tag busts every
 # layer below it whenever Docker Hub republishes, rustup
 # included. Bump deliberately.
+ARG SEED_IMAGE
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -137,9 +138,21 @@ RUN apt-get update \
 COPY --from=dev-deps --chown=varsity:varsity /app/.venv ./.venv
 COPY --chown=varsity:varsity pyproject.toml uv.lock ./
 
+# Mypy cache seed (Dec 29, 2026): previous published sandbox
+# image, resolved by the workflow from the latest successful
+# images run on main and passed as SEED_IMAGE. Cache mounts do
+# not survive ephemeral runners; seeding from the registry
+# makes the bake incremental instead of cold.
+FROM ${SEED_IMAGE} AS mypy-seed
+# Seed images published before the bake left its cache mount
+# carry no .mypy_cache in the image; create it so the copy
+# below works across the transition.
+RUN mkdir -p /app/.mypy_cache
+
 FROM sandbox-tools AS sandbox
 
 COPY --chown=varsity:varsity varsity ./varsity
+COPY --from=mypy-seed --chown=varsity:varsity /app/.mypy_cache ./.mypy_cache
 
 USER varsity
 
@@ -154,8 +167,7 @@ USER varsity
 # expensive-ish layer a code change legitimately re-runs.
 RUN --mount=type=cache,target=/home/varsity/.cache/uv,uid=999,gid=999 \
     uv sync --frozen
-RUN --mount=type=cache,target=/app/.mypy_cache,uid=999,gid=999 \
-    .venv/bin/mypy --strict varsity
+RUN .venv/bin/mypy --strict varsity
 
 COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 
@@ -212,13 +224,13 @@ COPY --from=rust-tools --chown=varsity:varsity /home/varsity/.cargo /home/varsit
 USER varsity
 
 COPY --chown=varsity:varsity varsity ./varsity
+COPY --from=mypy-seed --chown=varsity:varsity /app/.mypy_cache ./.mypy_cache
 
 # Same final layers as sandbox: project install + mypy bake,
 # keyed on the code only. Toolchain layers above stay cached.
 RUN --mount=type=cache,target=/home/varsity/.cache/uv,uid=999,gid=999 \
     uv sync --frozen
-RUN --mount=type=cache,target=/app/.mypy_cache,uid=999,gid=999 \
-    .venv/bin/mypy --strict varsity
+RUN .venv/bin/mypy --strict varsity
 
 COPY --chown=varsity:varsity ponytail.md ponytail-review.md README.md ./
 

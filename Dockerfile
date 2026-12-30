@@ -207,6 +207,7 @@ RUN apt-get update \
 COPY --from=rust-tools --chown=varsity:varsity /home/varsity/.rustup /home/varsity/.rustup
 COPY --from=rust-tools --chown=varsity:varsity /home/varsity/.cargo /home/varsity/.cargo
 
+USER varsity
 
 COPY --chown=varsity:varsity varsity ./varsity
 

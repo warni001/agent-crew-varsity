@@ -92,6 +92,12 @@ RECEIVER = "ca-varsity-receiver"
 # Counting queued work as live would deadlock: the queue waits
 # for the roll, the roll waits for the queue.
 _ACTIVE = frozenset({"starting", "running", "outcome_recorded"})
+# Every status control.py AdmissionStatus can write. Anything
+# else is unknown state and fails closed: treated as live work
+# (Wave 0 deployment slice, issue #218).
+_KNOWN = _ACTIVE | frozenset(
+    {"pending_fence", "admitted", "start_failed", "refused", "settled"}
+)
 _STARTING_STALE = timedelta(minutes=5)
 _CLAIM_STALE = timedelta(minutes=65)
 _IMAGE_RE = re.compile(r"^[\w./-]+(?::[\w.-]+)?@sha256:[0-9a-f]{64}$")
@@ -190,7 +196,16 @@ def live_admissions(payloads: list[str], now: datetime) -> list[str]:
         except (TypeError, ValueError):
             live.append("<unparseable admission row>")
             continue
+        if not isinstance(record, dict):
+            live.append("<incomplete admission row>")
+            continue
         status = record.get("status")
+        if status not in _KNOWN:
+            live.append(
+                f"<unknown status {status!r} "
+                f"{record.get('admission_id') or ''}>".strip()
+            )
+            continue
         if status not in _ACTIVE:
             continue
         if status == "starting":

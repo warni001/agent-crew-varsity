@@ -251,3 +251,22 @@ def test_expired_deployment_lease_is_taken_over() -> None:
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert state["manifest"]["verified"] == _targets(NEW)
     assert state["manifest"]["lock_owner"] is None
+
+
+def test_unknown_admission_status_fails_closed() -> None:
+    state = _state()
+    state["admissions"] = [{
+        "admission_id": "adm-weird",
+        "status": "some_future_status",
+        "updated_at": NOW.isoformat(),
+    }]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(OLD in image for image in state["apps"].values())
+    assert not any("update" in cmd for cmd in state["calls"])
+
+
+def test_missing_admission_status_fails_closed() -> None:
+    state = _state()
+    state["admissions"] = [{"admission_id": "adm-blank"}]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(OLD in image for image in state["apps"].values())

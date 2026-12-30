@@ -23,6 +23,7 @@ import hashlib
 import io
 import logging
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -751,27 +752,40 @@ print(digest.hexdigest())
 """
 
 
-def make_checkout_archive(checkout: Path) -> bytes:
-    """Tar.gz of a pipeline checkout, safe to hand the sandbox.
+def _tree_archive(root: Path, *, include_git: bool) -> bytes:
+    """The one archive/symlink/.env policy (issue #225).
 
-    .git travels (the builder may diff/commit locally), but every
-    .git/**/config is sanitized for known credential shapes.
-    .env* (except the tracked non-secret .env.example, issue #75),
-    secrets paths, and known secret filenames never ship.
+    Checkout delivery and export both build through here, so a
+    path cannot be excluded one way and included the other:
+    archive-excluded paths (.env* except the tracked non-secret
+    .env.example, issue #75; secrets paths; known secret
+    filenames; generated dirs) never travel either direction, and
+    absolute/escaping symlinks are dropped either direction.
+    The single deliberate asymmetry is ``include_git``: checkout
+    delivery carries .git (the builder may diff/commit locally)
+    with every .git/**/config sanitized for known credential
+    shapes; export excludes .git because the pipeline owns git.
+    Protected paths outside the excluded set (.github/workflows/*,
+    .envrc, *.pem, *.key) travel both ways so the importer can
+    tell unchanged from changed.
+
+    shortcut: archives are built whole in memory and export is
+    capped by one RPC message, upgrade to streamed/chunked
+    transfer when a real tree exceeds the message cap.
+    shortcut: absolute/escaping symlinks are dropped from
+    archives, upgrade to a deletion/rename manifest when a task
+    must preserve them explicitly.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for path in sorted(checkout.rglob("*")):
-            rel = path.relative_to(checkout)
+        for path in sorted(root.rglob("*")):
+            rel = path.relative_to(root)
             parts = rel.parts
-            # Archive-excluded paths never ship, except top-level
-            # .git, which travels sanitized (see docstring).
-            if is_archive_excluded_path(rel.as_posix()) and parts[0] != ".git":
+            if is_archive_excluded_path(rel.as_posix()) and not (
+                include_git and parts[0] == ".git"
+            ):
                 continue
-            if path.is_symlink() and not is_safe_archive_symlink(checkout, path):
-                # shortcut: absolute/escaping symlinks are dropped from
-                # archives, upgrade to a deletion/rename manifest when a
-                # task must preserve them explicitly.
+            if path.is_symlink() and not is_safe_archive_symlink(root, path):
                 continue
             if _is_git_config(parts) and path.is_file() and not path.is_symlink():
                 data = sanitize_git_config(path.read_text()).encode()
@@ -783,32 +797,14 @@ def make_checkout_archive(checkout: Path) -> bytes:
     return buffer.getvalue()
 
 
+def make_checkout_archive(checkout: Path) -> bytes:
+    """Tar.gz of a pipeline checkout, safe to hand the sandbox."""
+    return _tree_archive(checkout, include_git=True)
+
+
 def export_tree_archive(root: Path) -> bytes:
-    """Tar.gz of the worked tree, .git excluded (pipeline owns git).
-
-    # shortcut: archives are built whole in memory and export is
-    # capped by one RPC message, upgrade to streamed/chunked transfer
-    # when a real tree exceeds the message cap.
-
-    Archive-excluded paths never travel back (a builder-planted
-    .env must not land in the pipeline checkout, and their absence
-    is not a deletion). Protected paths travel so the importer can
-    accept them unchanged and reject changes or deletions;
-    .env.example travels as ordinary config (issue #75).
-    """
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for path in sorted(root.rglob("*")):
-            rel = path.relative_to(root)
-            if is_archive_excluded_path(rel.as_posix()):
-                continue
-            if path.is_symlink() and not is_safe_archive_symlink(root, path):
-                # shortcut: absolute/escaping symlinks are dropped from
-                # archives, upgrade to a deletion/rename manifest when a
-                # task must preserve them explicitly.
-                continue
-            tar.add(path, arcname=rel.as_posix(), recursive=False)
-    return buffer.getvalue()
+    """Tar.gz of the worked tree, .git excluded (pipeline owns git)."""
+    return _tree_archive(root, include_git=False)
 
 
 def extract_tree_archive(data: bytes, dest: Path) -> None:
@@ -821,8 +817,19 @@ def extract_tree_archive(data: bytes, dest: Path) -> None:
             if PurePosixPath(member.name).is_absolute() or ".." in parts:
                 raise ValueError(f"archive member escapes destination: {member.name!r}")
             if member.issym() or member.islnk():
+                # Same verdict as the exporter's is_safe_archive_symlink
+                # (issue #225): a link is safe iff it resolves inside
+                # the tree. Symlink targets are relative to the
+                # member's directory (a/b -> ../c stays inside);
+                # hardlink targets are archive-root relative.
                 link = PurePosixPath(member.linkname)
-                if link.is_absolute() or ".." in link.parts:
+                base = (
+                    PurePosixPath(member.name).parent
+                    if member.issym()
+                    else PurePosixPath(".")
+                )
+                resolved = posixpath.normpath(str(base / link))
+                if link.is_absolute() or resolved == ".." or resolved.startswith("../"):
                     raise ValueError(f"archive link escapes destination: {member.name!r}")
             target = root.joinpath(*parts)
             if root not in target.resolve().parents and target.resolve() != root:

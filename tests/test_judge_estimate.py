@@ -21,7 +21,9 @@ from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 from varsity.agents import (
     JUDGE_DEFAULT_DEPLOYMENT,
     JUDGE_DEFAULT_EFFORT,
-    JUDGE_WINDOW,
+    JUDGE_DEFAULT_EVERY,
+    JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
+    JUDGE_DEFAULT_WINDOW_TOKENS,
     AgentConfig,
     build_builder_agent,
     build_role_agents,
@@ -124,7 +126,12 @@ def test_gated_builder_has_charged_judge() -> None:
         if type(capability).__name__ == "_ChargedTrajectoryJudge"
     )
     assert judge.deployment == JUDGE_DEFAULT_DEPLOYMENT
-    assert JUDGE_WINDOW == 20_000
+    assert JUDGE_DEFAULT_WINDOW_TOKENS == 20_000
+    assert judge.window == 20_000
+    assert JUDGE_DEFAULT_EVERY == 1
+    assert judge.every == 1
+    assert JUDGE_DEFAULT_SPEND_THRESHOLD_USD == Decimal("0.20")
+    assert judge.spend_threshold_usd == Decimal("0.20")
 
 
 async def test_judge_actual_usage_charges_gate_and_ledger() -> None:

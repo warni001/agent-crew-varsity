@@ -73,6 +73,11 @@ param reviewerReasoningEffort = readEnvironmentVariable('VARSITY_REVIEWER_REASON
 param auditorReasoningEffort = readEnvironmentVariable('VARSITY_AUDITOR_REASONING_EFFORT', '')
 param judge = readEnvironmentVariable('VARSITY_JUDGE', 'off')
 param judgeReasoningEffort = readEnvironmentVariable('VARSITY_JUDGE_REASONING_EFFORT', 'medium')
+// Judge trigger tuning (issue #240); defaults preserve today
+// (0.20 / 20000 / 1). Runtime validates positive, fails loud.
+param judgeSpendThresholdUsd = readEnvironmentVariable('VARSITY_JUDGE_SPEND_THRESHOLD_USD', '0.20')
+param judgeWindowTokens = readEnvironmentVariable('VARSITY_JUDGE_WINDOW_TOKENS', '20000')
+param judgeEvery = readEnvironmentVariable('VARSITY_JUDGE_EVERY', '1')
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,

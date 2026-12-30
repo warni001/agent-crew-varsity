@@ -5,6 +5,7 @@ enforces) that varsity had diverged from while its fakes stayed
 green. See docs/azure-shape-audit.md for the per-surface table.
 """
 
+from decimal import Decimal
 import io
 import json
 import re
@@ -200,7 +201,7 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     # VARSITY_ROLE_REASONING_EFFORT in .env, clamped at runtime
     # to each deployment's discovered supported efforts).
     assert re.findall(
-        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT)'",
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT|VARSITY_JUDGE_SPEND_THRESHOLD_USD|VARSITY_JUDGE_WINDOW_TOKENS|VARSITY_JUDGE_EVERY)'",
         declared_env,
     ) == [
         "VARSITY_PLANNER_MODEL",
@@ -214,6 +215,9 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         "VARSITY_JUDGE",
         "VARSITY_JUDGE_MODEL",
         "VARSITY_JUDGE_REASONING_EFFORT",
+        "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
+        "VARSITY_JUDGE_WINDOW_TOKENS",
+        "VARSITY_JUDGE_EVERY",
     ]
     assert re.search(
         r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeDeployment", declared_env
@@ -222,6 +226,14 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         r"name: 'VARSITY_JUDGE_REASONING_EFFORT',?\s+value: judgeReasoningEffort",
         declared_env,
     ) is not None
+    for env_name, param_name in (
+        ("VARSITY_JUDGE_SPEND_THRESHOLD_USD", "judgeSpendThresholdUsd"),
+        ("VARSITY_JUDGE_WINDOW_TOKENS", "judgeWindowTokens"),
+        ("VARSITY_JUDGE_EVERY", "judgeEvery"),
+    ):
+        assert re.search(
+            rf"name: '{env_name}',?\s+value: {param_name}", declared_env
+        ) is not None
     judge_setting = re.search(
         r"^var judgeDeployment = judgeModel != '' \? judgeModel : '([^']+)'$",
         bicep,
@@ -256,6 +268,16 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     literals["VARSITY_JUDGE"] = judge_switch[1]
     literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
     literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]
+    for env_name, param_name in (
+        ("VARSITY_JUDGE_SPEND_THRESHOLD_USD", "judgeSpendThresholdUsd"),
+        ("VARSITY_JUDGE_WINDOW_TOKENS", "judgeWindowTokens"),
+        ("VARSITY_JUDGE_EVERY", "judgeEvery"),
+    ):
+        setting = re.search(
+            rf"^param {param_name} string = '([^']+)'$", bicep, re.MULTILINE
+        )
+        assert setting is not None
+        literals[env_name] = setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
         Role.PLANNER: "gpt-6-luna",
@@ -267,6 +289,9 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     assert config.judge_enabled is False
     assert config.judge.deployment == "gpt-6.3-astra"
     assert config.judge.reasoning_effort == "medium"
+    assert config.judge_spend_threshold_usd == Decimal("0.20")
+    assert config.judge_window_tokens == 20_000
+    assert config.judge_every == 1
     expected_effort = {
         Role.PLANNER: "max",
         Role.BUILDER: "max",

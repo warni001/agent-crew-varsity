@@ -14,7 +14,11 @@ from typing import Any
 import pytest
 
 from varsity.admission import ArmError, ArmJobClient
-from varsity.agents import AgentConfig
+from varsity.agents import (
+    JUDGE_DEFAULT_DEPLOYMENT,
+    ROLE_DEFAULT_MODEL,
+    AgentConfig,
+)
 from varsity.control import AzureTableControlStore, RowOperation
 from varsity.fence import AzureTableFenceStore, FenceRecord, FenceState
 from varsity.models import Role
@@ -189,8 +193,9 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     task_env = block.split("env: concat(sharedEnv, [", 1)[1].split("])", 1)[0]
     shared_env = bicep.split("var sharedEnvBase = [", 1)[1].split("\n]", 1)[0]
     declared_env = shared_env + task_env
-    # All four pipeline roles wire to the roleModel param (default
-    # Luna; VARSITY_ROLE_MODEL in .env selects another deployment)
+    # All four pipeline roles wire to roleDeployment (roleModel
+    # param, empty = default Luna; VARSITY_ROLE_MODEL in .env
+    # selects another deployment)
     # and to roleReasoningEffort (default max desired effort;
     # VARSITY_ROLE_REASONING_EFFORT in .env, clamped at runtime
     # to each deployment's discovered supported efforts).
@@ -211,14 +216,16 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         "VARSITY_JUDGE_REASONING_EFFORT",
     ]
     assert re.search(
-        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeModel", declared_env
+        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeDeployment", declared_env
     ) is not None
     assert re.search(
         r"name: 'VARSITY_JUDGE_REASONING_EFFORT',?\s+value: judgeReasoningEffort",
         declared_env,
     ) is not None
     judge_setting = re.search(
-        r"^param judgeModel string = '([^']+)'$", bicep, re.MULTILINE
+        r"^var judgeDeployment = judgeModel != '' \? judgeModel : '([^']+)'$",
+        bicep,
+        re.MULTILINE,
     )
     assert judge_setting is not None
     judge_effort_setting = re.search(
@@ -228,7 +235,11 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
     judge_switch = re.search(r"^param judge string = '([^']+)'$", bicep, re.MULTILINE)
     assert judge_switch is not None
-    role_setting = re.search(r"^param roleModel string = '([^']+)'$", bicep, re.MULTILINE)
+    role_setting = re.search(
+        r"^var roleDeployment = roleModel != '' \? roleModel : '([^']+)'$",
+        bicep,
+        re.MULTILINE,
+    )
     assert role_setting is not None
     for name in ("VARSITY_PLANNER_MODEL", "VARSITY_BUILDER_MODEL",
                  "VARSITY_REVIEWER_MODEL", "VARSITY_AUDITOR_MODEL"):
@@ -266,3 +277,115 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         role_config = config.for_role(role)
         assert role_config.deployment == deployment
         assert role_config.reasoning_effort == expected_effort[role]
+
+
+def test_model_defaults_have_one_home() -> None:
+    # Issue #241: ROLE_DEFAULT_MODEL / JUDGE_DEFAULT_DEPLOYMENT
+    # in varsity/agents.py are the one home. Every other layer
+    # derives, falls through empty, or -- bicep's structural
+    # var fallback, the one copy a template applied without
+    # deploy.sh still needs -- is pinned here so drift fails.
+    root = _BICEP.parents[1]
+    bicep = _BICEP.read_text()
+    role_fallback = re.search(
+        r"^var roleDeployment = roleModel != '' \? roleModel : '([^']+)'$",
+        bicep,
+        re.MULTILINE,
+    )
+    judge_fallback = re.search(
+        r"^var judgeDeployment = judgeModel != '' \? judgeModel : '([^']+)'$",
+        bicep,
+        re.MULTILINE,
+    )
+    assert role_fallback is not None and judge_fallback is not None
+    assert role_fallback[1] == ROLE_DEFAULT_MODEL
+    assert judge_fallback[1] == JUDGE_DEFAULT_DEPLOYMENT
+    # Params carry no default of their own: empty falls through.
+    assert "param roleModel string = ''" in bicep
+    assert "param judgeModel string = ''" in bicep
+    param = (root / "infra" / "main.bicepparam").read_text()
+    assert "readEnvironmentVariable('VARSITY_ROLE_MODEL', '')" in param
+    assert "readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')" in param
+    # deploy.sh derives unset selections from agents.py and its
+    # quota check uses the resolved selection; no re-typed name.
+    deploy = (root / "infra" / "deploy.sh").read_text()
+    assert "from varsity.agents import" in deploy
+    assert "ROLE_DEFAULT_MODEL" in deploy
+    assert "JUDGE_DEFAULT_DEPLOYMENT" in deploy
+    # .env.example shows the override, unset = the default.
+    example = (root / ".env.example").read_text()
+    assert "# VARSITY_ROLE_MODEL=" in example.splitlines()
+    assert "# VARSITY_JUDGE_MODEL=" in example.splitlines()
+    # No layer outside the home and the pinned bicep fallback
+    # re-types either default name.
+    for text in (deploy, param, example):
+        assert ROLE_DEFAULT_MODEL not in text
+        assert JUDGE_DEFAULT_DEPLOYMENT not in text
+    assert bicep.count(ROLE_DEFAULT_MODEL) == 1
+    assert bicep.count(JUDGE_DEFAULT_DEPLOYMENT) == 1
+
+
+def test_container_sizing_and_scale_are_params() -> None:
+    # Issue #246: sizing/scale are named params per workload
+    # class, defaults exactly the live values; no repeated
+    # literals left at the use sites.
+    bicep = _BICEP.read_text()
+    defaults = dict(
+        re.findall(r"^param (\w+) (?:string|int) = ('[^']*'|\d+)$", bicep, re.MULTILINE)
+    )
+    assert {name: defaults[name] for name in (
+        "runtimeCpu", "runtimeMemory", "sandboxCpu", "sandboxMemory",
+        "rustSandboxCpu", "rustSandboxMemory", "scaleMinReplicas",
+        "scaleMaxReplicas", "scaleCooldownPeriod", "scalePollingInterval",
+        "receiverConcurrentRequests", "sandboxConcurrentRequests",
+    )} == {
+        "runtimeCpu": "'0.5'", "runtimeMemory": "'1Gi'",
+        "sandboxCpu": "'2'", "sandboxMemory": "'4Gi'",
+        "rustSandboxCpu": "'2'", "rustSandboxMemory": "'4Gi'",
+        "scaleMinReplicas": "0", "scaleMaxReplicas": "1",
+        "scaleCooldownPeriod": "300", "scalePollingInterval": "30",
+        "receiverConcurrentRequests": "'100'",
+        "sandboxConcurrentRequests": "'1'",
+    }
+    # Use-site counts: runtime x5 (receiver/task job/reconcile/
+    # smoke/task app), sandbox x2 (job/app), rust x1; scale
+    # bounds x4 apps, cooldown/polling x3 (receiver sets neither).
+    for needle, count in (
+        ("cpu: json(runtimeCpu)", 5), ("memory: runtimeMemory", 5),
+        ("cpu: json(sandboxCpu)", 2), ("memory: sandboxMemory", 2),
+        ("cpu: json(rustSandboxCpu)", 1), ("memory: rustSandboxMemory", 1),
+        ("minReplicas: scaleMinReplicas", 4),
+        ("maxReplicas: scaleMaxReplicas", 4),
+        ("cooldownPeriod: scaleCooldownPeriod", 3),
+        ("pollingInterval: scalePollingInterval", 3),
+        ("concurrentRequests: receiverConcurrentRequests", 1),
+        ("concurrentRequests: sandboxConcurrentRequests", 2),
+    ):
+        assert bicep.count(needle) == count, needle
+    for literal in ("json('0.5')", "json('2')", "memory: '1Gi'",
+                    "memory: '4Gi'", "minReplicas: 0", "maxReplicas: 1",
+                    "cooldownPeriod: 300", "pollingInterval: 30",
+                    "concurrentRequests: '100'", "concurrentRequests: '1'"):
+        assert literal not in bicep, literal
+    # Deploy surfaces: bicepparam env wiring with the same
+    # defaults, deploy.sh allowlist + blank-unset, .env.example.
+    root = _BICEP.parents[1]
+    param = (root / "infra" / "main.bicepparam").read_text()
+    deploy = (root / "infra" / "deploy.sh").read_text()
+    example = (root / ".env.example").read_text()
+    for var, default in (
+        ("VARSITY_RUNTIME_CPU", "0.5"), ("VARSITY_RUNTIME_MEMORY", "1Gi"),
+        ("VARSITY_SANDBOX_CPU", "2"), ("VARSITY_SANDBOX_MEMORY", "4Gi"),
+        ("VARSITY_RUST_SANDBOX_CPU", "2"),
+        ("VARSITY_RUST_SANDBOX_MEMORY", "4Gi"),
+        ("VARSITY_SCALE_MIN_REPLICAS", "0"),
+        ("VARSITY_SCALE_MAX_REPLICAS", "1"),
+        ("VARSITY_SCALE_COOLDOWN_PERIOD", "300"),
+        ("VARSITY_SCALE_POLLING_INTERVAL", "30"),
+        ("VARSITY_RECEIVER_CONCURRENT_REQUESTS", "100"),
+        ("VARSITY_SANDBOX_CONCURRENT_REQUESTS", "1"),
+    ):
+        assert f"readEnvironmentVariable('{var}', '{default}')" in param, var
+        assert f"|{var}|" in deploy or f"|{var})" in deploy, var
+        assert f" {var} " in deploy or f" {var};" in deploy, var
+        assert f"# {var}=" in example, var

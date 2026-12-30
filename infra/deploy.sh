@@ -385,12 +385,6 @@ az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
 DEPLOY_SP_NAME="${DEPLOY_SP_NAME:-github-varsity-deploy}"
 echo "Ensuring deploy service principal '$DEPLOY_SP_NAME' ..."
 DEPLOY_SP_APP_ID="$(az ad sp list --display-name "$DEPLOY_SP_NAME" --query "[0].appId" -o tsv)"
-# Derive the object ID for the bicep table grant; .env may
-# override (Copilot review, Dec 29, 2026).
-if [ -z "${VARSITY_DEPLOY_PRINCIPAL_ID:-}" ] && [ -n "$DEPLOY_SP_APP_ID" ]; then
-  VARSITY_DEPLOY_PRINCIPAL_ID="$(az ad sp list --display-name "$DEPLOY_SP_NAME" --query "[0].id" -o tsv)"
-  export VARSITY_DEPLOY_PRINCIPAL_ID
-fi
 RG_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
 CREDENTIAL_JSON=""
 if [ -n "$DEPLOY_SP_APP_ID" ] && [ "${ROTATE_DEPLOY_CREDENTIAL:-}" != true ]; then
@@ -429,6 +423,14 @@ if [ -n "$DEPLOY_SP_APP_ID" ]; then
   else
     echo "Contributor on $RESOURCE_GROUP already assigned to '$DEPLOY_SP_NAME'."
   fi
+fi
+
+# Derive the object ID for the bicep table grant after the SP
+# is ensured, so a first-time create is covered too; .env may
+# override (Copilot review, Dec 29, 2026).
+if [ -z "${VARSITY_DEPLOY_PRINCIPAL_ID:-}" ] && [ -n "$DEPLOY_SP_APP_ID" ]; then
+  VARSITY_DEPLOY_PRINCIPAL_ID="$(az ad sp list --display-name "$DEPLOY_SP_NAME" --query "[0].id" -o tsv)"
+  export VARSITY_DEPLOY_PRINCIPAL_ID
 fi
 
 # Quota pre-check (warn-only). -o tsv drops model names (they

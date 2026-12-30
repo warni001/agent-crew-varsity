@@ -520,8 +520,14 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         # reconciler that must not be blocked by this deferral
         # (Copilot review, Dec 29, 2026).
         print(message, file=sys.stderr)
-        manifest_write(runner, rg, {**manifest, "lock_owner": None,
-                                    "lock_expires": None}, now)
+        try:
+            manifest_write(runner, rg, {**manifest, "lock_owner": None,
+                                        "lock_expires": None}, now)
+        except Exception as exc:
+            # Deferral stands; lease expires on its own
+            # (Copilot review, Dec 29, 2026).
+            print(f"note: lease release failed ({exc}); "
+                  "lease expires naturally.", file=sys.stderr)
         return EXIT_OK
 
     try:

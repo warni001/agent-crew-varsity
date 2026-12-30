@@ -46,6 +46,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 
+from varsity.durations import SESSION_TTL_SECONDS as SESSION_TTL_SECONDS
 from varsity.failures import redact
 from varsity.isolation import builder_env
 from varsity.logsetup import configure_logging
@@ -69,9 +70,10 @@ from varsity.sandbox_worker import (
 
 _LOG = logging.getLogger("varsity.sandbox_http")
 # Hang/resource safety only, not spend enforcement: session TTL
-# bounds a squatted/wedged sandbox, shell-job count bounds threads.
-# Caller-chosen shell timeouts are hang safety; no ceiling on them.
-SESSION_TTL_SECONDS = 3600
+# (derived from the configured task limit in varsity/durations.py,
+# issue #243) bounds a squatted/wedged sandbox, shell-job count
+# bounds threads. Caller-chosen shell timeouts are hang safety;
+# no ceiling on them.
 SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120

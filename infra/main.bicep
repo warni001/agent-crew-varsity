@@ -129,6 +129,20 @@ param budgetUsd string = '190'
 @description('Cutoff instant, ISO 8601 with timezone (issue #13), wired to VARSITY_CUTOFF_AT on receiver and task when set. Admission refuses at/after it. Deploy config tied to credit expiry (owner, Dec 27, 2026): empty default = not enforced and the env var is omitted; setting one needs the owner word on that date. Invalid values refuse startup in code.')
 param cutoffAt string = ''
 
+@description('Task time limit in whole minutes (issue #243), wired to VARSITY_TASK_LIMIT_MINUTES on receiver, task, and sandbox apps. Hang/liveness safety only, not spend enforcement: the dollar gate alone enforces spending, and this changes no gate/cap/stop. Default 59 preserves the current limit; dependent bounds derive from it (claim-stale +6m in code, sandbox session TTL and sandbox-job replicaTimeout +60s below). OWNER NUMBER: set via VARSITY_TASK_LIMIT_MINUTES in .env; changing it needs the owner word on that number.')
+param taskLimitMinutes int = 59
+// Derived duration stack (issue #243), mirroring
+// varsity/durations.py margins exactly: session TTL outlives
+// its task by 60s. The sandbox-job replicaTimeout is that same
+// bound. Task-job replicaTimeout is the platform maximum, not
+// derived: the in-code task limit must trip first, so a
+// configured limit approaching a day needs owner review first.
+// Reconcile/smoke replicaTimeouts are explicitly separate
+// settings: short passes, unrelated to the task limit.
+var sessionTtlSeconds = taskLimitMinutes * 60 + 60
+var taskJobReplicaTimeoutSeconds = 86400
+var reconcileJobReplicaTimeoutSeconds = 600
+var smokeJobReplicaTimeoutSeconds = 600
 @description('Missing-usage estimate conservatism (issue #245), wired to VARSITY_ESTIMATE_* on receiver and task. Bounds size a labeled estimate only, never sent as max_tokens, not a cap. Defaults preserve current estimate sizes exactly (output base 16384 scaled per role, input bound max(2x estimate, estimate + 1024)); invalid values refuse startup in code.')
 param estimateOutputBaseTokens string = '16384'
 param estimateInputMultiplier string = '2'
@@ -552,6 +566,12 @@ var sharedEnvBase = [
     value: taskCapUsd
   }
   {
+    // Task limit (issue #243), always explicit so a deploy
+    // cannot silently reset the duration stack to the default.
+    name: 'VARSITY_TASK_LIMIT_MINUTES'
+    value: '${taskLimitMinutes}'
+  }
+  {
     name: 'VARSITY_TASK_TRANSPORT'
     value: taskTransport
   }
@@ -724,7 +744,7 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
       replicaRetryLimit: 0
       // Platform maximum, not a tuned limit: the per-task caps
       // in code are the real bound and must trip first.
-      replicaTimeout: 86400
+      replicaTimeout: taskJobReplicaTimeoutSeconds
       secrets: [
         {
           name: 'githubapppem'
@@ -824,7 +844,7 @@ resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
       // Cost bound per pass, not a tuned limit: a pass is a few
       // Table/GitHub/ARM calls; 600s is generous headroom and caps
       // a hung execution's compute. Owner-visible with the cron.
-      replicaTimeout: 600
+      replicaTimeout: reconcileJobReplicaTimeoutSeconds
       secrets: [
         {
           name: 'githubapppem'
@@ -917,7 +937,7 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
       replicaRetryLimit: 0
       // Cost bound per smoke, not a tuned limit: one model call
       // plus a few Table calls; 600s caps a hung execution.
-      replicaTimeout: 600
+      replicaTimeout: smokeJobReplicaTimeoutSeconds
       secrets: [
         {
           name: 'githubapppem'
@@ -999,7 +1019,8 @@ resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
         replicaCompletionCount: 1
       }
       replicaRetryLimit: 0
-      replicaTimeout: 3600
+      // Derived: session TTL bound (task limit + 60s, #243).
+      replicaTimeout: sessionTtlSeconds
     }
     template: {
       containers: [
@@ -1140,6 +1161,7 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
           resources: { cpu: json(sandboxCpu), memory: sandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'VARSITY_TASK_LIMIT_MINUTES', value: '${taskLimitMinutes}' }
             { name: 'VARSITY_LOG_LEVEL', value: logLevel }
             { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }
@@ -1193,6 +1215,7 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
           resources: { cpu: json(rustSandboxCpu), memory: rustSandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'VARSITY_TASK_LIMIT_MINUTES', value: '${taskLimitMinutes}' }
             { name: 'VARSITY_LOG_LEVEL', value: logLevel }
             { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }

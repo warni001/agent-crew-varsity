@@ -79,6 +79,25 @@ param judgeSpendThresholdUsd = readEnvironmentVariable('VARSITY_JUDGE_SPEND_THRE
 param judgeWindowTokens = readEnvironmentVariable('VARSITY_JUDGE_WINDOW_TOKENS', '20000')
 param judgeEvery = readEnvironmentVariable('VARSITY_JUDGE_EVERY', '1')
 
+// Harness tuning (issue #244): defaults preserve the live
+// builder/role values exactly; override in .env to tune.
+param builderCompactionTokens = readEnvironmentVariable('VARSITY_BUILDER_COMPACTION_TOKENS', '60000')
+param builderLoopWindow = readEnvironmentVariable('VARSITY_BUILDER_LOOP_WINDOW', '25')
+param builderLoopRepeatedCallThreshold = readEnvironmentVariable('VARSITY_BUILDER_LOOP_REPEATED_CALL_THRESHOLD', '3')
+param builderLoopRepeatedResultThreshold = readEnvironmentVariable('VARSITY_BUILDER_LOOP_REPEATED_RESULT_THRESHOLD', '2')
+param builderLoopAlternatingCallsThreshold = readEnvironmentVariable('VARSITY_BUILDER_LOOP_ALTERNATING_CALLS_THRESHOLD', '2')
+param builderLoopRepeatedTextThreshold = readEnvironmentVariable('VARSITY_BUILDER_LOOP_REPEATED_TEXT_THRESHOLD', '2')
+param builderLoopRepeatedParallelCallThreshold = readEnvironmentVariable('VARSITY_BUILDER_LOOP_REPEATED_PARALLEL_CALL_THRESHOLD', '3')
+param builderWrapUpMarginSeconds = readEnvironmentVariable('VARSITY_BUILDER_WRAP_UP_MARGIN_SECONDS', '180')
+param builderAutonomy = readEnvironmentVariable('VARSITY_BUILDER_AUTONOMY', 'max')
+param builderCaching = readEnvironmentVariable('VARSITY_BUILDER_CACHING', 'on')
+param builderWarnOnCacheBusts = readEnvironmentVariable('VARSITY_BUILDER_WARN_ON_CACHE_BUSTS', 'off')
+param roleToolRetries = readEnvironmentVariable('VARSITY_ROLE_TOOL_RETRIES', '1')
+param roleOutputRetries = readEnvironmentVariable('VARSITY_ROLE_OUTPUT_RETRIES', '1')
+param connectionRetryMaxAttempts = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS', '3')
+param connectionRetryInitialDelaySeconds = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS', '0.1')
+param connectionRetryMaxDelaySeconds = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS', '0.1')
+
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,
 // 2026). Live-only portal changes are reset on the next deploy;

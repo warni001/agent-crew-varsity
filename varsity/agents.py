@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import hashlib
 import secrets
@@ -105,13 +106,225 @@ _LOG = logging.getLogger(__name__)
 NO_USAGE_LIMITS = UsageLimits(request_limit=None)
 
 
-def _connection_retry() -> RetryOnModelErrors[Any]:
-    # shortcut: 2 retries at 100ms while the drop rate is unknown; revisit after measuring it.
+BuilderAutonomy = Literal["low", "medium", "high", "max"]
+_AUTONOMIES: frozenset[str] = frozenset(("low", "medium", "high", "max"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class HarnessConfig:
+    """Builder/role harness tuning: deploy config, not literals.
+
+    Defaults are exactly the values live before issue #244;
+    .env -> deploy.sh -> bicepparam -> bicep -> task env carries
+    the same defaults, so unset config builds the identical
+    agents. Structural choices stay in code: capability
+    composition, dedupe instance sharing, no working_dir,
+    sub_agents off, unrestricted_filesystem off, strict off,
+    max_image_side None (no cap), loop action nudge, judge
+    retries 0. None of these values is a spend limit: tooling
+    never enforces spending, the dollar gate alone does.
+    """
+
+    compaction_tokens: int = 60_000
+    loop_window: int = 25
+    loop_repeated_call_threshold: int = 3
+    loop_repeated_result_threshold: int = 2
+    loop_alternating_calls_threshold: int = 2
+    loop_repeated_text_threshold: int = 2
+    loop_repeated_parallel_call_threshold: int = 3
+    wrap_up_margin_seconds: float = 180.0
+    builder_autonomy: BuilderAutonomy = "max"
+    builder_caching: bool = True
+    warn_on_cache_busts: bool = False
+    role_tool_retries: int = 1
+    role_output_retries: int = 1
+    connection_retry_max_attempts: int = 3
+    connection_retry_initial_delay_seconds: float = 0.1
+    connection_retry_max_delay_seconds: float = 0.1
+
+    def __post_init__(self) -> None:
+        positive = {
+            "VARSITY_BUILDER_COMPACTION_TOKENS": self.compaction_tokens,
+            "VARSITY_BUILDER_LOOP_WINDOW": self.loop_window,
+            "VARSITY_BUILDER_LOOP_REPEATED_CALL_THRESHOLD": (
+                self.loop_repeated_call_threshold
+            ),
+            "VARSITY_BUILDER_LOOP_REPEATED_RESULT_THRESHOLD": (
+                self.loop_repeated_result_threshold
+            ),
+            "VARSITY_BUILDER_LOOP_ALTERNATING_CALLS_THRESHOLD": (
+                self.loop_alternating_calls_threshold
+            ),
+            "VARSITY_BUILDER_LOOP_REPEATED_TEXT_THRESHOLD": (
+                self.loop_repeated_text_threshold
+            ),
+            "VARSITY_BUILDER_LOOP_REPEATED_PARALLEL_CALL_THRESHOLD": (
+                self.loop_repeated_parallel_call_threshold
+            ),
+            "VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS": (
+                self.connection_retry_max_attempts
+            ),
+        }
+        for name, value in positive.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        # DetectLoops itself requires window/thresholds >= 2;
+        # reject here so the error names the config variable.
+        for name in positive:
+            if "_LOOP_" in name and positive[name] < 2:
+                raise ValueError(f"{name} must be at least 2")
+        for name, value in {
+            "VARSITY_ROLE_TOOL_RETRIES": self.role_tool_retries,
+            "VARSITY_ROLE_OUTPUT_RETRIES": self.role_output_retries,
+        }.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        for name, seconds in {
+            "VARSITY_BUILDER_WRAP_UP_MARGIN_SECONDS": (
+                self.wrap_up_margin_seconds
+            ),
+            "VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS": (
+                self.connection_retry_initial_delay_seconds
+            ),
+            "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": (
+                self.connection_retry_max_delay_seconds
+            ),
+        }.items():
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, (int, float))
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError(f"{name} must be a finite non-negative number")
+        if (
+            self.connection_retry_max_delay_seconds
+            < self.connection_retry_initial_delay_seconds
+        ):
+            raise ValueError(
+                "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS must be at "
+                "least VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS"
+            )
+        if self.builder_autonomy not in _AUTONOMIES:
+            raise ValueError(
+                "VARSITY_BUILDER_AUTONOMY must be one of "
+                f"{sorted(_AUTONOMIES)}"
+            )
+        for name, flag in {
+            "VARSITY_BUILDER_CACHING": self.builder_caching,
+            "VARSITY_BUILDER_WARN_ON_CACHE_BUSTS": self.warn_on_cache_busts,
+        }.items():
+            if not isinstance(flag, bool):
+                raise ValueError(f"{name} must be on or off")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> "HarnessConfig":
+        defaults = cls()
+
+        def integer(name: str, default: int) -> int:
+            raw = env.get(name)
+            if raw is None:
+                return default
+            try:
+                return int(raw.strip(), 10)
+            except ValueError:
+                raise ValueError(f"{name} must be an integer") from None
+
+        def number(name: str, default: float) -> float:
+            raw = env.get(name)
+            if raw is None:
+                return default
+            try:
+                return float(raw.strip())
+            except ValueError:
+                raise ValueError(f"{name} must be a number") from None
+
+        def switch(name: str, default: bool) -> bool:
+            raw = env.get(name)
+            if raw is None:
+                return default
+            value = raw.strip().lower()
+            if value not in ("on", "off"):
+                raise ValueError(f"{name} must be on or off")
+            return value == "on"
+
+        autonomy = env.get(
+            "VARSITY_BUILDER_AUTONOMY", defaults.builder_autonomy
+        ).strip().lower()
+        if autonomy not in _AUTONOMIES:
+            raise ValueError(
+                "VARSITY_BUILDER_AUTONOMY must be one of "
+                f"{sorted(_AUTONOMIES)}"
+            )
+        return cls(
+            compaction_tokens=integer(
+                "VARSITY_BUILDER_COMPACTION_TOKENS", defaults.compaction_tokens
+            ),
+            loop_window=integer(
+                "VARSITY_BUILDER_LOOP_WINDOW", defaults.loop_window
+            ),
+            loop_repeated_call_threshold=integer(
+                "VARSITY_BUILDER_LOOP_REPEATED_CALL_THRESHOLD",
+                defaults.loop_repeated_call_threshold,
+            ),
+            loop_repeated_result_threshold=integer(
+                "VARSITY_BUILDER_LOOP_REPEATED_RESULT_THRESHOLD",
+                defaults.loop_repeated_result_threshold,
+            ),
+            loop_alternating_calls_threshold=integer(
+                "VARSITY_BUILDER_LOOP_ALTERNATING_CALLS_THRESHOLD",
+                defaults.loop_alternating_calls_threshold,
+            ),
+            loop_repeated_text_threshold=integer(
+                "VARSITY_BUILDER_LOOP_REPEATED_TEXT_THRESHOLD",
+                defaults.loop_repeated_text_threshold,
+            ),
+            loop_repeated_parallel_call_threshold=integer(
+                "VARSITY_BUILDER_LOOP_REPEATED_PARALLEL_CALL_THRESHOLD",
+                defaults.loop_repeated_parallel_call_threshold,
+            ),
+            wrap_up_margin_seconds=number(
+                "VARSITY_BUILDER_WRAP_UP_MARGIN_SECONDS",
+                defaults.wrap_up_margin_seconds,
+            ),
+            builder_autonomy=cast(BuilderAutonomy, autonomy),
+            builder_caching=switch(
+                "VARSITY_BUILDER_CACHING", defaults.builder_caching
+            ),
+            warn_on_cache_busts=switch(
+                "VARSITY_BUILDER_WARN_ON_CACHE_BUSTS",
+                defaults.warn_on_cache_busts,
+            ),
+            role_tool_retries=integer(
+                "VARSITY_ROLE_TOOL_RETRIES", defaults.role_tool_retries
+            ),
+            role_output_retries=integer(
+                "VARSITY_ROLE_OUTPUT_RETRIES", defaults.role_output_retries
+            ),
+            connection_retry_max_attempts=integer(
+                "VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS",
+                defaults.connection_retry_max_attempts,
+            ),
+            connection_retry_initial_delay_seconds=number(
+                "VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS",
+                defaults.connection_retry_initial_delay_seconds,
+            ),
+            connection_retry_max_delay_seconds=number(
+                "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS",
+                defaults.connection_retry_max_delay_seconds,
+            ),
+        )
+
+
+def _connection_retry(
+    harness: HarnessConfig | None = None,
+) -> RetryOnModelErrors[Any]:
+    config = harness if harness is not None else HarnessConfig()
     return RetryOnModelErrors(
         retry_on=(ModelConnectionError,),
-        max_attempts=3,
-        initial_delay=0.1,
-        max_delay=0.1,
+        max_attempts=config.connection_retry_max_attempts,
+        initial_delay=config.connection_retry_initial_delay_seconds,
+        max_delay=config.connection_retry_max_delay_seconds,
     )
 
 
@@ -258,6 +471,7 @@ class AgentConfig:
     # Owner decision D3 (Dec 27, 2026): trajectory judge off by
     # default; it re-earns its place via A/B (VARSITY_JUDGE=on).
     judge_enabled: bool = False
+    harness: HarnessConfig = field(default_factory=HarnessConfig)
     judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD
     judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS
     judge_every: int = JUDGE_DEFAULT_EVERY
@@ -362,6 +576,7 @@ class AgentConfig:
                 reasoning_effort=cast(ReasoningEffort, judge_effort),
             ),
             judge_enabled=judge_switch == "on",
+            harness=HarnessConfig.from_env(values),
             judge_spend_threshold_usd=judge_decimal(
                 "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
                 JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
@@ -689,6 +904,7 @@ def build_builder_agent(
     judge_model: Model | None = None,
     judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
     judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
+    harness: HarnessConfig | None = None,
     judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
     judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS,
     judge_every: int = JUDGE_DEFAULT_EVERY,
@@ -701,8 +917,9 @@ def build_builder_agent(
     the overflow backstop. No tool budgets, output bands, or
     cost-sized compaction that could strand a legitimate run.
     """
+    tuning = harness if harness is not None else HarnessConfig()
     capabilities: list[Any] = [
-        _connection_retry(),
+        _connection_retry(tuning),
         _LogNarration(Role.BUILDER),
     ]
     if gate is not None:
@@ -728,7 +945,7 @@ def build_builder_agent(
                         ),
                         retries=0,
                         capabilities=[
-                            _connection_retry(),
+                            _connection_retry(tuning),
                             _LogNarration(Role.JUDGE),
                         ],
                     ),
@@ -744,15 +961,17 @@ def build_builder_agent(
     dedupe_reads = DeduplicateFileReads(file_key=_read_file_key)
     capabilities += [
         dedupe_reads,
-        CompactionThreshold(tokens=60_000, capability=dedupe_reads),
+        CompactionThreshold(
+            tokens=tuning.compaction_tokens, capability=dedupe_reads
+        ),
         ReportContextUsage(),
         _LogContextUsage(),
-        WarnOnCacheBusts(warn=False),
+        WarnOnCacheBusts(warn=tuning.warn_on_cache_busts),
         # No working_dir: Coder requires the run workspace, which the
         # pipeline always sets to the remote sandbox.
         Coder(
             sub_agents=False,
-            autonomy="max",
+            autonomy=tuning.builder_autonomy,
             instructions=HEADLESS_TEXT,
             repo_context=RepoContext(
                 walk_up="repo_root",
@@ -760,18 +979,25 @@ def build_builder_agent(
                 filenames=("AGENTS.md",),
             ),
             detect_loops=DetectLoops(
-                window=25,
-                repeated_call_threshold=3,
-                repeated_result_threshold=2,
-                alternating_calls_threshold=2,
-                repeated_text_threshold=2,
-                repeated_parallel_call_threshold=3,
+                window=tuning.loop_window,
+                repeated_call_threshold=tuning.loop_repeated_call_threshold,
+                repeated_result_threshold=(
+                    tuning.loop_repeated_result_threshold
+                ),
+                alternating_calls_threshold=(
+                    tuning.loop_alternating_calls_threshold
+                ),
+                repeated_text_threshold=tuning.loop_repeated_text_threshold,
+                repeated_parallel_call_threshold=(
+                    tuning.loop_repeated_parallel_call_threshold
+                ),
                 action="nudge",
             ),
             wrap_up_at_limits=WrapUpAtLimits(
-                prompt=WRAP_UP_TEXT, timeout_margin=180.0
+                prompt=WRAP_UP_TEXT,
+                timeout_margin=tuning.wrap_up_margin_seconds,
             ),
-            caching=True,
+            caching=tuning.builder_caching,
             strict=False,
             unrestricted_filesystem=False,
             max_image_side=None,
@@ -790,7 +1016,10 @@ def build_builder_agent(
         output_type=BuildReport,
         instructions=_BUILDER.format(ponytail=load_ponytail_text()),
         model_settings=settings,
-        retries={"tools": 1, "output": 1},
+        retries={
+            "tools": tuning.role_tool_retries,
+            "output": tuning.role_output_retries,
+        },
         end_strategy="graceful",
         capabilities=capabilities,
     )
@@ -951,11 +1180,14 @@ def build_role_agents(
             output_type=Plan,
             instructions=_PLANNER.format(ponytail=ponytail),
             model_settings=settings(Role.PLANNER),
-            retries={'tools': 1, 'output': 1},
+            retries={
+                'tools': config.harness.role_tool_retries,
+                'output': config.harness.role_output_retries,
+            },
             end_strategy='early',
             capabilities=[
                 *capabilities,
-                _connection_retry(),
+                _connection_retry(config.harness),
                 _LogNarration(Role.PLANNER),
             ],
         ),
@@ -970,6 +1202,7 @@ def build_role_agents(
                 if judge_model is not None
                 else config.judge.reasoning_effort
             ),
+            harness=config.harness,
             judge_spend_threshold_usd=config.judge_spend_threshold_usd,
             judge_window_tokens=config.judge_window_tokens,
             judge_every=config.judge_every,
@@ -980,11 +1213,14 @@ def build_role_agents(
             output_type=str,
             instructions=_REVIEWER.format(ponytail_review=ponytail_review),
             model_settings=settings(Role.REVIEWER),
-            retries={'tools': 1, 'output': 1},
+            retries={
+                'tools': config.harness.role_tool_retries,
+                'output': config.harness.role_output_retries,
+            },
             end_strategy='early',
             capabilities=[
                 *capabilities,
-                _connection_retry(),
+                _connection_retry(config.harness),
                 _LogNarration(Role.REVIEWER),
             ],
         ),
@@ -994,11 +1230,14 @@ def build_role_agents(
             output_type=FaultRoute,
             instructions=_FAULT_ROUTER,
             model_settings=settings(Role.REVIEWER),
-            retries={'tools': 1, 'output': 1},
+            retries={
+                'tools': config.harness.role_tool_retries,
+                'output': config.harness.role_output_retries,
+            },
             end_strategy='early',
             capabilities=[
                 *capabilities,
-                _connection_retry(),
+                _connection_retry(config.harness),
                 _LogNarration(Role.REVIEWER),
             ],
         ),
@@ -1008,11 +1247,14 @@ def build_role_agents(
             output_type=[Prescription, type(None)],
             instructions=_AUDITOR.format(ponytail=ponytail),
             model_settings=settings(Role.AUDITOR),
-            retries={'tools': 1, 'output': 1},
+            retries={
+                'tools': config.harness.role_tool_retries,
+                'output': config.harness.role_output_retries,
+            },
             end_strategy='early',
             capabilities=[
                 *capabilities,
-                _connection_retry(),
+                _connection_retry(config.harness),
                 _LogNarration(Role.AUDITOR),
             ],
         ),

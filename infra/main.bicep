@@ -213,12 +213,30 @@ var judgeDeployment = judgeModel != '' ? judgeModel : 'gpt-6.3-astra'
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param judgeReasoningEffort string = 'medium'
 
+@description('Builder/role harness tuning (issue #244), wired to the VARSITY_BUILDER_* / VARSITY_ROLE_*_RETRIES / VARSITY_CONNECTION_RETRY_* task env vars. Defaults are exactly the values live before they became config; a changed value is a tuning decision from live-run evidence, validated fail-loud at agent build. None is a spend limit: tooling never enforces spending, the dollar gate alone does.')
+param builderCompactionTokens string = '60000'
+param builderLoopWindow string = '25'
+param builderLoopRepeatedCallThreshold string = '3'
+param builderLoopRepeatedResultThreshold string = '2'
+param builderLoopAlternatingCallsThreshold string = '2'
+param builderLoopRepeatedTextThreshold string = '2'
+param builderLoopRepeatedParallelCallThreshold string = '3'
+param builderWrapUpMarginSeconds string = '180'
+@allowed(['low', 'medium', 'high', 'max'])
+param builderAutonomy string = 'max'
+@allowed(['on', 'off'])
+param builderCaching string = 'on'
+@allowed(['on', 'off'])
+param builderWarnOnCacheBusts string = 'off'
+param roleToolRetries string = '1'
+param roleOutputRetries string = '1'
+param connectionRetryMaxAttempts string = '3'
+param connectionRetryInitialDelaySeconds string = '0.1'
+param connectionRetryMaxDelaySeconds string = '0.1'
 @description('Trajectory judge trigger: builder spend (USD) since last verdict before evaluating; wired to VARSITY_JUDGE_SPEND_THRESHOLD_USD. Default preserves the owner Dec 24, 2026 $0.20; runtime validates positive and fails loud (issue #240).')
 param judgeSpendThresholdUsd string = '0.20'
-
 @description('Trajectory judge trajectory window in tokens; wired to VARSITY_JUDGE_WINDOW_TOKENS. Default preserves 20000; runtime validates positive and fails loud (issue #240).')
 param judgeWindowTokens string = '20000'
-
 @description('Trajectory judge cadence: evaluate every N threshold-qualified responses; wired to VARSITY_JUDGE_EVERY. Default preserves 1; runtime validates positive and fails loud (issue #240).')
 param judgeEvery string = '1'
 
@@ -600,6 +618,22 @@ var sharedEnvBase = [
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeDeployment }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
+  { name: 'VARSITY_BUILDER_COMPACTION_TOKENS', value: builderCompactionTokens }
+  { name: 'VARSITY_BUILDER_LOOP_WINDOW', value: builderLoopWindow }
+  { name: 'VARSITY_BUILDER_LOOP_REPEATED_CALL_THRESHOLD', value: builderLoopRepeatedCallThreshold }
+  { name: 'VARSITY_BUILDER_LOOP_REPEATED_RESULT_THRESHOLD', value: builderLoopRepeatedResultThreshold }
+  { name: 'VARSITY_BUILDER_LOOP_ALTERNATING_CALLS_THRESHOLD', value: builderLoopAlternatingCallsThreshold }
+  { name: 'VARSITY_BUILDER_LOOP_REPEATED_TEXT_THRESHOLD', value: builderLoopRepeatedTextThreshold }
+  { name: 'VARSITY_BUILDER_LOOP_REPEATED_PARALLEL_CALL_THRESHOLD', value: builderLoopRepeatedParallelCallThreshold }
+  { name: 'VARSITY_BUILDER_WRAP_UP_MARGIN_SECONDS', value: builderWrapUpMarginSeconds }
+  { name: 'VARSITY_BUILDER_AUTONOMY', value: builderAutonomy }
+  { name: 'VARSITY_BUILDER_CACHING', value: builderCaching }
+  { name: 'VARSITY_BUILDER_WARN_ON_CACHE_BUSTS', value: builderWarnOnCacheBusts }
+  { name: 'VARSITY_ROLE_TOOL_RETRIES', value: roleToolRetries }
+  { name: 'VARSITY_ROLE_OUTPUT_RETRIES', value: roleOutputRetries }
+  { name: 'VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS', value: connectionRetryMaxAttempts }
+  { name: 'VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS', value: connectionRetryInitialDelaySeconds }
+  { name: 'VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS', value: connectionRetryMaxDelaySeconds }
   { name: 'VARSITY_JUDGE_SPEND_THRESHOLD_USD', value: judgeSpendThresholdUsd }
   { name: 'VARSITY_JUDGE_WINDOW_TOKENS', value: judgeWindowTokens }
   { name: 'VARSITY_JUDGE_EVERY', value: judgeEvery }

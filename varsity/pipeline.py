@@ -686,7 +686,10 @@ class RemoteSandboxSession:
 
 
 WorkspaceFactory = Callable[[Admission], Awaitable[GitWorkspace]]
-SandboxFactory = Callable[[Path, Admission], Awaitable[SandboxSession]]
+# (checkout, admission, monotonic admission deadline): session
+# creation and every sandbox call derive timeouts from the one
+# deadline (issue #220), never a fresh per-stage clock.
+SandboxFactory = Callable[[Path, Admission, float], Awaitable[SandboxSession]]
 
 
 def make_local_workspace_factory(
@@ -719,7 +722,9 @@ def make_remote_sandbox_factory(
     (issue #206); no blob storage is involved.
     """
 
-    async def factory(checkout: Path, admission: Admission) -> SandboxSession:
+    async def factory(
+        checkout: Path, admission: Admission, deadline: float
+    ) -> SandboxSession:
         from varsity.sandbox_http import create_http_session, route_sandbox_app
 
         archive = await asyncio.to_thread(make_checkout_archive, checkout)
@@ -728,9 +733,12 @@ def make_remote_sandbox_factory(
             admission_id=admission.admission_id,
             checkout_archive=archive,
             private_key_pem=session_signing_key,
+            deadline=deadline,
         )
         backend = RemoteSandboxBackend(
-            http_transport, execution_id=admission.admission_id
+            http_transport,
+            execution_id=admission.admission_id,
+            deadline=deadline,
         )
         return RemoteSandboxSession(
             backend, http_transport.close, admission_id=admission.admission_id
@@ -777,7 +785,13 @@ class _State:
     evidence_error: str | None = None
     evidence: bool = False
     fence_state: str | None = None
-    started: float = field(default_factory=time.monotonic)
+    # One admission deadline (issue #220), computed once when the
+    # claimed admission starts running, from the existing task
+    # timeout budget. Every stage timeout derives from the time
+    # remaining to this instant; no stage resets it.
+    deadline: float = field(
+        default_factory=lambda: time.monotonic() + _TASK_TIMEOUT_SECONDS
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1105,7 +1119,9 @@ class Pipeline:
         await self._check_not_cancelled(state)
         await self.gate.check_admission()
         assert state.issue is not None and state.plan is not None
-        session = await self.sandbox_factory(workspace.root, state.admission)
+        session = await self.sandbox_factory(
+            workspace.root, state.admission, state.deadline
+        )
         try:
             prompt = (
                 f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
@@ -1317,7 +1333,9 @@ class Pipeline:
         # refused rather than asserted (issue #9). A repair cycle
         # cannot fix divergence, so this stalls, not retries.
         candidate = await asyncio.to_thread(tree_fingerprint, workspace.root)
-        session = await self.sandbox_factory(workspace.root, state.admission)
+        session = await self.sandbox_factory(
+            workspace.root, state.admission, state.deadline
+        )
         try:
             result = await session.run_tests(
                 self.config.test_command,
@@ -1533,7 +1551,7 @@ class Pipeline:
             self.gate.check_deadline()
         except AdmissionsBlockedError:
             return False
-        remaining = _TASK_TIMEOUT_SECONDS - (time.monotonic() - state.started)
+        remaining = state.deadline - time.monotonic()
         if remaining <= 0:
             return False
         await asyncio.sleep(min(self.config.ship_poll_seconds, remaining))
@@ -2146,9 +2164,7 @@ class Pipeline:
         )
 
     def _remaining(self, state: _State) -> float:
-        remaining = _TASK_TIMEOUT_SECONDS - (
-            time.monotonic() - state.started
-        )
+        remaining = state.deadline - time.monotonic()
         if remaining <= 0:
             raise PipelineStall("task time limit exceeded")
         return remaining

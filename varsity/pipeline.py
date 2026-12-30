@@ -42,6 +42,8 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import NO_USAGE_LIMITS, RoleAgents
 from varsity.canary_issue import format_marker, is_canonical_issue
+from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
+from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
@@ -58,7 +60,6 @@ from varsity.models import (
     TaskOutcome,
     TaskStatus,
     Verdict,
-    default_sandbox_app,
 )
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_worker import (
@@ -144,17 +145,19 @@ _AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
 
 # Hang/liveness safety only, not spend enforcement: a wedged suite
 # or task must not hold the sandbox/queue forever. The dollar gate
-# alone enforces spending. Flagged for owner review Dec 21, 2026.
-_TEST_TIMEOUT_SECONDS = 1800.0
-_TASK_TIMEOUT_SECONDS = 59 * 60
+# alone enforces spending. Both bounds live in varsity/durations.py
+# (issue #243): the task limit is the one configured number, the
+# test cap an explicitly separate setting.
+_TEST_TIMEOUT_SECONDS = TEST_TIMEOUT_SECONDS
+_TASK_TIMEOUT_SECONDS = TASK_LIMIT.total_seconds()
 
 
 @dataclass(frozen=True, kw_only=True)
 class PipelineConfig:
-    # Defaults derive from RepoConfig / the base-name shape; the
+    # Defaults derive from RepoConfig / BASE_NAME config; the
     # admitted repo's RepoConfig overrides both per admission.
     test_command: tuple[str, ...] = RepoConfig.model_fields["test_command"].default
-    sandbox_app: str = default_sandbox_app()
+    sandbox_app: str = field(default_factory=sandbox_app_name)
     # Operator switch, default OFF (issue #7): unattended arming
     # stays off until the owner can actually kill it. Only the
     # exact env value "on" enables; anything else ships to a
@@ -180,8 +183,18 @@ class PipelineConfig:
 
         values = os.environ if env is None else env
         command = values.get("VARSITY_TEST_COMMAND", "").strip()
+        # Sandbox app derives from the configured sandbox URL when
+        # present, else from BASE_NAME (issue #247).
+        from varsity.sandbox_http import sandbox_app_name_from_url
+
+        sandbox_url = values.get("VARSITY_SANDBOX_APP_URL", "").strip()
         return cls(
             test_command=tuple(shlex.split(command)) if command else cls.test_command,
+            sandbox_app=(
+                sandbox_app_name_from_url(sandbox_url)
+                if sandbox_url
+                else sandbox_app_name(values)
+            ),
             auto_merge_arming=values.get("VARSITY_AUTO_MERGE_ARMING") == "on",
         )
 
@@ -798,9 +811,9 @@ def make_remote_sandbox_factory(
 
     Signed session-create carries the checkout archive inline
     (issue #206); no blob storage is involved. An empty
-    ``sandbox_app`` derives from ``sandbox_app_url``'s host.
+    ``sandbox_app`` derives from ``sandbox_app_url``'s host;
+    PipelineConfig.from_env derives it from BASE_NAME (#247).
     """
-
     async def factory(
         checkout: Path, admission: Admission, deadline: float
     ) -> SandboxSession:

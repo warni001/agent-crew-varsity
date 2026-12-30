@@ -46,6 +46,7 @@ from varsity.control import (
     generation_digest,
     validate_outcome_payload,
 )
+from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure
 from varsity.fence import AdmissionRefusedError, CancelOutcome, KillFence
 from varsity.gate import (
@@ -57,7 +58,6 @@ from varsity.models import (
     RepoConfig,
     TaskOutcome,
     TaskStatus,
-    default_sandbox_app,
 )
 from varsity.settlement import SettlementService
 
@@ -243,7 +243,7 @@ class ReceiverService:
             if repo is None:
                 raise ValueError("repo or repo_configs is required")
             self._repo_configs = {
-                repo: RepoConfig(sandbox_app=default_sandbox_app())
+                repo: RepoConfig(sandbox_app=sandbox_app_name())
             }
         else:
             if not repo_configs:

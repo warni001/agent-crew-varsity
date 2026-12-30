@@ -42,6 +42,7 @@ intervene.
 from __future__ import annotations
 
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
@@ -53,9 +54,24 @@ EXIT_HEALTHY = 0
 EXIT_ROLLED_BACK = 1
 EXIT_CANNOT_VERIFY = 2
 
-DEFAULT_RESOURCE_GROUP = "rg-agent-crew-varsity"
-DEFAULT_APP = "ca-varsity-receiver"
-DEFAULT_JOB = "ca-varsity-smoke"
+# Deployment names derive from BASE_NAME / RESOURCE_GROUP (or RG)
+# config (issue #247); unset preserves the live deployment exactly.
+# Standalone script: same derivation as varsity/deployment.py,
+# carried locally because workflows run this file directly.
+BASE_NAME = os.environ.get("BASE_NAME", "").strip() or "varsity"
+DEFAULT_RESOURCE_GROUP = (
+    os.environ.get("RESOURCE_GROUP", "").strip()
+    or os.environ.get("RG", "").strip()
+    or "rg-agent-crew-varsity"
+)
+
+
+def _name(suffix: str) -> str:
+    return f"ca-{BASE_NAME}-{suffix}"
+
+
+DEFAULT_APP = _name("receiver")
+DEFAULT_JOB = _name("smoke")
 DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
 DEFAULT_POLL_SECONDS = 10
 
@@ -66,13 +82,13 @@ DEFAULT_POLL_SECONDS = 10
 # deploy when absent, so capture records them absent and rollback
 # skips them.
 WORKLOADS = (
-    ("job", "ca-varsity-task", True),
-    ("job", "ca-varsity-reconcile", True),
-    ("job", "ca-varsity-sandbox", True),
-    ("job", "ca-varsity-smoke", False),
-    ("app", "ca-varsity-task-app", False),
-    ("app", "ca-varsity-sandbox-app", False),
-    ("app", "ca-varsity-sandbox-rust-app", False),
+    ("job", _name("task"), True),
+    ("job", _name("reconcile"), True),
+    ("job", _name("sandbox"), True),
+    ("job", _name("smoke"), False),
+    ("app", _name("task-app"), False),
+    ("app", _name("sandbox-app"), False),
+    ("app", _name("sandbox-rust-app"), False),
 )
 
 # Workloads the deploy sets VARSITY_SANDBOX_IMAGE on (images.yml
@@ -82,12 +98,7 @@ WORKLOADS = (
 # The sandbox workloads themselves never get the env from deploy,
 # so an absent captured value there is left untouched.
 _SANDBOX_ENV_WORKLOADS = frozenset(
-    {
-        "ca-varsity-task",
-        "ca-varsity-reconcile",
-        "ca-varsity-smoke",
-        "ca-varsity-task-app",
-    }
+    {_name("task"), _name("reconcile"), _name("smoke"), _name("task-app")}
 )
 
 _IMAGE_QUERY = "properties.template.containers[0].image"
@@ -109,7 +120,7 @@ _ENV_VARS = (
     (
         "VARSITY_SANDBOX_RUST_IMAGE",
         "sandbox_rust_image",
-        frozenset({"ca-varsity-task"}),
+        frozenset({_name("task")}),
     ),
 )
 

@@ -43,6 +43,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces.protocol import validate_timeout
 
+from varsity.durations import TASK_LIMIT as TASK_LIMIT
 from varsity.failures import redact
 
 from varsity.sandbox_rpc import (
@@ -67,8 +68,8 @@ from varsity.sandbox_rpc import (
 
 _LOG = logging.getLogger("varsity.sandbox.shell")
 
-# Hang/liveness safety only, not spend enforcement (see pipeline).
-TASK_LIMIT = timedelta(minutes=59)
+# TASK_LIMIT (hang/liveness safety, not spend enforcement) is
+# configured/derived in varsity/durations.py (issue #243).
 READY_LIMIT = timedelta(minutes=5)
 
 

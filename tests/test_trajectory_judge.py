@@ -12,7 +12,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 
-from varsity.agents import JUDGE_SPEND_THRESHOLD, build_builder_agent
+from varsity.agents import JUDGE_DEFAULT_SPEND_THRESHOLD_USD, build_builder_agent
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
@@ -28,7 +28,7 @@ def _scripted(model_name: str) -> FunctionModel:
     return FunctionModel(respond, model_name=model_name)
 
 
-def _judge() -> Any:
+def _judge(spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD) -> Any:
     prices = price_table()
     for tier in prices.deployments["gpt-6-luna"].tiers:
         tier.input_per_million = Decimal("1")
@@ -36,6 +36,7 @@ def _judge() -> Any:
         _scripted("gpt-6-luna"),
         gate=SpendGate(InMemorySpendStore(), prices, task_cap_usd=Decimal("3")),
         judge_model=_scripted("gpt-6.3-astra"),
+        judge_spend_threshold_usd=spend_threshold_usd,
     )
     root: Any = agent.root_capability
     return next(
@@ -92,7 +93,8 @@ async def test_evaluation_fires_at_exactly_twenty_cents_of_builder_spend(
     evaluated = _record_evaluations(monkeypatch)
     judge = _judge()
     ctx = _context()
-    assert JUDGE_SPEND_THRESHOLD == Decimal("0.20")
+    assert JUDGE_DEFAULT_SPEND_THRESHOLD_USD == Decimal("0.20")
+    assert judge.spend_threshold_usd == Decimal("0.20")
 
     # The test price table is $1/M input tokens: this request costs
     # $0.199999, even though its context exceeds the old token trigger.
@@ -284,3 +286,18 @@ async def test_final_qualifying_response_is_queued_while_evaluation_runs(
     assert "superseded response" not in evaluated[1]
     assert judge._builder_spend_since_verdict == Decimal("0")
     assert judge._queued_response is None
+
+
+async def test_configured_spend_threshold_fires_at_configured_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evaluated = _record_evaluations(monkeypatch)
+    judge = _judge(Decimal("0.05"))
+    ctx = _context()
+
+    # $1/M test price: $0.049999 is below the configured $0.05,
+    # one more token crosses it -- well under the $0.20 default.
+    await _send(judge, ctx, _response(49_999, "below configured threshold"))
+    assert evaluated == []
+    await _send(judge, ctx, _response(1, "at configured threshold"))
+    assert len(evaluated) == 1

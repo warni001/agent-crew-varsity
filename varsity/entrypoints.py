@@ -72,6 +72,7 @@ from varsity.control import (
     AzureTableControlStore,
     ControlJournal,
 )
+from varsity.deployment import sandbox_app_name
 from varsity.fence import AzureTableFenceStore, KillFence
 from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
@@ -83,7 +84,7 @@ from varsity.isolation import (
 )
 from varsity.ledger import AzureTableSpendLedger
 from varsity.logsetup import configure_logging
-from varsity.models import RepoConfig, default_sandbox_app
+from varsity.models import RepoConfig
 from varsity.prices import PriceTable
 from varsity.registry import AzureTableRegistryStore, CachedPriceTable
 from varsity.settlement import SettlementService
@@ -172,7 +173,7 @@ def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
         sandbox_app = (
             sandbox_app_name_from_url(sandbox_url)
             if sandbox_url
-            else default_sandbox_app(env.get("BASE_NAME", "").strip() or "varsity")
+            else sandbox_app_name(env)
         )
         configs = {
             _DEFAULT_REPO: RepoConfig(
@@ -426,6 +427,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         task_cap_usd=gate_config.task_cap_usd,
         total_stop_usd=gate_config.total_stop_usd,
         deadline=gate_config.deadline,
+        estimate=gate_config.estimate,
     )
     receiver = ReceiverService(
         journal,

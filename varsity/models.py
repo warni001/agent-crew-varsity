@@ -26,20 +26,6 @@ class Role(StrEnum):
     DIAGNOSIS = "diagnosis"
 
 
-# Missing-usage estimate sizing only -- NOT a cap, never sent as
-# max_tokens (owner removed all role output caps Dec 21, 2026:
-# reasoning tokens count against max_tokens, so a cap can burn the
-# whole input spend and generate nothing; the dollar gate governs).
-# Values unchanged from the former caps so estimate conservatism is
-# unchanged. Lives here: the gate must not import agents.
-MISSING_USAGE_OUTPUT_BOUND: dict[Role, int] = {
-    Role.BUILDER: 32_768,
-    Role.PLANNER: 16_384,
-    Role.REVIEWER: 16_384,
-    Role.AUDITOR: 24_576,
-}
-
-
 @dataclass(frozen=True, kw_only=True)
 class AdmissionDeps:
     """Run dependencies: one admission identity across all roles.
@@ -56,16 +42,6 @@ class AdmissionDeps:
 
 class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-def default_sandbox_app(base_name: str = "varsity") -> str:
-    """Sandbox Container App name derived from the deploy base name.
-
-    Mirrors infra/main.bicep ``sandboxAppName``
-    (``ca-${baseName}-sandbox-app``); the one place code fallbacks
-    derive the name instead of re-typing the live app name.
-    """
-    return f"ca-{base_name}-sandbox-app"
 
 
 class RepoConfig(_Contract):

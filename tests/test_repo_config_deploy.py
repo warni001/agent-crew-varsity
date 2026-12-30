@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from varsity.deployment import sandbox_app_name
 from varsity.entrypoints import ConfigurationError, _repo_configs
-from varsity.models import RepoConfig, default_sandbox_app
+from varsity.models import RepoConfig
 from varsity.pipeline import PipelineConfig
 
 _ROOT = Path(__file__).parents[1]
@@ -123,7 +124,7 @@ def test_default_sandbox_derives_from_url_or_base_name() -> None:
         from_base["warni001/agent-crew-varsity"].sandbox_app
         == "ca-other-sandbox-app"
     )
-    assert default_sandbox_app() == "ca-varsity-sandbox-app"
+    assert sandbox_app_name({}) == "ca-varsity-sandbox-app"
 
 
 def test_malformed_config_still_fails_loud() -> None:

@@ -631,7 +631,9 @@ def test_dotenv_example_and_loader_audit() -> None:
     example = (root / ".env.example").read_text()
     for key in ("VARSITY_TASK_TRANSPORT=queue",
                 "VARSITY_GITHUB_APP_ID=6222842", "VARSITY_BUDGET_USD=190",
-                "VARSITY_ROLE_MODEL=gpt-6-luna",
+                # Model default lives in varsity/agents.py (#241);
+                # the example shows the override, unset = default.
+                "# VARSITY_ROLE_MODEL=",
                 "VARSITY_ROLE_CAPACITY=2000"):
         assert key in example.splitlines()
     assert "SECRET=" not in example and "PRIVATE" not in example.split("NEVER")[0]
@@ -662,7 +664,9 @@ def test_deploy_resolves_registry_identity() -> None:
 
 def test_role_deploy_values_from_dotenv(tmp_path: Path) -> None:
     param = (_DEPLOY_SH.parent / "main.bicepparam").read_text()
-    assert "param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', 'gpt-6-luna')" in param
+    # Empty falls through to the bicep var fallback, pinned to
+    # ROLE_DEFAULT_MODEL in varsity/agents.py (issue #241).
+    assert "param roleModel = readEnvironmentVariable('VARSITY_ROLE_MODEL', '')" in param
     assert "param plannerModel = readEnvironmentVariable('VARSITY_PLANNER_MODEL', '')" in param
     (tmp_path / ".env").write_text("VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017\nVARSITY_ROLE_CAPACITY=20\n")
     env = dict(os.environ)

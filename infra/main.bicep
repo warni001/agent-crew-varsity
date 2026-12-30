@@ -40,11 +40,12 @@
 //     assignments exist before any revision starts). The sandbox
 //     job gets NO identity, NO secrets, NO vault/model access —
 //     builder isolation is the point of the separate job.
-//   Foundry AIServices account + gpt-6.2-sol, gpt-6.3-astra, and
-//     gpt-6-luna deployments, GlobalStandard, per-model toggles.
-//     Model names, versions, and SKUs were verified in the
-//     westus3 catalog (Dec 2026). deploy.sh pre-checks quota
-//     warn-only, and deployModels=false deploys infra first.
+//   Foundry AIServices account + the model deployments
+//     deploy.sh resolved from the storage registry
+//     (modelDeployments param). Model names, versions, and
+//     SKUs were verified in the westus3 catalog (Dec 2026).
+//     deploy.sh pre-checks quota warn-only, and
+//     deployModels=false deploys infra first.
 //
 // Teardown is NOT automated: no resource-group auto-delete, no
 // kill switch in infra. Teardown is enumerated and deleted
@@ -113,19 +114,25 @@ param deployModels bool = true
 @allowed(['on', 'off'])
 param judge string = 'off'
 
-@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Default Luna; set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
-param roleModel string = 'gpt-6-luna'
+@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Empty = the default role model (roleDeployment below, parity-pinned to ROLE_DEFAULT_MODEL in varsity/agents.py, issue #241); set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
+param roleModel string = ''
 
-@description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleModel.')
+@description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleDeployment.')
 param plannerModel string = ''
 param builderModel string = ''
 param reviewerModel string = ''
 param auditorModel string = ''
 
-var plannerDeployment = plannerModel != '' ? plannerModel : roleModel
-var builderDeployment = builderModel != '' ? builderModel : roleModel
-var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleModel
-var auditorDeployment = auditorModel != '' ? auditorModel : roleModel
+// The one structural copy of the default role model name: a
+// template applied without deploy.sh (which derives the
+// default from varsity/agents.py) still needs a literal.
+// Parity test pins this to ROLE_DEFAULT_MODEL; change the
+// default in agents.py and here, nowhere else.
+var roleDeployment = roleModel != '' ? roleModel : 'gpt-6-luna'
+var plannerDeployment = plannerModel != '' ? plannerModel : roleDeployment
+var builderDeployment = builderModel != '' ? builderModel : roleDeployment
+var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleDeployment
+var auditorDeployment = auditorModel != '' ? auditorModel : roleDeployment
 
 @description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221). Judge stays independent.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -142,8 +149,12 @@ var builderEffort = builderReasoningEffort != '' ? builderReasoningEffort : role
 var reviewerEffort = reviewerReasoningEffort != '' ? reviewerReasoningEffort : roleReasoningEffort
 var auditorEffort = auditorReasoningEffort != '' ? auditorReasoningEffort : roleReasoningEffort
 
-@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job.')
-param judgeModel string = 'gpt-6.3-astra'
+@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job. Empty = the default judge model (judgeDeployment below, parity-pinned to JUDGE_DEFAULT_DEPLOYMENT in varsity/agents.py, issue #241).')
+param judgeModel string = ''
+
+// Structural copy of the default judge model name, same
+// parity pin as roleDeployment above.
+var judgeDeployment = judgeModel != '' ? judgeModel : 'gpt-6.3-astra'
 
 @description('Desired reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job. Clamped to the judge deployment supported efforts like the roles.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -509,7 +520,7 @@ var sharedEnvBase = [
   { name: 'VARSITY_REVIEWER_REASONING_EFFORT', value: reviewerEffort }
   { name: 'VARSITY_AUDITOR_REASONING_EFFORT', value: auditorEffort }
   { name: 'VARSITY_JUDGE', value: judge }
-  { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
+  { name: 'VARSITY_JUDGE_MODEL', value: judgeDeployment }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
 ]
 

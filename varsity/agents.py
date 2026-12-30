@@ -72,6 +72,16 @@ from varsity.prices import REASONING_EFFORTS, PriceTable
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 _EFFORTS: frozenset[str] = frozenset(REASONING_EFFORTS)
+# Model name defaults have one home (issue #241): these two
+# constants. .env selection (VARSITY_ROLE_MODEL /
+# VARSITY_JUDGE_MODEL) overrides them; deploy.sh derives its
+# unset fallback from here instead of re-typing the names;
+# bicepparam and .env.example carry no default copy (empty /
+# unset falls through). The one structural copy left is the
+# bicep var fallback in infra/main.bicep (a template applied
+# without deploy.sh still needs a literal); a parity test pins
+# it to these constants so drift fails the suite.
+ROLE_DEFAULT_MODEL = "gpt-6-luna"
 JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.3-astra"
 JUDGE_DEFAULT_EFFORT: ReasoningEffort = "medium"
 
@@ -117,13 +127,13 @@ ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
-# All pipeline roles default to Luna; the trajectory judge has its own
-# Astra default.
+# All pipeline roles default to ROLE_DEFAULT_MODEL; the
+# trajectory judge has its own JUDGE_DEFAULT_DEPLOYMENT.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
-    Role.BUILDER: "gpt-6-luna",
-    Role.PLANNER: "gpt-6-luna",
-    Role.REVIEWER: "gpt-6-luna",
-    Role.AUDITOR: "gpt-6-luna",
+    Role.BUILDER: ROLE_DEFAULT_MODEL,
+    Role.PLANNER: ROLE_DEFAULT_MODEL,
+    Role.REVIEWER: ROLE_DEFAULT_MODEL,
+    Role.AUDITOR: ROLE_DEFAULT_MODEL,
 }
 
 HEADLESS_TEXT = (
@@ -230,10 +240,10 @@ class AgentConfig:
     registry: PriceTable = field(
         default_factory=lambda: PriceTable(deployments={})
     )
-    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
+    planner: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    builder: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    reviewer: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    auditor: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
     judge: RoleModelConfig = RoleModelConfig(
         deployment=JUDGE_DEFAULT_DEPLOYMENT,
         reasoning_effort=JUDGE_DEFAULT_EFFORT,

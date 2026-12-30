@@ -139,6 +139,9 @@ param modelDeployments array = []
 @description('Operator (assistant) service-principal object ID granted Cognitive Services User on the Foundry account only, for operator-run model reviews (John, Dec 16 2026). Empty = no assignment.')
 param operatorPrincipalId string = ''
 
+@description('GitHub deploy service-principal object ID granted Storage Table Data Contributor on VarsitySpend so the reconciler can write the release manifest (Dec 29, 2026). Empty = no assignment.')
+param deployPrincipalId string = ''
+
 // Multi-repo allowlist (issue #163): JSON mapping owner/repo to
 // RepoConfig. Authoritative when set; receiver routes by repo.
 param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"ca-varsity-sandbox-rust-app"}}'
@@ -1232,6 +1235,16 @@ resource operatorFoundryAccess 'Microsoft.Authorization/roleAssignments@2022-04-
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
     principalId: operatorPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource deployTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployPrincipalId)) {
+  name: guid(spendTable.id, deployPrincipalId, tableContributorRoleId)
+  scope: spendTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: deployPrincipalId
     principalType: 'ServicePrincipal'
   }
 }

@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - run: uv sync --group dev
@@ -16,7 +16,7 @@ jobs:
       # lockfile+config, restore-keys fall back to any prior cache
       # (mypy validates entries itself, stale cache cannot pass
       # bad code — it only skips rechecking unchanged files).
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .mypy_cache
           key: mypy-${{ hashFiles('uv.lock', 'pyproject.toml') }}-${{ github.sha }}

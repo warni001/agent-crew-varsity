@@ -158,7 +158,9 @@ def test_shell_and_workflows_derive_names() -> None:
 def test_bicep_repo_configs_derive_from_base_name() -> None:
     bicep = (ROOT / "infra/main.bicep").read_text()
     assert "ca-varsity-" not in bicep
-    assert '"sandbox_app":"${sandboxAppName}"' in bicep
-    assert '"sandbox_app":"${rustSandboxAppName}"' in bicep
+    # Derived default is a bicep object stringified (issue #242);
+    # sandbox apps come from baseName vars, never literals.
+    assert "sandbox_app: sandboxAppName" in bicep
+    assert "sandbox_app: rustSandboxAppName" in bicep
     assert "value: effectiveRepoConfigs" in bicep
     assert "name: 'BASE_NAME'" in bicep

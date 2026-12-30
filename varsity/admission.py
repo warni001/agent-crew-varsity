@@ -54,7 +54,11 @@ from varsity.gate import (
     SpendGate,
 )
 from varsity.github import Issue
-from varsity.models import RepoConfig, TaskOutcome, TaskStatus
+from varsity.models import (
+    RepoConfig,
+    TaskOutcome,
+    TaskStatus,
+)
 from varsity.settlement import SettlementService
 
 __all__ = [

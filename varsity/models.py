@@ -47,6 +47,8 @@ class _Contract(BaseModel):
 class RepoConfig(_Contract):
     """Execution settings snapshotted when a repository is admitted."""
 
+    # Sole home of the default test command; other defaults derive
+    # from this field rather than re-typing the tuple.
     test_command: tuple[str, ...] = Field(
         default=("uv", "run", "pytest", "-q"), min_length=1
     )

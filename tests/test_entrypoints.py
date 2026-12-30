@@ -89,7 +89,7 @@ def test_repo_configs_load_json_entries_and_preserve_selection() -> None:
     raw_configs = json.dumps(
         {
             entrypoints._DEFAULT_REPO: {
-                "sandbox_app": entrypoints._DEFAULT_SANDBOX_APP,
+                "sandbox_app": "ca-varsity-sandbox-app",
             },
             "other/project": {
                 "test_command": ["pytest", "-m", "other"],
@@ -106,7 +106,7 @@ def test_repo_configs_load_json_entries_and_preserve_selection() -> None:
     )
     assert set(configs) == {entrypoints._DEFAULT_REPO, "other/project"}
     assert configs[entrypoints._DEFAULT_REPO] == RepoConfig(
-        sandbox_app=entrypoints._DEFAULT_SANDBOX_APP
+        sandbox_app="ca-varsity-sandbox-app"
     )
     assert configs["other/project"] == other
 

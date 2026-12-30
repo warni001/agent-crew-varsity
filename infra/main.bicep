@@ -249,10 +249,14 @@ param operatorPrincipalId string = ''
 @description('GitHub deploy service-principal object ID granted Storage Table Data Contributor on VarsitySpend so the reconciler can write the release manifest (Dec 29, 2026). Empty = no assignment.')
 param deployPrincipalId string = ''
 
-// Multi-repo allowlist (issue #163): JSON mapping owner/repo to
-// RepoConfig. Authoritative when set; receiver routes by repo.
-// Empty derives the default allowlist from baseName below
-// (issue #247) instead of hardcoding sandbox app names.
+// Multi-repo allowlist (issues #163, #242): JSON mapping
+// owner/repo to RepoConfig, set via VARSITY_REPO_CONFIGS in .env
+// (deploy.sh allowlist -> main.bicepparam -> here). Central
+// config only, never in-repo config. Empty = the derived
+// defaultRepoConfigs below, preserving the onboarded repos;
+// onboarding/removing a repo is a .env edit + deploy.sh, no
+// bicep or code edit.
+@description('Repo allowlist JSON (VARSITY_REPO_CONFIGS in .env); empty preserves the current onboarded repos with sandbox apps derived from baseName.')
 param repoConfigs string = ''
 
 var suffix = uniqueString(resourceGroup().id)
@@ -272,7 +276,23 @@ var smokeJobName = 'ca-${baseName}-smoke'
 var taskAppName = 'ca-${baseName}-task-app'
 var sandboxAppName = 'ca-${baseName}-sandbox-app'
 var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'
-var defaultRepoConfigs = '{"warni001/agent-crew-varsity":{"sandbox_app":"${sandboxAppName}"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"${sandboxAppName}"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"${rustSandboxAppName}"}}'
+// Derived allowlist default (issue #242): same onboarded repos,
+// test commands, and sandbox apps as the former baked JSON, with
+// sandbox names derived from baseName instead of re-typed.
+// VARSITY_REPO_CONFIGS in .env overrides it wholesale.
+var defaultRepoConfigs = string({
+  'warni001/agent-crew-varsity': {
+    sandbox_app: sandboxAppName
+  }
+  'warni001/crowsglass': {
+    test_command: ['uv', 'run', '--with', 'pytest', 'pytest', '-q']
+    sandbox_app: sandboxAppName
+  }
+  'warni001/drone-swarm': {
+    test_command: ['sh', '-c', 'cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test']
+    sandbox_app: rustSandboxAppName
+  }
+})
 var effectiveRepoConfigs = empty(repoConfigs) ? defaultRepoConfigs : repoConfigs
 var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
@@ -598,14 +618,16 @@ var sharedEnvBase = [
     value: '${storage.properties.primaryEndpoints.queue}${admissionQueueName}'
   }
   {
-    // Deployment base name (issue #247): runtime name defaults
-    // derive from this instead of literals.
-    name: 'BASE_NAME'
-    value: baseName
-  }
-  {
+    // Central repo allowlist (issue #242); empty deploy config
+    // resolves to the derived default above, never in-repo.
     name: 'VARSITY_REPO_CONFIGS'
     value: effectiveRepoConfigs
+  }
+  {
+    // Lets code fallbacks derive ca-<base>-sandbox-app when no
+    // sandbox URL/allowlist entry names the app (issue #242).
+    name: 'BASE_NAME'
+    value: baseName
   }
   { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
   { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }

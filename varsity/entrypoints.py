@@ -143,13 +143,7 @@ _MAX_WEBHOOK_BYTES = 1024 * 1024
 _WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
-# Derived from BASE_NAME config (issue #247); unset preserves
-# the live sandbox app name.
-_DEFAULT_SANDBOX_APP = sandbox_app_name()
 _APP_RECONCILIATION_EVENT = "container-app-reconcile"
-_DEFAULT_REPO_CONFIGS = {
-    _DEFAULT_REPO: RepoConfig(sandbox_app=_DEFAULT_SANDBOX_APP),
-}
 
 
 async def _dispatch_app_reconciliation(github: GitHubClient) -> None:
@@ -162,28 +156,31 @@ async def _dispatch_app_reconciliation(github: GitHubClient) -> None:
 def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
     """Build the explicit repo allowlist, preserving legacy repo selection.
 
-    ``VARSITY_REPO_CONFIGS`` is authoritative when set. Otherwise the
-    existing Varsity-only config and its legacy environment overrides
-    remain the default. A non-default ``VARSITY_GITHUB_REPO`` selection
-    narrows the allowlist to that configured repository.
+    ``VARSITY_REPO_CONFIGS`` is authoritative when set (central
+    deploy config only, never in-repo config). Unset or blank --
+    the bicepparam empty default -- keeps the Varsity-only config
+    and its legacy environment overrides. A non-default
+    ``VARSITY_GITHUB_REPO`` selection narrows the allowlist to that
+    configured repository.
     """
     from varsity.pipeline import PipelineConfig
     from varsity.sandbox_http import sandbox_app_name_from_url
 
     raw_configs = env.get("VARSITY_REPO_CONFIGS")
     configs: dict[str, RepoConfig]
-    if raw_configs is None:
-        configs = dict(_DEFAULT_REPO_CONFIGS)
+    if raw_configs is None or not raw_configs.strip():
         sandbox_url = env.get("VARSITY_SANDBOX_APP_URL", "").strip()
         sandbox_app = (
             sandbox_app_name_from_url(sandbox_url)
             if sandbox_url
             else sandbox_app_name(env)
         )
-        configs[_DEFAULT_REPO] = RepoConfig(
-            test_command=PipelineConfig.from_env(env).test_command,
-            sandbox_app=sandbox_app,
-        )
+        configs = {
+            _DEFAULT_REPO: RepoConfig(
+                test_command=PipelineConfig.from_env(env).test_command,
+                sandbox_app=sandbox_app,
+            )
+        }
     else:
         try:
             def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

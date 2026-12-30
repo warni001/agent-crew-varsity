@@ -139,6 +139,13 @@ param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
+// Repo allowlist (issue #242): JSON mapping owner/repo to
+// RepoConfig (test_command, sandbox_app), set in .env as
+// VARSITY_REPO_CONFIGS; .env.example shows the current shape.
+// Empty = main.bicep derived default (same onboarded repos,
+// sandbox apps from BASE_NAME), so an unset .env cannot drop a
+// repo. Central config only, never in-repo config.
+param repoConfigs = readEnvironmentVariable('VARSITY_REPO_CONFIGS', '')
 // OWNER NUMBER: task time limit, whole minutes (issue #243).
 // Default preserves today's 59; hang/liveness safety only, not
 // spend enforcement. Dependent bounds derive from it.

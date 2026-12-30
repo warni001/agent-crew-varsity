@@ -781,3 +781,157 @@ def test_log_level_and_reconcile_cron_wiring(tmp_path: Path) -> None:
     assert result.stdout.splitlines()[-3:] == [
         "DEBUG", "ERROR", "*/30 * * * *",
     ]
+
+
+def _lease_stub(tmp_path: Path, stub_bin: Path) -> Path:
+    # LEASE_BIN stub: records acquire/release calls and answers
+    # from LEASE_STATE -- live-foreign defers (names the owner and
+    # expiry, nonzero), expired takes over (notes the previous
+    # owner), free proceeds.
+    stub = stub_bin / "lease-stub.sh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "$1" >> "$LEASE_LOG"\n'
+        'if [ "$1" = acquire ]; then\n'
+        '  case "${LEASE_STATE:-free}" in\n'
+        "    live-foreign)\n"
+        "      echo 'DEFERRED: deployment lease held by ci-deploy-roll "
+        "until 2027-01-02T00:00:00+00:00.' >&2\n"
+        "      exit 1\n"
+        "      ;;\n"
+        "    expired)\n"
+        "      echo 'note: taking over the expired lease from "
+        "ci-deploy-roll (expired 2027-01-01T00:00:00+00:00).' >&2\n"
+        "      ;;\n"
+        "  esac\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def _lease_harness(source: str, tmp_path: Path, *, fail_az: bool) -> Path:
+    harness = tmp_path / "lease-harness.sh"
+    harness.write_text(
+        "set -eu\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "RESOURCE_GROUP=rg-test\n"
+        "LEASE_BIN=\"$LEASE_STUB\"\n"
+        "LEASE_OWNER=deploy-test-1\n"
+        "LEASE_ACQUIRED=false\n"
+        + _extract_function(source, "release_deployment_lease")
+        + _extract_function(source, "acquire_deployment_lease")
+        + "trap release_deployment_lease EXIT\n"
+        + "acquire_deployment_lease || exit 1\n"
+        + ('if [ "$FAIL_AZ" = true ]; then az group create --name rg-test'
+           " --location westus3 -o none --fail; fi\n"
+           if fail_az else
+           'az group create --name rg-test --location westus3 -o none\n')
+    )
+    return harness
+
+
+def _run_lease_case(
+    tmp_path: Path, *, lease_state: str, fail_az: bool,
+) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / f"bin-{lease_state}-{fail_az}"
+    stub_bin.mkdir()
+    az = stub_bin / "az"
+    az.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "$*" >> "$AZ_LOG"\n'
+        '[ "${FAIL_AZ:-false}" = true ] && exit 7\n'
+        "exit 0\n"
+    )
+    az.chmod(0o755)
+    _lease_stub(tmp_path, stub_bin)
+    harness = _lease_harness(source, tmp_path, fail_az=fail_az)
+    az_log = tmp_path / f"az-{lease_state}-{fail_az}.log"
+    lease_log = tmp_path / f"lease-{lease_state}-{fail_az}.log"
+    env = dict(os.environ)
+    env.update(
+        STUB_BIN=str(stub_bin),
+        AZ_LOG=str(az_log),
+        LEASE_LOG=str(lease_log),
+        LEASE_STATE=lease_state,
+        LEASE_STUB=str(stub_bin / "lease-stub.sh"),
+        FAIL_AZ="true" if fail_az else "false",
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], env=env, capture_output=True,
+        text=True, check=False,
+    )
+    calls = lease_log.read_text().split() if lease_log.exists() else []
+    az_calls = az_log.read_text() if az_log.exists() else ""
+    return result, calls, az_calls
+
+
+def test_deploy_sh_defers_on_live_lease_without_mutation(
+    tmp_path: Path,
+) -> None:
+    # Issue #234: a live foreign lease (CI deploy roll in flight)
+    # defers deploy.sh -- nonzero, message names owner and expiry,
+    # no Azure mutation, and no release (acquisition was refused).
+    result, calls, az_calls = _run_lease_case(
+        tmp_path, lease_state="live-foreign", fail_az=False,
+    )
+    assert result.returncode == 1
+    assert "ci-deploy-roll" in result.stderr
+    assert "2027-01-02T00:00:00+00:00" in result.stderr
+    assert az_calls == ""
+    assert calls == ["acquire"]
+
+
+def test_deploy_sh_proceeds_on_free_lease_and_releases(
+    tmp_path: Path,
+) -> None:
+    result, calls, az_calls = _run_lease_case(
+        tmp_path, lease_state="free", fail_az=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "group create" in az_calls
+    assert calls == ["acquire", "release"]
+
+
+def test_deploy_sh_failure_mid_deploy_still_releases_lease(
+    tmp_path: Path,
+) -> None:
+    # The exit trap releases the lease and the original failure
+    # status survives.
+    result, calls, az_calls = _run_lease_case(
+        tmp_path, lease_state="free", fail_az=True,
+    )
+    assert result.returncode == 7
+    assert "group create" in az_calls
+    assert calls == ["acquire", "release"]
+
+
+def test_deploy_sh_takes_over_expired_lease(tmp_path: Path) -> None:
+    # Expired lease taken over (reconciler's rule); the previous
+    # owner is named, the deploy proceeds and releases on exit.
+    result, calls, az_calls = _run_lease_case(
+        tmp_path, lease_state="expired", fail_az=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ci-deploy-roll" in result.stderr
+    assert "group create" in az_calls
+    assert calls == ["acquire", "release"]
+
+
+def test_deploy_sh_lease_wiring_static() -> None:
+    # One lease check, one immediate exit path: no sleep, poll or
+    # retry on a live lease; acquire before the first Azure
+    # mutation; the EXIT trap releases.
+    source = _DEPLOY_SH.read_text()
+    acquire = _extract_function(source, "acquire_deployment_lease")
+    release = _extract_function(source, "release_deployment_lease")
+    for body in (acquire, release):
+        assert "sleep" not in body and "while" not in body \
+            and "until" not in body and "for " not in body
+    assert acquire.count("acquire --resource-group") == 1
+    assert "trap release_deployment_lease EXIT" in source
+    assert source.index("acquire_deployment_lease || exit 1") < source.index(
+        "az group create"
+    )

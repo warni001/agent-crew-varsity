@@ -548,10 +548,51 @@ if [ "$NIM_SELECTED" = true ]; then
 fi
 SPEND_TABLE_URL="$(discover_spend_table_url)"
 REGISTRY_TMP=""
+
+# Deployment-ownership lease (issue #234): the Dec 29, 2026
+# collision -- deploy.sh ran against a CI deploy roll, revisions
+# moved under both. deploy.sh takes the same manifest-row lease
+# (lock_owner/lock_expires, the reconciler's 15 minutes, owned by
+# scripts/lease.py) before any Azure mutation and releases it on
+# exit, success or failure. A live lease held by another owner
+# defers: name the owner and expiry, touch nothing, never wait or
+# retry -- the operator re-runs. Expired leases are taken over
+# (the reconciler's rule); fields deploy.sh does not own are
+# preserved on write. LEASE_BIN is the single test seam; the
+# default is the real helper.
+LEASE_BIN="${LEASE_BIN:-python3 $REPO_ROOT/scripts/lease.py}"
+LEASE_OWNER="deploy-$(date -u +%s)-$$"
+LEASE_ACQUIRED=false
+release_deployment_lease() {
+  local _status=$?
+  if [ "$LEASE_ACQUIRED" = true ]; then
+    $LEASE_BIN release --resource-group "$RESOURCE_GROUP" \
+      --owner "$LEASE_OWNER" \
+      || echo "warning: deployment lease release failed; the lease expires on its own." >&2
+  fi
+  exit "$_status"
+}
+acquire_deployment_lease() {
+  echo "Acquiring deployment-ownership lease (owner $LEASE_OWNER) ..."
+  if ! $LEASE_BIN acquire --resource-group "$RESOURCE_GROUP" --owner "$LEASE_OWNER"; then
+    echo "error: deploy deferred by the deployment-ownership lease; nothing was mutated. Re-run deploy.sh when the lease stands no more." >&2
+    return 1
+  fi
+  LEASE_ACQUIRED=true
+}
+
 if [ -n "$SPEND_TABLE_URL" ] && [ "$SPEND_TABLE_URL" != "null" ]; then
+  # The RBAC grant above is idempotent lease-read setup (the
+  # deployer must reach the table to read the manifest at all);
+  # the lease is taken before the first mutating operation (the
+  # registry write inside resolve-deployments, the group create
+  # below, and the deployment).
   ensure_deployer_table_access "$SPEND_TABLE_URL"
+  trap release_deployment_lease EXIT
+  acquire_deployment_lease || exit 1
   MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --table-url "$SPEND_TABLE_URL")" || exit 1
 else
+  echo "note: no spend table yet (first bootstrap); no deployment lease exists and no CI deploy roll is in flight; continuing without one." >&2
   REGISTRY_TMP="$(mktemp)"
   if ! MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --registry-out "$REGISTRY_TMP")"; then
     rm -f "$REGISTRY_TMP"

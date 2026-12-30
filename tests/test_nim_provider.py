@@ -338,6 +338,37 @@ def test_resolve_nim_discovers_zero_entry_no_deployment() -> None:
     assert snapshot.table.deployments[_NIM_MODEL] == entry
 
 
+def test_resolve_nim_capacity_vars_are_inert() -> None:
+    # Issue #263: the owner's .env keeps VARSITY_ROLE_CAPACITY /
+    # VARSITY_JUDGE_CAPACITY set so switching back to Foundry
+    # needs no config change (capacity is an owner number, no
+    # default on Foundry). The Dec 30, 2026 NIM deploy relied on
+    # those values being inert for NIM selections. The values here
+    # are deliberately unparseable: any path that tried to
+    # validate or claim capacity for a NIM selection would raise
+    # CatalogError and fail this test, never quietly succeed.
+    env = _nim_env()
+    env["VARSITY_ROLE_CAPACITY"] = "inert-owner-number"
+    env["VARSITY_JUDGE_CAPACITY"] = "also-inert"
+    store = InMemoryRegistryStore()
+    resolved, table = resolve_deployments(
+        store, env, location="testloc",
+        nim_model_ids={_NIM_MODEL, "other/model"},
+    )
+    # No capacity claim: the resolved deployments list carries one
+    # entry (with capacity) per Foundry selection, and it is empty.
+    assert resolved == []
+    # The NIM selection resolved through the NIM path: $0 chat
+    # entry, no Foundry deployment, no capacity in the table entry.
+    entry = table.deployments[_NIM_MODEL]
+    assert entry.provider == "nvidia-nim"
+    assert entry.endpoint == "chat"
+    assert entry.supported_efforts == []
+    snapshot = store.read()
+    assert snapshot is not None
+    assert snapshot.table.deployments[_NIM_MODEL] == entry
+
+
 def test_resolve_nim_absent_model_fails_loud_writes_nothing() -> None:
     store = InMemoryRegistryStore()
     with pytest.raises(CatalogError, match="not in the NIM /models list"):

@@ -53,6 +53,7 @@ def _state() -> dict[str, Any]:
             ),
         },
         "admissions": [],
+        "manifest": None,
         "smoke": "Succeeded",
         "calls": [],
     }
@@ -63,10 +64,21 @@ def _runner(state: dict[str, Any]) -> Any:
         state["calls"].append(cmd)
         joined = " ".join(cmd)
         if "storage entity query" in joined:
+            if "release-manifest" in joined:
+                if state["manifest"] is None:
+                    return "[]"
+                return json.dumps(
+                    [{"Payload00": json.dumps(state["manifest"])}]
+                )
             # Real journal shape: PayloadNN chunks (control.py).
             return json.dumps(
                 [{"Payload00": json.dumps(a)} for a in state["admissions"]]
             )
+        if "storage entity merge" in joined:
+            for arg in cmd:
+                if arg.startswith("Payload00="):
+                    state["manifest"] = json.loads(arg[len("Payload00="):])
+            return ""
         if "revision list" in joined:
             return "ca-varsity-receiver--old\n"
         if "job start" in joined:
@@ -171,3 +183,49 @@ def test_smoke_failure_restores_previous_release() -> None:
         for cmd in state["calls"]
     )
     assert all(OLD in image for image in state["jobs"].values())
+
+
+def _targets(digest: str) -> dict[str, str]:
+    return {
+        "runtime": _img("agent-crew-varsity", digest),
+        "sandbox": _img("agent-crew-varsity-sandbox", digest),
+        "rust": _img("agent-crew-varsity-sandbox-rust", digest),
+    }
+
+
+def test_manifest_records_verified_after_smoke() -> None:
+    state = _state()
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert state["manifest"]["desired"] == _targets(NEW)
+    assert state["manifest"]["verified"] == _targets(NEW)
+    assert state["manifest"]["in_progress"] is None
+
+
+def test_smoke_failure_records_rejected_and_blocks_reroll() -> None:
+    state = _state()
+    state["smoke"] = "Failed"
+    assert _reconcile(state) == reconcile_apps.EXIT_ROLLED_BACK
+    assert state["manifest"]["rejected"] == _targets(NEW)
+    assert state["manifest"]["in_progress"] is None
+    # Rollback restored Job templates to OLD; if a later deploy
+    # re-points them at the rejected release, refuse the roll.
+    for name in state["jobs"]:
+        state["jobs"][name] = state["jobs"][name].replace(OLD, NEW)
+    state["env"]["VARSITY_SANDBOX_RUST_IMAGE"] = _targets(NEW)["rust"]
+    calls = len(state["calls"])
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert not any(
+        "update" in cmd for cmd in state["calls"][calls:]
+    )
+
+
+def test_interrupted_roll_superseded_by_new_desired() -> None:
+    state = _state()
+    state["manifest"] = {
+        "desired": _targets(OLD),
+        "in_progress": _targets(OLD),
+        "verified": None,
+        "rejected": None,
+    }
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert state["manifest"]["verified"] == _targets(NEW)

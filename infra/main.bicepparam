@@ -90,6 +90,11 @@ param budgetUsd = readEnvironmentVariable('VARSITY_BUDGET_USD', '190')
 param taskCapUsd = readEnvironmentVariable('VARSITY_TASK_CAP_USD', '')
 param cutoffAt = readEnvironmentVariable('VARSITY_CUTOFF_AT', '')
 
+// OWNER NUMBER: task time limit, whole minutes (issue #243).
+// Default preserves today's 59; hang/liveness safety only, not
+// spend enforcement. Dependent bounds derive from it.
+param taskLimitMinutes = int(readEnvironmentVariable('VARSITY_TASK_LIMIT_MINUTES', '59'))
+
 param taskTransport = readEnvironmentVariable('VARSITY_TASK_TRANSPORT', 'queue')
 param sessionPublicKey = readEnvironmentVariable('VARSITY_SESSION_PUBLIC_KEY', '')
 

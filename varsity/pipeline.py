@@ -42,6 +42,7 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import NO_USAGE_LIMITS, RoleAgents
 from varsity.canary_issue import format_marker, is_canonical_issue
+from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
@@ -142,9 +143,11 @@ _AUTHOR_EMAIL = "agent-crew-varsity[bot]@users.noreply.github.com"
 
 # Hang/liveness safety only, not spend enforcement: a wedged suite
 # or task must not hold the sandbox/queue forever. The dollar gate
-# alone enforces spending. Flagged for owner review Dec 21, 2026.
-_TEST_TIMEOUT_SECONDS = 1800.0
-_TASK_TIMEOUT_SECONDS = 59 * 60
+# alone enforces spending. Both bounds live in varsity/durations.py
+# (issue #243): the task limit is the one configured number, the
+# test cap an explicitly separate setting.
+_TEST_TIMEOUT_SECONDS = TEST_TIMEOUT_SECONDS
+_TASK_TIMEOUT_SECONDS = TASK_LIMIT.total_seconds()
 
 
 @dataclass(frozen=True, kw_only=True)

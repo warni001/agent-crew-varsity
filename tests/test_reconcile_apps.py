@@ -94,6 +94,8 @@ def _runner(state: dict[str, Any]) -> Any:
                 return str(state["env"]["VARSITY_SANDBOX_RUST_IMAGE"])
             if "VARSITY_SPEND_TABLE_URL" in query:
                 return str(state["env"]["VARSITY_SPEND_TABLE_URL"])
+            if "VARSITY_TASK_LIMIT_MINUTES" in query:
+                return str(state["env"].get("VARSITY_TASK_LIMIT_MINUTES", ""))
             pool = state["jobs"] if "job" in cmd else state["apps"]
             return str(pool[name])
         if "update" in cmd:
@@ -160,6 +162,23 @@ def test_stale_running_admission_does_not_block() -> None:
     }]
     assert _reconcile(state) == reconcile_apps.EXIT_OK
     assert all(NEW in image for image in state["apps"].values())
+
+
+def test_configured_task_limit_moves_claim_stale() -> None:
+    # Issue #243: claim-stale derives from the configured limit
+    # discovered in the live task-job env (120m + 6m margin), so
+    # a claim 100m old is live work, not presumed dead at 65m.
+    state = _state()
+    state["env"]["VARSITY_TASK_LIMIT_MINUTES"] = "120"
+    state["admissions"] = [{
+        "admission_id": "adm-long",
+        "status": "running",
+        "claimed_at": (NOW - timedelta(minutes=100)).isoformat(),
+        "updated_at": NOW.isoformat(),
+    }]
+    assert _reconcile(state) == reconcile_apps.EXIT_OK
+    assert all(OLD in image for image in state["apps"].values())
+    assert not any("update" in cmd for cmd in state["calls"])
 
 
 def test_already_current_is_noop() -> None:

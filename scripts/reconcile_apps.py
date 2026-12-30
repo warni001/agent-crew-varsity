@@ -15,9 +15,12 @@ self-heals on the next settlement or merge.
 Liveness is the admission journal (control partition, admission:*
 rows): STARTING/RUNNING/OUTCOME_RECORDED block the roll (an
 execution exists a roll could SIGTERM), except STARTING older
-than 5 minutes and RUNNING past the 65-minute claim-stale bound
-(the same bounds admission.py uses to presume a start/claim
-dead). Queued statuses (PENDING_FENCE/ADMITTED/START_FAILED) do
+than 5 minutes and RUNNING past the claim-stale bound (the
+configured task limit plus its margin, varsity/durations.py --
+the same bound admission.py uses to presume a start/claim dead;
+the configured limit is discovered from the live task-job env,
+never re-typed here). Queued statuses
+(PENDING_FENCE/ADMITTED/START_FAILED) do
 not block: nothing has started, the journal survives the roll,
 and blocking on them deadlocks queue against roll. The
 spend-unresolved flag alone does not block: it marks
@@ -56,6 +59,7 @@ recorded pending) if that race ever bites.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -63,7 +67,20 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlparse
+
+# varsity/durations.py is the one definition of the task-duration
+# stack (issue #243) and is stdlib-only; file-load it because this
+# script runs standalone (no varsity package installed, and
+# varsity/__init__ pulls the full runtime).
+_DURATIONS_SPEC = importlib.util.spec_from_file_location(
+    "varsity_durations",
+    Path(__file__).resolve().parents[1] / "varsity" / "durations.py",
+)
+assert _DURATIONS_SPEC is not None and _DURATIONS_SPEC.loader is not None
+_durations = importlib.util.module_from_spec(_DURATIONS_SPEC)
+_DURATIONS_SPEC.loader.exec_module(_durations)
 
 EXIT_OK = 0
 EXIT_ROLLED_BACK = 1
@@ -99,7 +116,9 @@ _KNOWN = _ACTIVE | frozenset(
     {"pending_fence", "admitted", "start_failed", "refused", "settled"}
 )
 _STARTING_STALE = timedelta(minutes=5)
-_CLAIM_STALE = timedelta(minutes=65)
+# Default claim-stale (configured task limit unset); reconcile()
+# discovers the live configured limit and derives from it instead.
+_CLAIM_STALE = _durations.CLAIM_STALE_AFTER
 _IMAGE_RE = re.compile(r"^[\w./-]+(?::[\w.-]+)?@sha256:[0-9a-f]{64}$")
 _IMAGE_QUERY = "properties.template.containers[0].image"
 
@@ -137,6 +156,24 @@ def _env_value(runner, rg: str, kind: str, name: str, var: str) -> str:
         "properties.template.containers[0].env"
         f"[?name=='{var}'].value | [0]",
     )
+
+
+def _claim_stale(runner, rg: str) -> timedelta:
+    """Claim-stale derived from the live configured task limit.
+
+    The task Job template env carries VARSITY_TASK_LIMIT_MINUTES
+    (bicep-wired); absent (pre-#243 template) means the durations
+    default. An invalid live value raises, and the caller defers:
+    never roll on a guessed bound.
+    """
+    raw = _env_value(
+        runner, rg, "job", "ca-varsity-task",
+        _durations.TASK_LIMIT_ENV,
+    )
+    if not raw:
+        return _CLAIM_STALE
+    limit = _durations.task_limit_from_env({_durations.TASK_LIMIT_ENV: raw})
+    return _durations.claim_stale_after(limit)
 
 
 def pending_targets(runner, rg: str) -> dict[str, str]:
@@ -187,7 +224,10 @@ def _parse_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def live_admissions(payloads: list[str], now: datetime) -> list[str]:
+def live_admissions(
+    payloads: list[str], now: datetime,
+    claim_stale: timedelta = _CLAIM_STALE,
+) -> list[str]:
     """Admission ids whose journal status means work may be live."""
     live = []
     for payload in payloads:
@@ -216,7 +256,7 @@ def live_admissions(payloads: list[str], now: datetime) -> list[str]:
             since = _parse_time(record.get("claimed_at")) or _parse_time(
                 record.get("updated_at")
             )
-            if since is not None and now - since >= _CLAIM_STALE:
+            if since is not None and now - since >= claim_stale:
                 continue
         live.append(str(record.get("admission_id") or "<unknown>"))
     return live
@@ -495,7 +535,10 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         return EXIT_OK
 
     try:
-        live = live_admissions(_admission_payloads(runner, rg), now())
+        claim_stale = _claim_stale(runner, rg)
+        live = live_admissions(
+            _admission_payloads(runner, rg), now(), claim_stale
+        )
     except Exception as exc:
         return defer(
             f"DEFERRED: cannot read admission liveness ({exc}); "
@@ -515,7 +558,9 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
         # started mid-roll stops the rest (next settlement
         # continues from state).
         try:
-            live = live_admissions(_admission_payloads(runner, rg), now())
+            live = live_admissions(
+                _admission_payloads(runner, rg), now(), claim_stale
+            )
         except Exception as exc:
             print(f"DEFERRED mid-roll: liveness unreadable ({exc}).",
                   file=sys.stderr)

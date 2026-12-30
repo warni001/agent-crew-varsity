@@ -32,6 +32,7 @@ from urllib.parse import quote
 from azure.data.tables import TableEntity
 from pydantic import BaseModel, ConfigDict, Field
 
+from varsity.durations import CLAIM_STALE_AFTER
 from varsity.failures import redact
 from varsity.models import (
     EVIDENCE_ERROR_MAX_CHARS,
@@ -70,10 +71,11 @@ PARTITION_KEY = "control"
 
 _LOG = logging.getLogger(__name__)
 
-# shortcut: a task claim older than the 59-minute task limit plus
-# margin is presumed dead (hard-killed execution, no outcome will
-# arrive); upgrade to a lease heartbeat if task limits grow.
-CLAIM_STALE_AFTER = timedelta(minutes=65)
+# CLAIM_STALE_AFTER derives from the configured task limit in
+# varsity/durations.py (issue #243).
+# shortcut: a claim older than the task limit plus margin is
+# presumed dead (hard-killed execution, no outcome will arrive);
+# upgrade to a lease heartbeat if task limits grow.
 
 
 class JournalConflictError(RuntimeError):

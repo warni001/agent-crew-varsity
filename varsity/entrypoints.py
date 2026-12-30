@@ -72,6 +72,7 @@ from varsity.control import (
     AzureTableControlStore,
     ControlJournal,
 )
+from varsity.deployment import sandbox_app_name
 from varsity.fence import AzureTableFenceStore, KillFence
 from varsity.gate import GateConfig, SpendGate
 from varsity.github import GitHubAppConfig, GitHubClient, GitHubConfigError
@@ -142,7 +143,9 @@ _MAX_WEBHOOK_BYTES = 1024 * 1024
 _WEBHOOK_READ_TIMEOUT_SECONDS = 10.0
 
 _DEFAULT_REPO = "warni001/agent-crew-varsity"
-_DEFAULT_SANDBOX_APP = "ca-varsity-sandbox-app"
+# Derived from BASE_NAME config (issue #247); unset preserves
+# the live sandbox app name.
+_DEFAULT_SANDBOX_APP = sandbox_app_name()
 _APP_RECONCILIATION_EVENT = "container-app-reconcile"
 _DEFAULT_REPO_CONFIGS = {
     _DEFAULT_REPO: RepoConfig(sandbox_app=_DEFAULT_SANDBOX_APP),
@@ -171,12 +174,11 @@ def _repo_configs(env: Mapping[str, str]) -> dict[str, RepoConfig]:
     configs: dict[str, RepoConfig]
     if raw_configs is None:
         configs = dict(_DEFAULT_REPO_CONFIGS)
-        default = configs[_DEFAULT_REPO]
         sandbox_url = env.get("VARSITY_SANDBOX_APP_URL", "").strip()
         sandbox_app = (
             sandbox_app_name_from_url(sandbox_url)
             if sandbox_url
-            else default.sandbox_app
+            else sandbox_app_name(env)
         )
         configs[_DEFAULT_REPO] = RepoConfig(
             test_command=PipelineConfig.from_env(env).test_command,

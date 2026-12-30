@@ -16,7 +16,8 @@
 # issue exists; a cleanup failure flips the verdict too.
 #
 # Usage: scripts/queue-canary.sh
-# Env: RG, REPO, AZ, GH, PYTHON, RECEIVER_APP, TASK_APP,
+# Env: BASE_NAME, RESOURCE_GROUP/RG, REPO, AZ, GH, PYTHON,
+#      RECEIVER_APP, TASK_APP,
 #      SANDBOX_APP, LOG_WORKSPACE,
 #      QUEUE_CANARY_TIMEOUT_SECONDS, QUEUE_CANARY_POLL_SECONDS.
 # Needs: gh authenticated with issue/PR write on REPO; az logged in
@@ -24,15 +25,16 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RG="${RG:-rg-agent-crew-varsity}"
+BASE_NAME="${BASE_NAME:-varsity}"
+RG="${RG:-${RESOURCE_GROUP:-rg-agent-crew-varsity}}"
 REPO="${REPO:-warni001/agent-crew-varsity}"
 AZ="${AZ:-az}"
 GH="${GH:-gh}"
 PYTHON="${PYTHON:-python3}"
-RECEIVER_APP="${RECEIVER_APP:-ca-varsity-receiver}"
-TASK_APP="${TASK_APP:-ca-varsity-task-app}"
-SANDBOX_APP="${SANDBOX_APP:-ca-varsity-sandbox-app}"
-LOG_WORKSPACE="${LOG_WORKSPACE:-log-varsity}"
+RECEIVER_APP="${RECEIVER_APP:-ca-$BASE_NAME-receiver}"
+TASK_APP="${TASK_APP:-ca-$BASE_NAME-task-app}"
+SANDBOX_APP="${SANDBOX_APP:-ca-$BASE_NAME-sandbox-app}"
+LOG_WORKSPACE="${LOG_WORKSPACE:-log-$BASE_NAME}"
 TIMEOUT="${QUEUE_CANARY_TIMEOUT_SECONDS:-1800}"
 POLL="${QUEUE_CANARY_POLL_SECONDS:-20}"
 

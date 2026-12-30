@@ -62,6 +62,20 @@ param reviewerModel = readEnvironmentVariable('VARSITY_REVIEWER_MODEL', '')
 param auditorModel = readEnvironmentVariable('VARSITY_AUDITOR_MODEL', '')
 param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')
 
+// Provider selection (issue #261): foundry default preserves
+// current behavior; nvidia-nim per role/judge runs that model
+// ID over NIM chat with no Foundry deployment for it. The NIM
+// key itself never goes through this file: bicep wires the Key
+// Vault secret nvidia-nim-api-key by reference to task
+// workloads only, and only when a selection names NIM.
+param roleProvider = readEnvironmentVariable('VARSITY_ROLE_PROVIDER', 'foundry')
+param plannerProvider = readEnvironmentVariable('VARSITY_PLANNER_PROVIDER', '')
+param builderProvider = readEnvironmentVariable('VARSITY_BUILDER_PROVIDER', '')
+param reviewerProvider = readEnvironmentVariable('VARSITY_REVIEWER_PROVIDER', '')
+param auditorProvider = readEnvironmentVariable('VARSITY_AUDITOR_PROVIDER', '')
+param judgeProvider = readEnvironmentVariable('VARSITY_JUDGE_PROVIDER', 'foundry')
+param nimBaseUrl = readEnvironmentVariable('VARSITY_NIM_BASE_URL', 'https://integrate.api.nvidia.com/v1')
+
 // Desired reasoning effort is deploy config (issue #221):
 // role default max, judge default medium, per-role overrides
 // empty = role value. Runtime clamps desired to each

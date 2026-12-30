@@ -52,12 +52,25 @@ class MissingUsageError(Exception):
     """Response carries no usable usage; pricing it $0 would undercount."""
 
 
+#: Providers a registry entry can name (issue #261). Foundry is
+#: the default every pre-provider row reads back as; nvidia-nim
+#: is the hosted NIM free tier (chat completions, $0 rates).
+PROVIDERS = ("foundry", "nvidia-nim")
+
+#: NVIDIA NIM hosted endpoint default (issue #261): config
+#: (VARSITY_NIM_BASE_URL) overrides it; one home for the literal.
+NIM_DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+
 class PriceTier(BaseModel):
+    # Rates are non-negative here; DeploymentPrices enforces the
+    # provider rule (Foundry > 0, NIM free tier exactly 0) so a
+    # $0 Foundry row can never price calls free by accident.
     min_input_tokens: int = Field(ge=0)
-    input_per_million: Decimal = Field(gt=0)
-    output_per_million: Decimal = Field(gt=0)
-    cached_input_per_million: Decimal | None = Field(default=None, gt=0)
-    cache_write_per_million: Decimal | None = Field(default=None, gt=0)
+    input_per_million: Decimal = Field(ge=0)
+    output_per_million: Decimal = Field(ge=0)
+    cached_input_per_million: Decimal | None = Field(default=None, ge=0)
+    cache_write_per_million: Decimal | None = Field(default=None, ge=0)
 
 
 class DeploymentPrices(BaseModel):
@@ -77,6 +90,9 @@ class DeploymentPrices(BaseModel):
     format: str = "OpenAI"
     model: str = ""
     version: str = ""
+    # Provider identity (issue #261): rows written before this
+    # field read back as Foundry, which is what they are.
+    provider: str = "foundry"
     endpoint: str = "responses"
     tiered: bool = False
     capacity_unit: str = "tpm-thousands"
@@ -89,12 +105,53 @@ class DeploymentPrices(BaseModel):
         mins = [t.min_input_tokens for t in self.tiers]
         if mins != sorted(mins) or mins[0] != 0:
             raise ValueError("tiers must start at 0 and ascend by min_input_tokens")
+        if self.provider not in PROVIDERS:
+            raise ValueError(
+                f"provider must be one of {list(PROVIDERS)}, "
+                f"got {self.provider!r}"
+            )
+        rates = [
+            rate
+            for tier in self.tiers
+            for rate in (
+                tier.input_per_million,
+                tier.output_per_million,
+                tier.cached_input_per_million,
+                tier.cache_write_per_million,
+            )
+            if rate is not None
+        ]
+        if self.provider == "nvidia-nim":
+            # Free tier only in this slice: $0 is the provider's
+            # price, not an invented one. A paid NIM mode needs
+            # discovered/configured pricing first and fails loud
+            # here until then. Effort is omitted uniformly, so a
+            # recorded effort set would be a lie; [] records that.
+            if self.endpoint != "chat":
+                raise ValueError("nvidia-nim entries use the chat endpoint")
+            if any(rate != 0 for rate in rates):
+                raise ValueError(
+                    "nvidia-nim registry rates must be $0 (free tier); "
+                    "paid NIM pricing is not configured"
+                )
+            if self.supported_efforts:
+                raise ValueError(
+                    "nvidia-nim entries record no supported efforts; "
+                    "reasoning_effort is omitted for NIM"
+                )
+        elif any(rate == 0 for rate in rates):
+            raise ValueError(
+                "foundry registry rates must be positive; a $0 row "
+                "would price calls free"
+            )
         if self.supported_efforts is not None:
             unknown = [
                 e for e in self.supported_efforts
                 if e not in REASONING_EFFORTS
             ]
-            if unknown or not self.supported_efforts:
+            if unknown or (
+                not self.supported_efforts and self.provider != "nvidia-nim"
+            ):
                 raise ValueError(
                     "supported_efforts must be a non-empty subset of "
                     f"{list(REASONING_EFFORTS)}, got {self.supported_efforts}"
@@ -121,8 +178,7 @@ class PriceTable(BaseModel):
     #: Response model name -> deployment row (dated snapshots etc.).
     aliases: dict[str, str] = Field(default_factory=dict)
 
-    def endpoint_for(self, deployment: str) -> str:
-        """Endpoint style from the registry; unknown fails loud."""
+    def _entry(self, deployment: str) -> DeploymentPrices:
         entry = self.deployments.get(self.resolve(deployment))
         if entry is None:
             raise UnknownDeploymentError(
@@ -130,7 +186,15 @@ class PriceTable(BaseModel):
                 "deploy.sh discovers selected models into the "
                 "storage registry"
             )
-        return entry.endpoint
+        return entry
+
+    def endpoint_for(self, deployment: str) -> str:
+        """Endpoint style from the registry; unknown fails loud."""
+        return self._entry(deployment).endpoint
+
+    def provider_for(self, deployment: str) -> str:
+        """Provider from the registry; unknown fails loud."""
+        return self._entry(deployment).provider
 
     def clamp_effort(self, deployment: str, desired: str) -> str:
         """Desired effort clamped to the deployment's capability.
@@ -141,12 +205,11 @@ class PriceTable(BaseModel):
         or below desired raises instead of sending a request
         the model would reject (issue #221).
         """
-        entry = self.deployments.get(self.resolve(deployment))
-        if entry is None:
-            raise UnknownDeploymentError(
-                f"deployment {deployment!r} not in model registry; "
-                "deploy.sh discovers selected models into the "
-                "storage registry"
+        entry = self._entry(deployment)
+        if entry.provider == "nvidia-nim":
+            raise UnsupportedEffortError(
+                f"deployment {deployment!r} is nvidia-nim; "
+                "reasoning_effort is omitted for NIM, never clamped"
             )
         if desired not in REASONING_EFFORTS:
             raise UnsupportedEffortError(

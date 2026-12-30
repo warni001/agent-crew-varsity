@@ -176,6 +176,23 @@ param builderModel string = ''
 param reviewerModel string = ''
 param auditorModel string = ''
 
+@description('Provider for all pipeline roles (issue #261), wired to VARSITY_<ROLE>_PROVIDER. foundry (default) preserves current behavior exactly; nvidia-nim runs the selected model ID as-is over NIM chat completions with no Foundry deployment for it, the API key wired from the Key Vault secret nvidia-nim-api-key to task workloads only. Judge provider is independent.')
+@allowed(['foundry', 'nvidia-nim'])
+param roleProvider string = 'foundry'
+
+@description('Per-role provider overrides (VARSITY_<ROLE>_PROVIDER in .env); empty = roleProvider.')
+@allowed(['', 'foundry', 'nvidia-nim'])
+param plannerProvider string = ''
+@allowed(['', 'foundry', 'nvidia-nim'])
+param builderProvider string = ''
+@allowed(['', 'foundry', 'nvidia-nim'])
+param reviewerProvider string = ''
+@allowed(['', 'foundry', 'nvidia-nim'])
+param auditorProvider string = ''
+
+@description('NVIDIA NIM base URL (issue #261), wired to VARSITY_NIM_BASE_URL. Config with the hosted endpoint as default; only read when a selection names provider nvidia-nim.')
+param nimBaseUrl string = 'https://integrate.api.nvidia.com/v1'
+
 // The one structural copy of the default role model name: a
 // template applied without deploy.sh (which derives the
 // default from varsity/agents.py) still needs a literal.
@@ -186,6 +203,10 @@ var plannerDeployment = plannerModel != '' ? plannerModel : roleDeployment
 var builderDeployment = builderModel != '' ? builderModel : roleDeployment
 var reviewerDeployment = reviewerModel != '' ? reviewerModel : roleDeployment
 var auditorDeployment = auditorModel != '' ? auditorModel : roleDeployment
+var plannerProviderName = plannerProvider != '' ? plannerProvider : roleProvider
+var builderProviderName = builderProvider != '' ? builderProvider : roleProvider
+var reviewerProviderName = reviewerProvider != '' ? reviewerProvider : roleProvider
+var auditorProviderName = auditorProvider != '' ? auditorProvider : roleProvider
 
 @description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221). Judge stays independent.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -212,6 +233,21 @@ var judgeDeployment = judgeModel != '' ? judgeModel : 'gpt-6.3-astra'
 @description('Desired reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job. Clamped to the judge deployment supported efforts like the roles.')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param judgeReasoningEffort string = 'medium'
+
+@description('Provider for the trajectory judge (issue #261), wired to VARSITY_JUDGE_PROVIDER; independent of the role provider like the judge model.')
+@allowed(['foundry', 'nvidia-nim'])
+param judgeProvider string = 'foundry'
+
+// The NIM secret reference and grant exist only when a
+// selection actually names NIM, so a Foundry-only deploy never
+// requires the nvidia-nim-api-key secret to exist.
+var nimSelected = contains([
+  plannerProviderName
+  builderProviderName
+  reviewerProviderName
+  auditorProviderName
+  judgeProvider
+], 'nvidia-nim')
 
 @description('Builder/role harness tuning (issue #244), wired to the VARSITY_BUILDER_* / VARSITY_ROLE_*_RETRIES / VARSITY_CONNECTION_RETRY_* task env vars. Defaults are exactly the values live before they became config; a changed value is a tuning decision from live-run evidence, validated fail-loud at agent build. None is a spend limit: tooling never enforces spending, the dollar gate alone does.')
 param builderCompactionTokens string = '60000'
@@ -300,6 +336,7 @@ var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixe
 var githubAppPemSecretName = 'github-app-private-key'
 var webhookSecretName = 'github-webhook-secret'
 var sessionSigningSecretName = 'session-signing-key'
+var nimApiKeySecretName = 'nvidia-nim-api-key'
 
 // Built-in role definition IDs.
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
@@ -388,6 +425,14 @@ resource webhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing =
 resource sessionSigningSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
   parent: vault
   name: sessionSigningSecretName
+}
+
+// Owner-stored NIM key (issue #261); deploy.sh never creates
+// or prints it. Existing + conditional: referenced only when
+// a selection names nvidia-nim.
+resource nimApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = if (nimSelected) {
+  parent: vault
+  name: nimApiKeySecretName
 }
 
 // --- Identities ----------------------------------------------------
@@ -633,12 +678,18 @@ var sharedEnvBase = [
   { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }
   { name: 'VARSITY_REVIEWER_MODEL', value: reviewerDeployment }
   { name: 'VARSITY_AUDITOR_MODEL', value: auditorDeployment }
+  { name: 'VARSITY_PLANNER_PROVIDER', value: plannerProviderName }
+  { name: 'VARSITY_BUILDER_PROVIDER', value: builderProviderName }
+  { name: 'VARSITY_REVIEWER_PROVIDER', value: reviewerProviderName }
+  { name: 'VARSITY_AUDITOR_PROVIDER', value: auditorProviderName }
+  { name: 'VARSITY_NIM_BASE_URL', value: nimBaseUrl }
   { name: 'VARSITY_PLANNER_REASONING_EFFORT', value: plannerEffort }
   { name: 'VARSITY_BUILDER_REASONING_EFFORT', value: builderEffort }
   { name: 'VARSITY_REVIEWER_REASONING_EFFORT', value: reviewerEffort }
   { name: 'VARSITY_AUDITOR_REASONING_EFFORT', value: auditorEffort }
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeDeployment }
+  { name: 'VARSITY_JUDGE_PROVIDER', value: judgeProvider }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
   { name: 'VARSITY_BUILDER_COMPACTION_TOKENS', value: builderCompactionTokens }
   { name: 'VARSITY_BUILDER_LOOP_WINDOW', value: builderLoopWindow }
@@ -801,7 +852,7 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
       // Platform maximum, not a tuned limit: the per-task caps
       // in code are the real bound and must trip first.
       replicaTimeout: taskJobReplicaTimeoutSeconds
-      secrets: [
+      secrets: concat([
         {
           name: 'githubapppem'
           keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
@@ -816,7 +867,15 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
-      ]
+      ], nimSelected ? [
+        {
+          // NIM key (issue #261): task workloads only, never
+          // receiver/reconcile/sandbox.
+          name: 'nvidiaapikey'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${nimApiKeySecretName}'
+          identity: taskIdentity.id
+        }
+      ] : [])
     }
     template: {
       containers: [
@@ -857,7 +916,12 @@ resource taskJob 'Microsoft.App/jobs@2024-03-01' = {
               name: 'AZURE_CLIENT_ID'
               value: taskIdentity.properties.clientId
             }
-          ])
+          ], nimSelected ? [
+            {
+              name: 'VARSITY_NVIDIA_NIM_API_KEY'
+              secretRef: 'nvidiaapikey'
+            }
+          ] : [])
         }
       ]
     }
@@ -994,7 +1058,7 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
       // Cost bound per smoke, not a tuned limit: one model call
       // plus a few Table calls; 600s caps a hung execution.
       replicaTimeout: smokeJobReplicaTimeoutSeconds
-      secrets: [
+      secrets: concat([
         {
           name: 'githubapppem'
           keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
@@ -1009,7 +1073,15 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
-      ]
+      ], nimSelected ? [
+        {
+          // NIM key (issue #261): task workloads only, never
+          // receiver/reconcile/sandbox.
+          name: 'nvidiaapikey'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${nimApiKeySecretName}'
+          identity: taskIdentity.id
+        }
+      ] : [])
     }
     template: {
       containers: [
@@ -1052,7 +1124,12 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
               name: 'VARSITY_TASK_MODE'
               value: 'smoke'
             }
-          ])
+          ], nimSelected ? [
+            {
+              name: 'VARSITY_NVIDIA_NIM_API_KEY'
+              secretRef: 'nvidiaapikey'
+            }
+          ] : [])
         }
       ]
     }
@@ -1127,7 +1204,7 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
         targetPort: 8080
         transport: 'auto'
       }
-      secrets: [
+      secrets: concat([
         {
           name: 'githubapppem'
           keyVaultUrl: '${vault.properties.vaultUri}secrets/${githubAppPemSecretName}'
@@ -1142,7 +1219,15 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
           name: 'appinsights'
           value: appInsights.properties.ConnectionString
         }
-      ]
+      ], nimSelected ? [
+        {
+          // NIM key (issue #261): task workloads only, never
+          // receiver/reconcile/sandbox.
+          name: 'nvidiaapikey'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/${nimApiKeySecretName}'
+          identity: taskIdentity.id
+        }
+      ] : [])
     }
     template: {
       containers: [
@@ -1159,7 +1244,9 @@ resource taskApp 'Microsoft.App/containerApps@2025-02-02-preview' = {
             { name: 'AZURE_CLIENT_ID', value: taskIdentity.properties.clientId }
             { name: 'PORT', value: '8080' }
             { name: 'VARSITY_WORKSPACE_PARENT', value: '/workspace' }
-          ])
+          ], nimSelected ? [
+            { name: 'VARSITY_NVIDIA_NIM_API_KEY', secretRef: 'nvidiaapikey' }
+          ] : [])
         }
       ]
       scale: {
@@ -1476,6 +1563,19 @@ resource taskQueueContributorAccess 'Microsoft.Authorization/roleAssignments@202
 resource taskSessionSigningAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(sessionSigningSecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
   scope: sessionSigningSecret
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: taskIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// NIM key read (issue #261): task identity only, scoped to the
+// one secret, only when a selection names nvidia-nim. Receiver
+// and sandbox never touch it.
+resource taskNimApiKeyAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (nimSelected) {
+  name: guid(nimApiKeySecret.id, taskIdentity.id, keyVaultSecretsUserRoleId)
+  scope: nimApiKeySecret
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
     principalId: taskIdentity.properties.principalId

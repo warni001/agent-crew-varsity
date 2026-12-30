@@ -54,10 +54,16 @@ class SpendEvent(BaseModel):
     admission_id: str
     role: Role
     model: str
+    # Provider that ran the model (issue #261); rows written
+    # before this field were all Foundry and read back so.
+    provider: str = "foundry"
     input_tokens: int = Field(ge=0)
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(ge=0)
+    # Reasoning tokens where the provider reports them; a subset
+    # of output_tokens, never added on top of it.
+    reasoning_tokens: int = Field(default=0, ge=0)
     # Signed: bookkeeping corrections (true-ups to billed actuals)
     # can be negative. Priced requests stay non-negative by
     # construction -- price math over gt=0 rates and ge=0 tokens.
@@ -81,6 +87,7 @@ class CostBucket(BaseModel):
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
 
     def add(self, event: SpendEvent) -> None:
         self.usd += event.usd
@@ -90,6 +97,7 @@ class CostBucket(BaseModel):
         self.cache_read_tokens += event.cache_read_tokens
         self.cache_write_tokens += event.cache_write_tokens
         self.output_tokens += event.output_tokens
+        self.reasoning_tokens += event.reasoning_tokens
 
 
 class AdmissionCost(CostBucket):
@@ -218,6 +226,7 @@ class AzureTableSpendLedger:
                 "admission_id": event.admission_id,
                 "role": event.role.value,
                 "model": event.model,
+                "provider": event.provider,
                 # Explicit Int64: plain int is Edm.Int32, raises >= 2^31.
                 "usd_billionths": _int64_billionths(event.usd),
                 "payload": event.model_dump_json(),

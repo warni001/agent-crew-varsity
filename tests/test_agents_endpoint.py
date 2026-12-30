@@ -1,7 +1,7 @@
 """Endpoint wiring pins: classic host + /openai/v1/ surface.
 
 Issue #33 stalled on its first model call with ModelNotFoundError
-404: _azure_models passed azure_endpoint=<cognitiveservices host>,
+404: _role_models passed azure_endpoint=<cognitiveservices host>,
 so Responses hit <endpoint>/openai/responses, which does not serve
 these deployments. Agent-crew proved the working combination long
 before (crew/config.py derive_classic_endpoint, crew/clients.py
@@ -22,7 +22,7 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
     AgentConfig,
-    _azure_models,
+    _role_models,
     _classic_endpoint,
     build_builder_agent,
     build_role_agents,
@@ -59,9 +59,9 @@ def test_classic_endpoint_rejects_unknown_host() -> None:
         _classic_endpoint("https://example.invalid/")
 
 
-def test_azure_models_client_wiring() -> None:
+def test_role_models_client_wiring() -> None:
     # Real construction, no network: the deployed path, not a fake.
-    models = _azure_models(
+    models = _role_models(
         AgentConfig(
             foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/",
             registry=price_table(),
@@ -140,7 +140,7 @@ def test_chat_model_uses_foundry_host() -> None:
     from varsity.agents import RoleModelConfig
 
     flash = RoleModelConfig(deployment="deepseek-v4.1-flash-1017")
-    models = _azure_models(
+    models = _role_models(
         AgentConfig(
             foundry_endpoint="https://foundry-varsity-44vf5ft4.cognitiveservices.azure.com/",
             planner=flash, builder=flash, reviewer=flash, auditor=flash,

@@ -430,6 +430,7 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         task_cap_usd=gate_config.task_cap_usd,
         total_stop_usd=gate_config.total_stop_usd,
         deadline=gate_config.deadline,
+        estimate=gate_config.estimate,
     )
     receiver = ReceiverService(
         journal,

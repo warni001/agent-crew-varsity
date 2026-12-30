@@ -35,6 +35,12 @@ never silently disables. infra/main.bicep sets the $190 stop explicitly so a dep
 silently drop it. The cutoff has no code default (owner, Dec 27,
 2026): a date tied to a credit grant is config, set via
 VARSITY_CUTOFF_AT at deploy; unset means not enforced.
+Missing-usage estimate conservatism is config too (issue #245):
+``VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS`` /
+``VARSITY_ESTIMATE_INPUT_MULTIPLIER`` /
+``VARSITY_ESTIMATE_INPUT_SLACK_TOKENS``, defaults preserving
+today's estimate sizes exactly; bounds size labeled estimates
+only, never sent as max_tokens.
 """
 
 import logging
@@ -45,6 +51,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WrapModelRequestHandler
@@ -65,7 +72,7 @@ from pydantic_ai_harness.spend_limits import (
 
 from varsity.failures import redact
 from varsity.ledger import CostReport, InMemorySpendLedger, SpendEvent, SpendLedger
-from varsity.models import MISSING_USAGE_OUTPUT_BOUND, AdmissionDeps, Role
+from varsity.models import AdmissionDeps, Role
 from varsity.prices import MissingUsageError, PriceTable
 from varsity.store import (
     InMemoryUnresolvedRequestStore,
@@ -110,6 +117,76 @@ _PRICING_BOUNDS: ContextVar[_PricingBounds | None] = ContextVar(
 )
 
 
+# Missing-usage estimate sizing only -- NOT a cap, never sent as
+# max_tokens (owner removed all role output caps Dec 21, 2026:
+# reasoning tokens count against max_tokens, so a cap can burn the
+# whole input spend and generate nothing; the dollar gate governs).
+# Conservatism is config, not per-role literals (issue #245): one
+# configured output base scaled by each role's relative output
+# size, plus the input-bound formula constants. The ratios are
+# the roles' relative shape; at the default base they reproduce
+# the former per-role bounds exactly (planner/reviewer 16,384,
+# auditor 24,576, builder 32,768), and judge/diagnosis -- absent
+# from the old dict, silently falling back to its max -- are now
+# explicit at that same 32,768. Every Role is listed, so a new
+# role fails loud (KeyError, and the completeness test) instead
+# of silently inheriting a bound.
+_ROLE_OUTPUT_RATIO: dict[Role, Fraction] = {
+    Role.PLANNER: Fraction(1),
+    Role.BUILDER: Fraction(2),
+    Role.REVIEWER: Fraction(1),
+    Role.AUDITOR: Fraction(3, 2),
+    Role.JUDGE: Fraction(2),
+    Role.DIAGNOSIS: Fraction(2),
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class EstimatePolicy:
+    """Missing-usage estimate conservatism (issue #245).
+
+    Defaults preserve today's estimate sizes exactly; changing a
+    value is deploy config (VARSITY_ESTIMATE_*), wired .env ->
+    deploy.sh -> bicep -> task env like the other gate settings.
+    Bounds size a labeled estimate only: never sent as
+    max_tokens, never a cap, work stays kept.
+    """
+
+    output_base_tokens: int = 16_384
+    input_multiplier: int = 2
+    input_slack_tokens: int = 1_024
+
+    def __post_init__(self) -> None:
+        if self.output_base_tokens <= 0:
+            raise ValueError(
+                "estimate output_base_tokens must be positive, "
+                f"got {self.output_base_tokens}"
+            )
+        if self.input_multiplier < 1:
+            raise ValueError(
+                "estimate input_multiplier must be at least 1, "
+                f"got {self.input_multiplier}"
+            )
+        if self.input_slack_tokens < 0:
+            raise ValueError(
+                "estimate input_slack_tokens must be non-negative, "
+                f"got {self.input_slack_tokens}"
+            )
+
+    def output_bound(self, role: Role) -> int:
+        bound = self.output_base_tokens * _ROLE_OUTPUT_RATIO[role]
+        # Exact at any base divisible by 2 (the default is);
+        # otherwise round up -- an estimate bound never shrinks
+        # below the configured conservatism.
+        return -(-bound.numerator // bound.denominator)
+
+    def input_bound(self, estimate: int) -> int:
+        return max(
+            estimate * self.input_multiplier,
+            estimate + self.input_slack_tokens,
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class GateConfig:
     """Operator stop line + cutoff from the environment (issue #13).
@@ -131,15 +208,55 @@ class GateConfig:
     task_cap_usd: Decimal
     total_stop_usd: Decimal | None = None
     deadline: datetime | None = None
+    estimate: EstimatePolicy = field(default_factory=EstimatePolicy)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "GateConfig":
         values = os.environ if env is None else env
+        defaults = EstimatePolicy()
         return cls(
             task_cap_usd=_parse_task_cap_usd(values.get("VARSITY_TASK_CAP_USD")),
             total_stop_usd=_parse_budget_usd(values.get("VARSITY_BUDGET_USD")),
             deadline=_parse_cutoff_at(values.get("VARSITY_CUTOFF_AT")),
+            estimate=EstimatePolicy(
+                output_base_tokens=_parse_estimate_int(
+                    values.get("VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS"),
+                    "VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS",
+                    defaults.output_base_tokens,
+                    minimum=1,
+                ),
+                input_multiplier=_parse_estimate_int(
+                    values.get("VARSITY_ESTIMATE_INPUT_MULTIPLIER"),
+                    "VARSITY_ESTIMATE_INPUT_MULTIPLIER",
+                    defaults.input_multiplier,
+                    minimum=1,
+                ),
+                input_slack_tokens=_parse_estimate_int(
+                    values.get("VARSITY_ESTIMATE_INPUT_SLACK_TOKENS"),
+                    "VARSITY_ESTIMATE_INPUT_SLACK_TOKENS",
+                    defaults.input_slack_tokens,
+                    minimum=0,
+                ),
+            ),
         )
+
+
+def _parse_estimate_int(
+    raw: str | None, var: str, default: int, *, minimum: int
+) -> int:
+    # Unset = today's default; set-but-blank/invalid refuses
+    # startup naming the variable, never silently reverts.
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"{var} must be an integer >= {minimum}, got {raw!r}"
+        ) from None
+    if value < minimum:
+        raise ValueError(f"{var} must be an integer >= {minimum}, got {raw!r}")
+    return value
 
 
 def _parse_task_cap_usd(raw: str | None) -> Decimal:
@@ -281,6 +398,11 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
     finish_rate_limit: Callable[[str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False
     )
+    # Missing-usage estimate conservatism (issue #245), from
+    # GateConfig; defaults preserve today's estimate sizes.
+    estimate: EstimatePolicy = field(
+        default_factory=EstimatePolicy, repr=False, compare=False
+    )
 
     async def wrap_model_request(
         self,
@@ -290,7 +412,7 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
         request_id = await self.begin(ctx.deps) if self.begin is not None else None
-        bounds = _pricing_bounds(ctx, request_context)
+        bounds = _pricing_bounds(ctx, request_context, self.estimate)
         token = _PRICING_BOUNDS.set(bounds)
         try:
             response = await super().wrap_model_request(
@@ -361,15 +483,19 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
 
 
 def _pricing_bounds(
-    ctx: RunContext[AdmissionDeps], request_context: ModelRequestContext
+    ctx: RunContext[AdmissionDeps],
+    request_context: ModelRequestContext,
+    policy: EstimatePolicy,
 ) -> _PricingBounds:
     """Estimate bounds from the actual request, not a flat worst case.
 
-    Input: twice the Harness context estimate (messages + tool
-    definitions), so the bound covers estimator error without a
-    200k-token flat charge that would blow the task cap by itself
-    on an Astra call. Output: the role's missing-usage estimate
-    bound (sizing only; no max_tokens cap is sent, owner Dec 21).
+    Input: the configured multiple of the Harness context
+    estimate (messages + tool definitions), floored at estimate
+    plus the configured slack, so the bound covers estimator
+    error without a 200k-token flat charge that would blow the
+    task cap by itself on an Astra call. Output: the role's
+    derived missing-usage estimate bound (sizing only; no
+    max_tokens cap is sent, owner Dec 21).
     """
     try:
         estimate = estimate_context_tokens(
@@ -381,10 +507,8 @@ def _pricing_bounds(
         # back to a coarse size bound from the serialized messages.
         estimate = sum(len(str(message)) for message in request_context.messages) // 2
     return _PricingBounds(
-        input_bound=max(estimate * 2, estimate + 1024),
-        output_bound=MISSING_USAGE_OUTPUT_BOUND.get(
-            ctx.deps.role, max(MISSING_USAGE_OUTPUT_BOUND.values())
-        ),
+        input_bound=policy.input_bound(estimate),
+        output_bound=policy.output_bound(ctx.deps.role),
     )
 
 
@@ -415,6 +539,7 @@ class SpendGate:
         task_cap_usd: Decimal,
         total_stop_usd: Decimal | None = TOTAL_STOP_USD,
         deadline: datetime | None = None,
+        estimate: EstimatePolicy | None = None,
     ) -> None:
         # None disables that knob (issue #13); a configured value
         # is validated here too, so no caller can install a stop
@@ -444,6 +569,7 @@ class SpendGate:
         self._task_cap = task_cap_usd
         self._total_stop = total_stop_usd
         self._deadline = deadline
+        self._estimate = estimate if estimate is not None else EstimatePolicy()
         self._blocked_reason: str | None = None
 
     def block(self, reason: str) -> None:
@@ -489,6 +615,7 @@ class SpendGate:
             begin=self._begin_request,
             finish=self._finish_request,
             finish_rate_limit=self._finish_rate_limit_request,
+            estimate=self._estimate,
         )
 
     def _price_bounded(self, response: ModelResponse) -> Decimal:

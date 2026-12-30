@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_runtime_image_creates_writable_workspace() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
-    base = dockerfile.split("FROM python:3.12-slim AS base", 1)[1].split(
+    base = dockerfile.split("AS base", 1)[1].split(
         "FROM base AS deps", 1
     )[0]
     # /workspace created varsity-owned once, in the stable base
@@ -32,7 +32,7 @@ def test_runtime_image_creates_writable_workspace() -> None:
         "FROM base AS sandbox-tools", 1
     )[0]
     sandbox = dockerfile.split("FROM sandbox-tools AS sandbox", 1)[1].split(
-        "FROM sandbox-tools AS rust-tools", 1
+        "FROM base AS rust-tools", 1
     )[0]
     for target in (runtime, sandbox):
         # Both ponytail files load verbatim at runtime; a missing
@@ -53,8 +53,10 @@ def test_dockerfile_layers_stable_first_code_last() -> None:
     assert "uv sync --frozen --no-install-project" in deps
     # Toolchain stages carry no code, so no apt/toolchain layer
     # sits downstream of a code copy in any target. In
-    # particular sandbox-rust builds on rust-tools, never on
-    # sandbox (that reinstalled rustup per code change, #180).
+    # particular sandbox-rust never builds on sandbox (that
+    # reinstalled rustup per code change, #180), and rust-tools
+    # branches off base, not sandbox-tools, so lockfile changes
+    # cannot bust the toolchain layer (Dec 29, 2026).
     assert "FROM sandbox AS sandbox-rust" not in dockerfile
     for stage in ("sandbox-tools", "rust-tools"):
         section = dockerfile.split(f"AS {stage}", 1)[1].split("\nFROM ", 1)[0]
@@ -67,7 +69,7 @@ def test_dockerfile_layers_stable_first_code_last() -> None:
     for header in (
         "FROM base AS runtime",
         "FROM sandbox-tools AS sandbox",
-        "FROM rust-tools AS sandbox-rust",
+        "FROM sandbox-tools AS sandbox-rust",
     ):
         section = dockerfile.split(header, 1)[1].split("\nFROM ", 1)[0]
         # Leading comments of the next stage ride along in the
@@ -76,7 +78,12 @@ def test_dockerfile_layers_stable_first_code_last() -> None:
             line for line in section.splitlines()
             if not line.lstrip().startswith("#")
         )
-        assert "apt-get" not in instructions, header
+        # apt only above the code copy (sandbox-rust installs
+        # build-essential there); rustup never in a final target.
+        if "apt-get" in instructions:
+            assert instructions.index("apt-get") < instructions.index(
+                "COPY --chown=varsity:varsity varsity"
+            ), header
         assert "sh.rustup.rs" not in instructions, header
 
 
@@ -133,15 +140,17 @@ def test_sandbox_smoke_uses_baked_venv_no_download() -> None:
 
 def test_rust_sandbox_target_and_conditional_app() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
-    rust_tools = dockerfile.split("FROM sandbox-tools AS rust-tools", 1)[1].split(
+    rust_tools = dockerfile.split("FROM base AS rust-tools", 1)[1].split(
         "\nFROM ", 1
     )[0]
-    rust = dockerfile.split("FROM rust-tools AS sandbox-rust", 1)[1]
+    rust = dockerfile.split("FROM sandbox-tools AS sandbox-rust", 1)[1]
     # Toolchain + clippy in the code-free rust-tools stage,
     # installed as the boundary user (no root + chown -R).
     assert "--component clippy" in rust_tools
     assert "USER varsity" in rust_tools
     assert rust_tools.index("USER varsity") < rust_tools.index("sh.rustup.rs")
+    assert "COPY --from=rust-tools" in rust
+    assert ".rustup" in rust and ".cargo" in rust
     # Final target inherits varsity and the boundary-shell CMD.
     assert 'CMD ["varsity-sandbox"]' in rust
     bicep = (ROOT / "infra" / "main.bicep").read_text()

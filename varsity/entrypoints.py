@@ -48,7 +48,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -85,6 +85,7 @@ from varsity.ledger import AzureTableSpendLedger
 from varsity.logsetup import configure_logging
 from varsity.models import RepoConfig
 from varsity.prices import PriceTable
+from varsity.registry import AzureTableRegistryStore, CachedPriceTable
 from varsity.settlement import SettlementService
 from varsity.store import AzureTableSpendStore, AzureTableUnresolvedRequestStore
 from varsity.task_queue import (
@@ -341,6 +342,13 @@ class _Services:
     table_client: Any
     table_credential: Any | None = None
     queue: AzureAdmissionQueue | None = None
+    # Storage registry (#236): gate pricing and agent endpoint
+    # lookup share this TTL-cached table; its sync store/client
+    # is owned here and closed on teardown.
+    registry: PriceTable = field(
+        default_factory=lambda: PriceTable(deployments={})
+    )
+    registry_store: AzureTableRegistryStore | None = None
 
     async def close(self) -> None:
         # A queue consumer can cancel an admission while it is
@@ -369,6 +377,12 @@ class _Services:
             closers.append(("admission queue", self.queue.close))
 
         errors: list[Exception] = []
+        if self.registry_store is not None:
+            try:
+                self.registry_store.close()
+            except Exception as exc:
+                errors.append(exc)
+                _LOG.exception("could not close registry store on teardown")
         for name, close in closers:
             try:
                 await close()
@@ -402,9 +416,13 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         if queue_mode
         else None
     )
+    registry_store = AzureTableRegistryStore.from_table_url(
+        env["VARSITY_SPEND_TABLE_URL"]
+    )
+    registry = CachedPriceTable.from_store(registry_store)
     gate = SpendGate(
         AzureTableSpendStore(table_client),
-        PriceTable.load_default(),
+        registry,
         ledger=AzureTableSpendLedger(table_client),
         unresolved=AzureTableUnresolvedRequestStore(table_client),
         task_cap_usd=gate_config.task_cap_usd,
@@ -450,6 +468,8 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         table_client=table_client,
         table_credential=table_credential,
         queue=queue,
+        registry=registry,
+        registry_store=registry_store,
     )
 
 
@@ -780,7 +800,7 @@ def _build_pipeline_runner(
         if is_canonical_generation(record.generation):
             agents = build_role_agents(
                 None,
-                AgentConfig.from_env(env),
+                AgentConfig.from_env(env, services.registry),
                 models=scripted_role_models(full=False),
             )
             config = replace(
@@ -789,7 +809,9 @@ def _build_pipeline_runner(
                 queue_canary=True,
             )
         else:
-            agents = build_role_agents(gate, AgentConfig.from_env(env))
+            agents = build_role_agents(
+                gate, AgentConfig.from_env(env, services.registry)
+            )
             config = _pipeline_config_for_repo(base_config, repo_config)
         workspace_factory, sandbox_factory = _factories(
             env, services, config

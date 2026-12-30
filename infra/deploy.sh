@@ -50,8 +50,11 @@
 #      merge (smoke Job + rollback watch included); this script
 #      is for infra/bicep/secrets and first bootstrap, not
 #      image rollouts.
-#   2. Resolves selected models against the registry before any
-#      Azure write, discovering unknown ones (above). Then a
+#   2. Resolves selected models against the storage registry
+#      before any Azure write, discovering unknown ones into
+#      storage (above; first bootstrap defers the registry
+#      write until the deployment creates the spend table).
+#      Then a
 #      warn-only quota pre-check for the role/judge models.
 #      Zero quota fails the model deployments; a failed Luna
 #      deployment also blocks taskApp/taskJob updates (they
@@ -100,10 +103,10 @@
 #   RESOURCE_GROUP, LOCATION, DEPLOY_MODELS (false = infra only),
 #   VARSITY_ROLE_MODEL + VARSITY_ROLE_CAPACITY (crew model
 #   selection + capacity claim; a model missing from the
-#   registry is discovered -- Foundry identity + quota-chosen
-#   SKU + catalog rates -- written to varsity/model_prices.json,
-#   and selection proceeds in the same run; commit the updated
-#   registry so the runtime image carries the entry),
+#   storage registry is discovered -- Foundry identity +
+#   quota-chosen SKU + catalog rates -- written to storage,
+#   and selection proceeds in the same run; no registry data
+#   lives in code and the working tree is never modified),
 #   DEPLOY_RUST_SANDBOX (true = Rust sandbox app;
 #   RUST_SANDBOX_IMAGE optional digest-pinned override,
 #   auto-fetched like the other images when unset),
@@ -378,21 +381,66 @@ TENANT_ID="$(az account show --query tenantId -o tsv)"
 echo "Tenant: $TENANT_ID"
 echo "Resource group: $RESOURCE_GROUP ($LOCATION)"
 
+# The model registry lives in storage (#236): one row in the
+# spend table, no registry data in code. Discovery writes it
+# through varsity/catalog.py as the deployer, so the deployer
+# needs Storage Table Data Contributor on the table -- ensured
+# here like the Key Vault officer grant below (the template
+# grants the runtime identities; the deployer grant is an
+# operator act, idempotent, propagation wait only when new).
+# The existing spend table URL is discovered from the task
+# job's env (the reconcile_apps.py pattern), never constructed
+# from a guessed account name.
+discover_spend_table_url() {
+  az containerapp job show -g "$RESOURCE_GROUP" -n "ca-$BASE_NAME-task" \
+    --query "properties.template.containers[0].env[?name=='VARSITY_SPEND_TABLE_URL'].value | [0]" \
+    -o tsv 2>/dev/null || true
+}
+ensure_deployer_table_access() {
+  local _url="$1" _account _table _scope _oid
+  _account="${_url#https://}"; _account="${_account%%.*}"
+  _table="${_url##*/}"
+  _scope="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$_account/tableServices/default/tables/$_table"
+  _oid="$(az ad signed-in-user show --query id -o tsv)"
+  if [ -z "$(az role assignment list --assignee "$_oid" --role "Storage Table Data Contributor" --scope "$_scope" --query "[0].id" -o tsv)" ]; then
+    az role assignment create --assignee "$_oid" --role "Storage Table Data Contributor" --scope "$_scope" -o none
+    echo "Granted Storage Table Data Contributor on $_table to the deployer; waiting 45s for propagation..."
+    sleep 45
+  fi
+}
+
 # Resolve selected models (per-role overrides fall back to
-# VARSITY_ROLE_MODEL; judge independent) against the registry
-# and build the distinct deployments array with capacity claims
-# from .env -- BEFORE any Azure write, so a bad selection, a
-# model Foundry does not know, or a missing catalog rate row
-# fails loud with nothing deployed. A selected model missing
-# from the registry is discovered (varsity/catalog.py: Foundry
+# VARSITY_ROLE_MODEL; judge independent) against the storage
+# registry and build the distinct deployments array with
+# capacity claims from .env -- BEFORE any Azure write (the
+# deployer grant above aside), so a bad selection, a model
+# Foundry does not know, or a missing catalog rate row fails
+# loud with nothing deployed. A selected model missing from
+# the registry is discovered (varsity/catalog.py: Foundry
 # identity/capabilities, quota-chosen SKU, catalog rates in
-# that SKU's price zone), written to varsity/model_prices.json,
-# and proceeds in this same run. Known models resolve with no
-# Azure/catalog call. Defaults below are the standing
-# selections; capacities have no default (owner numbers).
+# that SKU's price zone), written to storage, and proceeds in
+# this same run. Known models resolve with no Foundry/catalog
+# call. Defaults below are the standing selections; capacities
+# have no default (owner numbers). First bootstrap has no
+# spend table yet: resolution discovers against an empty
+# registry and the registry write is deferred to after the
+# deployment creates the table (write-registry below) -- the
+# working tree is never modified either way.
 export VARSITY_ROLE_MODEL="${VARSITY_ROLE_MODEL:-gpt-6-luna}"
 export VARSITY_JUDGE_MODEL="${VARSITY_JUDGE_MODEL:-gpt-6.3-astra}"
-MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --registry "$REPO_ROOT/varsity/model_prices.json" --location "$LOCATION")" || exit 1
+SPEND_TABLE_URL="$(discover_spend_table_url)"
+REGISTRY_TMP=""
+if [ -n "$SPEND_TABLE_URL" ] && [ "$SPEND_TABLE_URL" != "null" ]; then
+  ensure_deployer_table_access "$SPEND_TABLE_URL"
+  MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --table-url "$SPEND_TABLE_URL")" || exit 1
+else
+  REGISTRY_TMP="$(mktemp)"
+  if ! MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --registry-out "$REGISTRY_TMP")"; then
+    rm -f "$REGISTRY_TMP"
+    exit 1
+  fi
+  echo "note: no existing spend table discovered; registry write deferred until after the deployment creates it."
+fi
 
 echo "Creating resource group $RESOURCE_GROUP in $LOCATION ..."
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
@@ -683,7 +731,8 @@ az bicep build-params --file main.bicepparam --stdout >/dev/null
 echo "Deploying infra/main.bicep ..."
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
 # Model deployments were resolved (and unknown models
-# discovered into the registry) before any Azure write, above.
+# discovered into the storage registry) before any Azure
+# write, above.
 DEPLOY_ARGS+=(--parameters "modelDeployments=$MODEL_DEPLOYMENTS")
 if [ "${DEPLOY_MODELS:-}" = "false" ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
@@ -730,6 +779,33 @@ fi
 ensure_webhook_secret "$KEY_VAULT_NAME"
 ensure_github_app_pem "$KEY_VAULT_NAME"
 ensure_session_signing "$KEY_VAULT_NAME"
+
+# Deferred registry write (first bootstrap): the deployment
+# above created the spend table; merge the resolved registry
+# into storage now. Failure marks the deploy failed (final
+# verdict below) without skipping the webhook step -- runtime
+# pricing fails loud on an empty registry until a re-run lands
+# this write, so it must not read as Done.
+if [ -n "$REGISTRY_TMP" ]; then
+  SPEND_TABLE_URL="$(printf '%s' "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spendTableUrl"]["value"])' 2>/dev/null || true)"
+  if [ -z "$SPEND_TABLE_URL" ] || [ "$SPEND_TABLE_URL" = "null" ]; then
+    SPEND_TABLE_URL="$(discover_spend_table_url)"
+  fi
+  if [ -z "$SPEND_TABLE_URL" ] || [ "$SPEND_TABLE_URL" = "null" ]; then
+    echo "error: cannot determine the spend table URL; registry write deferred again -- re-run deploy.sh." >&2
+    DEPLOY_FAILED=true
+  else
+    ensure_deployer_table_access "$SPEND_TABLE_URL"
+    if PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog write-registry --table-url "$SPEND_TABLE_URL" --registry-file "$REGISTRY_TMP"; then
+      echo "Model registry written to storage."
+    else
+      echo "error: registry write to storage failed; re-run deploy.sh (runtime fails loud on an empty registry until it lands)." >&2
+      DEPLOY_FAILED=true
+    fi
+  fi
+  rm -f "$REGISTRY_TMP"
+  REGISTRY_TMP=""
+fi
 
 # Register/update the webhook (issues events only) against the
 # receiver FQDN. Best-effort: warn + manual steps, never fail

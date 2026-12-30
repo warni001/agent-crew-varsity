@@ -46,6 +46,7 @@ from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import Comment, Issue
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService, render_outcome_comment
+from price_fixture import price_table
 
 REPO = "warni001/agent-crew-varsity"
 SECRET = "webhook-secret"
@@ -178,7 +179,7 @@ def _rig(
     fence = KillFence(InMemoryFenceStore(), gh)
     starter = FakeStarter()
     stopper = FakeStopper()
-    gate = gate or SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = gate or SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     receiver = ReceiverService(
         journal,
         fence,
@@ -1063,10 +1064,10 @@ async def test_receiver_refuses_at_spend_stop_and_past_deadline() -> None:
         [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
     )
     gates = [
-        SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        SpendGate(store, price_table(), task_cap_usd=Decimal("3")),
         SpendGate(
             InMemorySpendStore(),
-            PriceTable.load_default(),
+            price_table(),
             deadline=datetime(2026, 12, 14, tzinfo=UTC),
             task_cap_usd=Decimal("3"),
         ),
@@ -1321,7 +1322,7 @@ async def test_unresolved_flag_does_not_defer_admission() -> None:
         )
     )
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), unresolved=unresolved,
+        InMemorySpendStore(), price_table(), unresolved=unresolved,
         task_cap_usd=Decimal("3"),
     )
     rig = _rig(gate=gate)

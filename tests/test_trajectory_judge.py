@@ -16,6 +16,7 @@ from varsity.agents import JUDGE_SPEND_THRESHOLD, build_builder_agent
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import AdmissionDeps
 from varsity.prices import PriceTable
+from price_fixture import price_table
 
 
 def _scripted(model_name: str) -> FunctionModel:
@@ -28,7 +29,7 @@ def _scripted(model_name: str) -> FunctionModel:
 
 
 def _judge() -> Any:
-    prices = PriceTable.load_default()
+    prices = price_table()
     for tier in prices.deployments["gpt-6-luna"].tiers:
         tier.input_per_million = Decimal("1")
     agent = build_builder_agent(

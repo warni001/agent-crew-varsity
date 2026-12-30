@@ -1,4 +1,6 @@
-"""Registry discovery tests (#232): faked Foundry/catalog, offline.
+"""Registry discovery tests (#232/#236): faked Foundry/catalog, offline.
+
+Discovery writes the storage registry, never a file.
 
 Synthetic model identities/prices throughout: discovery must
 return whatever the platform/catalog say, so the fakes use
@@ -7,7 +9,6 @@ names and rates that appear nowhere in the real registry.
 
 import json
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 
@@ -21,6 +22,7 @@ from varsity.catalog import (
     resolve_deployments,
 )
 from varsity.prices import PriceTable
+from varsity.registry import InMemoryRegistryStore
 
 
 def item(meter: str, price: str) -> CatalogItem:
@@ -29,9 +31,8 @@ def item(meter: str, price: str) -> CatalogItem:
     )
 
 
-def registry(tmp_path: Path) -> Path:
-    """Minimal registry: one known role model, one known judge."""
-    path = tmp_path / "model_prices.json"
+def registry() -> InMemoryRegistryStore:
+    """Minimal storage registry: one known role model, one known judge."""
     entry = {
         "format": "KnownFmt",
         "model": "known-a",
@@ -48,13 +49,26 @@ def registry(tmp_path: Path) -> Path:
             }
         ],
     }
-    table = {
-        "deployments": {"known-a": entry, "known-judge": dict(entry)},
-        "catalog_names": {},
-        "aliases": {},
-    }
-    path.write_text(json.dumps(table, indent=2) + "\n")
-    return path
+    store = InMemoryRegistryStore()
+    store.create(
+        PriceTable.model_validate(
+            {
+                "deployments": {
+                    "known-a": entry,
+                    "known-judge": dict(entry),
+                },
+                "catalog_names": {},
+                "aliases": {},
+            }
+        )
+    )
+    return store
+
+
+def stored(store: InMemoryRegistryStore) -> PriceTable:
+    snapshot = store.read()
+    assert snapshot is not None
+    return snapshot.table
 
 
 def env(role: str, capacity: str = "20") -> dict[str, str]:
@@ -107,12 +121,12 @@ def foundry(
     ]
 
 
-def test_unknown_model_discovered_written_and_proceeds(tmp_path: Path) -> None:
-    path = registry(tmp_path)
+def test_unknown_model_discovered_written_and_proceeds() -> None:
+    store = registry()
     # Global quota 0, DataZone covers the claim: SKU, price zone,
     # endpoint, and capacity unit all follow from discovery.
-    resolved = resolve_deployments(
-        path,
+    resolved, _table = resolve_deployments(
+        store,
         env("acme-9"),
         location="testloc",
         foundry=foundry("Acme-9"),
@@ -137,7 +151,7 @@ def test_unknown_model_discovered_written_and_proceeds(tmp_path: Path) -> None:
         "sku": "DataZoneStandard",
         "capacity": 20,
     }
-    table = PriceTable.model_validate(json.loads(path.read_text()))
+    table = stored(store)
     entry = table.deployments["acme-9"]
     assert entry.endpoint == "chat"
     assert entry.capacity_unit == "rpm"
@@ -170,12 +184,10 @@ def test_unknown_model_discovered_written_and_proceeds(tmp_path: Path) -> None:
     assert refreshed.deployments["acme-9"].sku == "DataZoneStandard"
 
 
-def test_discovery_responses_capability_and_prefixless_catalog_name(
-    tmp_path: Path,
-) -> None:
-    path = registry(tmp_path)
-    resolved = resolve_deployments(
-        path,
+def test_discovery_responses_capability_and_prefixless_catalog_name() -> None:
+    store = registry()
+    resolved, _table = resolve_deployments(
+        store,
         env("gpt-acme-7", capacity="100"),
         location="testloc",
         foundry=foundry(
@@ -191,7 +203,7 @@ def test_discovery_responses_capability_and_prefixless_catalog_name(
         ],
     )
     assert resolved[0]["sku"] == "GlobalStandard"
-    table = PriceTable.model_validate(json.loads(path.read_text()))
+    table = stored(store)
     entry = table.deployments["gpt-acme-7"]
     assert entry.endpoint == "responses"
     assert entry.capacity_unit == "tpm-thousands"
@@ -199,10 +211,10 @@ def test_discovery_responses_capability_and_prefixless_catalog_name(
     assert table.catalog_names["gpt-acme-7"] == "acme-7"
 
 
-def test_discovery_tiered_meters(tmp_path: Path) -> None:
-    path = registry(tmp_path)
+def test_discovery_tiered_meters() -> None:
+    store = registry()
     resolve_deployments(
-        path,
+        store,
         env("acme-9"),
         location="testloc",
         foundry=foundry("Acme-9"),
@@ -215,7 +227,7 @@ def test_discovery_tiered_meters(tmp_path: Path) -> None:
             item("Acme 9 ShortCo Inp Flex Gl 1M Tokens", "0.1"),
         ],
     )
-    table = PriceTable.model_validate(json.loads(path.read_text()))
+    table = stored(store)
     entry = table.deployments["acme-9"]
     assert entry.tiered is True
     assert [t.input_per_million for t in entry.tiers] == [
@@ -224,42 +236,42 @@ def test_discovery_tiered_meters(tmp_path: Path) -> None:
     ]
 
 
-def test_unknown_to_foundry_fails_and_writes_nothing(tmp_path: Path) -> None:
-    path = registry(tmp_path)
-    before = path.read_text()
+def test_unknown_to_foundry_fails_and_writes_nothing() -> None:
+    store = registry()
+    before = stored(store)
     with pytest.raises(CatalogError, match="not known to Foundry"):
         resolve_deployments(
-            path,
+            store,
             env("no-such-model"),
             location="testloc",
             foundry=foundry("Acme-9"),
             usage_limits={},
             items=[],
         )
-    assert path.read_text() == before
+    assert stored(store) == before
 
 
-def test_missing_catalog_row_fails_and_writes_nothing(tmp_path: Path) -> None:
-    path = registry(tmp_path)
-    before = path.read_text()
+def test_missing_catalog_row_fails_and_writes_nothing() -> None:
+    store = registry()
+    before = stored(store)
     with pytest.raises(CatalogError, match="no catalog rate row"):
         resolve_deployments(
-            path,
+            store,
             env("acme-9"),
             location="testloc",
             foundry=foundry("Acme-9"),
             usage_limits={"AIServices.GlobalStandard.Acme-9": 50},
             items=[item("Other 1 Inp Gl 1M Tokens", "1")],
         )
-    assert path.read_text() == before
+    assert stored(store) == before
 
 
-def test_unknown_sku_and_capability_fail_loud(tmp_path: Path) -> None:
-    path = registry(tmp_path)
-    before = path.read_text()
+def test_unknown_sku_and_capability_fail_loud() -> None:
+    store = registry()
+    before = stored(store)
     with pytest.raises(CatalogError, match="no known Standard-family SKU"):
         resolve_deployments(
-            path,
+            store,
             env("acme-9"),
             location="testloc",
             foundry=foundry(
@@ -271,21 +283,21 @@ def test_unknown_sku_and_capability_fail_loud(tmp_path: Path) -> None:
         )
     with pytest.raises(CatalogError, match="neither responses nor"):
         resolve_deployments(
-            path,
+            store,
             env("acme-9"),
             location="testloc",
             foundry=foundry("Acme-9", capabilities={"embeddings": "true"}),
             usage_limits={},
             items=[],
         )
-    assert path.read_text() == before
+    assert stored(store) == before
 
 
 def test_known_path_unchanged_and_calls_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = registry(tmp_path)
-    before = path.read_text()
+    store = registry()
+    before = stored(store)
 
     def boom(*args: object, **kwargs: object) -> None:
         raise AssertionError("known path must not call Azure/catalog")
@@ -293,33 +305,33 @@ def test_known_path_unchanged_and_calls_nothing(
     monkeypatch.setattr(catalog, "_foundry_models", boom)
     monkeypatch.setattr(catalog, "_usage_limits", boom)
     monkeypatch.setattr(catalog, "fetch_catalog", boom)
-    resolved = resolve_deployments(path, env("known-a"), location="testloc")
+    resolved, _table = resolve_deployments(store, env("known-a"), location="testloc")
     assert [d["name"] for d in resolved] == ["known-a", "known-judge"]
     assert all(d["sku"] == "GlobalStandard" for d in resolved)
-    assert path.read_text() == before
+    assert stored(store) == before
 
 
-def test_capacity_is_owner_number_no_default(tmp_path: Path) -> None:
-    path = registry(tmp_path)
+def test_capacity_is_owner_number_no_default() -> None:
+    store = registry()
     bad = env("known-a")
     del bad["VARSITY_ROLE_CAPACITY"]
     with pytest.raises(CatalogError, match="VARSITY_ROLE_CAPACITY not set"):
-        resolve_deployments(path, bad, location="testloc")
+        resolve_deployments(store, bad, location="testloc")
     with pytest.raises(CatalogError, match="must be positive"):
-        resolve_deployments(path, env("known-a", capacity="0"), location="testloc")
+        resolve_deployments(store, env("known-a", capacity="0"), location="testloc")
 
 
 def test_cli_resolve_deployments_known_path(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = registry(tmp_path)
+    store = registry()
     for key, value in env("known-a").items():
         monkeypatch.setenv(key, value)
     code = main(
-        ["resolve-deployments", "--registry", str(path), "--location", "testloc"],
+        ["resolve-deployments", "--location", "testloc"],
         items=[],
+        store=store,
     )
     assert code == 0
     resolved = json.loads(capsys.readouterr().out)

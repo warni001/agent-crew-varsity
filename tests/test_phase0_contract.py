@@ -23,6 +23,7 @@ from pydantic_ai_harness.spend_limits import (
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import DeploymentPrices, MissingUsageError, PriceTable, PriceTier
+from price_fixture import price_table
 
 # $1.50 per call at sol short-context rates: 250k input @ $2/M
 # + 100k output @ $10/M. Input stays under the 272k LoCo threshold
@@ -48,7 +49,7 @@ def deps(role: Role, admission: str = "issue-1") -> AdmissionDeps:
 
 
 async def test_shared_3_cap_across_role_runs() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls)
     await agent.run("plan", deps=deps(Role.PLANNER))    # $1.50
@@ -62,7 +63,7 @@ async def test_shared_3_cap_across_role_runs() -> None:
 
 async def test_count_only_role_budget_never_blocks() -> None:
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("1000"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("1000"))
     calls: list[int] = []
     agent = make_agent(gate, calls)
     for i in range(5):
@@ -77,7 +78,7 @@ async def test_seeded_190_refuses_before_model_invoked() -> None:
     await store.add_many(
         [SpendEntry(key="total|total|*|total", usd=Decimal("190"), requests=1)]
     )
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     with pytest.raises(AdmissionsBlockedError):
         await gate.check_admission()
     calls: list[int] = []
@@ -93,7 +94,7 @@ async def test_missing_usage_charges_estimate_and_keeps_work() -> None:
     # do not block admissions. Unknown deployment still fails loud
     # (next test).
     store = InMemorySpendStore()
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls, usage=RequestUsage(unmeasured_requests=1))
     result = await agent.run("x", deps=deps(Role.PLANNER))
@@ -111,7 +112,7 @@ async def test_missing_usage_charges_estimate_and_keeps_work() -> None:
 
 
 async def test_unknown_deployment_fails_closed() -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls, model_name="gpt-unknown")
     with pytest.raises(Exception):
@@ -178,7 +179,7 @@ def test_cache_tokens_without_rate_raise() -> None:
 
 
 def test_astra_long_context_tier() -> None:
-    table = PriceTable.load_default()
+    table = price_table()
     short = ModelResponse(
         parts=[TextPart("ok")],
         usage=RequestUsage(input_tokens=100_000, output_tokens=0),
@@ -198,7 +199,7 @@ async def test_concurrent_admissions_cannot_both_pass_spent_budget() -> None:
     await store.add_many(
         [SpendEntry(key="total|total|*|total", usd=Decimal("189"), requests=1)]
     )
-    gate = SpendGate(store, PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(store, price_table(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls)  # $1.50/call crosses $190
 
@@ -237,7 +238,7 @@ class FailingWriteStore:
 
 
 async def test_ambiguous_write_failure_blocks_admissions() -> None:
-    gate = SpendGate(FailingWriteStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(FailingWriteStore(), price_table(), task_cap_usd=Decimal("3"))
     calls: list[int] = []
     agent = make_agent(gate, calls)
     with pytest.raises(Exception):
@@ -251,7 +252,7 @@ async def test_ambiguous_write_failure_blocks_admissions() -> None:
 async def test_deadline_refuses_admission() -> None:
     deadline = datetime(2027, 1, 15, 12, 0, tzinfo=UTC)
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), deadline=deadline,
+        InMemorySpendStore(), price_table(), deadline=deadline,
         task_cap_usd=Decimal("3"),
     )
     await gate.check_admission(now=deadline - timedelta(seconds=1))

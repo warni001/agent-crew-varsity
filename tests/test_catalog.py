@@ -1,8 +1,9 @@
-"""Price-refresh tests: fake catalog only, zero live Azure calls."""
+"""Price-refresh tests: fake catalog only, zero live Azure calls.
 
-import json
+Refresh updates the storage registry (#236), never a file.
+"""
+
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from pydantic_ai.messages import ModelResponse
@@ -14,11 +15,25 @@ from varsity.catalog import (
     CatalogItem,
     dedup_meters,
     main,
-    refresh_file,
+    refresh_registry,
     refresh_table,
 )
 from varsity.gate import SpendGate
 from varsity.prices import PriceTable
+from varsity.registry import InMemoryRegistryStore
+from price_fixture import price_table
+
+
+def store_with(table: PriceTable | None = None) -> InMemoryRegistryStore:
+    store = InMemoryRegistryStore()
+    store.create(table if table is not None else price_table())
+    return store
+
+
+def stored(store: InMemoryRegistryStore) -> PriceTable:
+    snapshot = store.read()
+    assert snapshot is not None
+    return snapshot.table
 
 
 def item(meter: str, price: str, unit: str = "1M") -> CatalogItem:
@@ -70,7 +85,7 @@ def sol_items() -> list[CatalogItem]:
 
 
 def test_refresh_updates_rates_including_cached() -> None:
-    stale = PriceTable.load_default()
+    stale = price_table()
     stale.deployments["gpt-6.2-sol"].tiers[0].input_per_million = Decimal("99")
     refreshed = refresh_table(stale, sol_items() + tiered_items())
     sol = refreshed.deployments["gpt-6.2-sol"].tiers[0]
@@ -105,7 +120,7 @@ def test_refresh_updates_rates_including_cached() -> None:
 def test_hyphenated_deployment_names_still_resolve_via_alias() -> None:
     # Pre-rename ledger rows carry hyphenated deployment names; they must
     # keep pricing against the dotted primary rows.
-    table = PriceTable.load_default()
+    table = price_table()
     usage = RequestUsage(input_tokens=1_000_000, output_tokens=100_000)
     assert table.resolve("gpt-6-2-sol") == "gpt-6.2-sol"
     assert table.resolve("gpt-6-3-astra") == "gpt-6.3-astra"
@@ -121,7 +136,7 @@ def test_hyphenated_deployment_names_still_resolve_via_alias() -> None:
     ("input_tokens", "expected_usd"), [(272_000, "0.0437"), (272_001, "0.0749002")]
 )
 def test_spend_gate_prices_luna_at_context_boundary(input_tokens: int, expected_usd: str) -> None:
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     price = gate.capability().price
     assert price is not None
     response = ModelResponse(
@@ -147,7 +162,7 @@ def test_spend_gate_prices_sol_at_context_boundary(input_tokens: int, expected_u
     # @2.5 + 50k out @10 = 0.304+0.01+0.05+0.5 = $0.864.
     # LoCo 272,001: 152,001 uncached @4 + 100k cached @0.2 + 20k
     # write @5 + 50k out @15 = 0.608004+0.02+0.1+0.75 = $1.478004.
-    gate = SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3"))
+    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
     price = gate.capability().price
     assert price is not None
     response = ModelResponse(
@@ -164,20 +179,19 @@ def test_spend_gate_prices_sol_at_context_boundary(input_tokens: int, expected_u
     assert gate.blocked_reason is None
 
 
-def test_refresh_missing_deployment_fails_loud(tmp_path: Path) -> None:
-    table_path = tmp_path / "model_prices.json"
-    table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
-    before = table_path.read_text()
+def test_refresh_missing_deployment_fails_loud() -> None:
+    store = store_with()
+    before = stored(store)
     # Catalog has Astra and Luna but no Sol: fail loud, write nothing.
     with pytest.raises(CatalogError, match="gpt-6.2-sol"):
-        refresh_file(table_path, tiered_items())
-    assert table_path.read_text() == before
+        refresh_registry(store, tiered_items())
+    assert stored(store) == before
 
 
 def test_refresh_without_cache_meters_leaves_rate_none() -> None:
     items = [i for i in sol_items() if "Ch Inp" not in i.meter_name and "Cd Wr" not in i.meter_name]
     refreshed = refresh_table(
-        PriceTable.load_default(), items + tiered_items()
+        price_table(), items + tiered_items()
     )
     sol = refreshed.deployments["gpt-6.2-sol"].tiers[0]
     assert sol.cached_input_per_million is None
@@ -198,47 +212,44 @@ def test_dedup_lowest_region_and_unit_scaling() -> None:
     assert "not a token meter" not in meters
 
 
-def test_cli_dry_run_and_write(tmp_path: Path) -> None:
-    table_path = tmp_path / "model_prices.json"
-    table = PriceTable.load_default()
+def test_cli_dry_run_and_write() -> None:
+    table = price_table()
     table.deployments["gpt-6.2-sol"].tiers[0].output_per_million = Decimal("99")
-    table_path.write_text(table.model_dump_json(indent=2))
+    store = store_with(table)
     items = sol_items() + tiered_items()
 
-    assert main(["--table", str(table_path), "--dry-run"], items=items) == 0
-    assert json.loads(table_path.read_text())["deployments"]["gpt-6.2-sol"]["tiers"][0][
-        "output_per_million"
-    ] == "99"
+    assert main(["--dry-run"], items=items, store=store) == 0
+    assert stored(store).deployments["gpt-6.2-sol"].tiers[0].output_per_million == Decimal("99")
 
-    assert main(["--table", str(table_path)], items=items) == 0
-    written = PriceTable.model_validate(json.loads(table_path.read_text()))
+    assert main([], items=items, store=store) == 0
+    written = stored(store)
     assert written.deployments["gpt-6.2-sol"].tiers[0].output_per_million == Decimal("10")
 
 
-def test_cli_missing_model_returns_failure(tmp_path: Path) -> None:
-    table_path = tmp_path / "model_prices.json"
-    table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
-    before = table_path.read_text()
+def test_cli_missing_model_returns_failure() -> None:
+    store = store_with()
+    before = stored(store)
     code = main(
-        ["--table", str(table_path), "--model", "no-such-model"],
+        ["--model", "no-such-model"],
         items=sol_items() + tiered_items(),
+        store=store,
     )
     assert code == 1
-    assert table_path.read_text() == before
+    assert stored(store) == before
 
 
-def test_cli_adds_new_model_with_display_name(tmp_path: Path) -> None:
-    table_path = tmp_path / "model_prices.json"
-    table_path.write_text(PriceTable.load_default().model_dump_json(indent=2))
+def test_cli_adds_new_model_with_display_name() -> None:
+    store = store_with()
     items = sol_items() + tiered_items() + [
         item("Large 3 Inp Gl 1M Tokens", "3"),
         item("Large 3 Outp Gl 1M Tokens", "9"),
     ]
     code = main(
-        ["--table", str(table_path), "--model", "mistral-large-3=Large 3"],
+        ["--model", "mistral-large-3=Large 3"],
         items=items,
+        store=store,
     )
     assert code == 0
-    written = PriceTable.model_validate(json.loads(table_path.read_text()))
+    written = stored(store)
     assert written.deployments["mistral-large-3"].tiers[0].input_per_million == Decimal("3")
     assert written.catalog_names["mistral-large-3"] == "Large 3"

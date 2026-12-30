@@ -21,6 +21,7 @@ from varsity.ledger import (
 )
 from varsity.models import AdmissionDeps, Role
 from varsity.prices import PriceTable
+from price_fixture import price_table
 
 
 def event(
@@ -176,7 +177,7 @@ def make_agent(
 
 async def test_gate_records_attributed_events() -> None:
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("1000")
+        InMemorySpendStore(), price_table(), task_cap_usd=Decimal("1000")
     )
     # Sol LoCo (>272k input): 400k uncached @4 + 600k cache-read
     # @0.2 + 100k out @15 = $3.22
@@ -206,7 +207,7 @@ async def test_gate_records_failed_attempts() -> None:
     from pydantic_ai.messages import ModelRequestAttempt
 
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("1000")
+        InMemorySpendStore(), price_table(), task_cap_usd=Decimal("1000")
     )
 
     async def fake(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -248,7 +249,7 @@ class FailingLedger(InMemorySpendLedger):
 
 async def test_ledger_write_failure_blocks_admissions() -> None:
     gate = SpendGate(
-        InMemorySpendStore(), PriceTable.load_default(), ledger=FailingLedger(),
+        InMemorySpendStore(), price_table(), ledger=FailingLedger(),
         task_cap_usd=Decimal("3"),
     )
     usage = RequestUsage(input_tokens=1000, output_tokens=10)

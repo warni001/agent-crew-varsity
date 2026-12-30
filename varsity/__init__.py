@@ -1,6 +1,6 @@
 """agent-crew-varsity: cost gate first, pipeline later."""
 
-from varsity.catalog import CatalogError, refresh_file, refresh_table
+from varsity.catalog import CatalogError, refresh_registry, refresh_table
 from varsity.fence import (
     AdmissionRefusedError,
     AzureTableFenceStore,
@@ -76,6 +76,6 @@ __all__ = [
     "SpendEvent",
     "SpendGate",
     "SpendLedger",
-    "refresh_file",
+    "refresh_registry",
     "refresh_table",
 ]

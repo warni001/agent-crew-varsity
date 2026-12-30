@@ -21,6 +21,7 @@ from varsity.entrypoints import (
 )
 from varsity.models import RepoConfig
 from varsity.pipeline import PipelineConfig
+from price_fixture import price_table
 
 # Exact deployment output format for the sandbox (images workflow
 # summary / deploy.sh): digest-pinned, never a commit-SHA tag.
@@ -216,6 +217,7 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
             fence=object(),
             github=FakeGitHub(),
             arm=object(),
+            registry=price_table(),
         ),
     )
     runner = entrypoints._build_pipeline_runner(env, services)
@@ -793,6 +795,7 @@ def test_receiver_gate_wires_durable_flag_and_configured_knobs(
         GitHubClient, "from_env", classmethod(lambda cls, env: object())
     )
     env = _configured(RECEIVER_REQUIRED_ENV)
+    env["VARSITY_SPEND_TABLE_URL"] = "https://dummy.table.core.windows.net/spend"
     env["VARSITY_BUDGET_USD"] = "80"
     env["VARSITY_CUTOFF_AT"] = "2027-01-01T00:00:00Z"
     services = entrypoints._build_services(env)

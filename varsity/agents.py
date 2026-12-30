@@ -67,6 +67,7 @@ from varsity.models import (
     Prescription,
     Role,
 )
+from varsity.prices import PriceTable
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -215,6 +216,12 @@ class RoleModelConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     foundry_endpoint: str
+    # Storage registry (#236): endpoint lookup reads it; empty
+    # default only for fake-model wiring, real Azure model
+    # construction fails loud on an empty registry.
+    registry: PriceTable = field(
+        default_factory=lambda: PriceTable(deployments={})
+    )
     planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
     reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
@@ -228,7 +235,11 @@ class AgentConfig:
     judge_enabled: bool = False
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentConfig":
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        registry: PriceTable | None = None,
+    ) -> "AgentConfig":
         values = os.environ if env is None else env
         endpoint = values.get("FOUNDRY_ENDPOINT", "").strip()
         if not endpoint:
@@ -272,6 +283,9 @@ class AgentConfig:
 
         return cls(
             foundry_endpoint=endpoint,
+            registry=registry
+            if registry is not None
+            else PriceTable(deployments={}),
             planner=role_config(Role.PLANNER),
             builder=role_config(Role.BUILDER),
             reviewer=role_config(Role.REVIEWER),
@@ -349,10 +363,10 @@ def _azure_model(config: AgentConfig, deployment: str) -> Model:
 
     host = (
         config.foundry_endpoint.rstrip("/")
-        if _registry_endpoint(deployment) == "chat"
+        if config.registry.endpoint_for(deployment) == "chat"
         else _classic_endpoint(config.foundry_endpoint)
     )
-    if _registry_endpoint(deployment) == "chat":
+    if config.registry.endpoint_for(deployment) == "chat":
         # Plain OpenAI client: AsyncAzureOpenAI rewrites the path to
         # /deployments/{model}/chat/completions, which Foundry chat
         # deployments 404. Working shape: POST /openai/v1/chat/completions
@@ -373,26 +387,13 @@ def _azure_model(config: AgentConfig, deployment: str) -> Model:
                 max_retries=0,
             )
         )
-    return _deployment_model(deployment, provider)
+    return _deployment_model(deployment, provider, config.registry)
 
 
-def _registry_endpoint(deployment: str) -> str:
-    """Endpoint style from the model registry; unknown fails loud."""
-    from varsity.prices import PriceTable
-
-    table = PriceTable.load_default()
-    entry = table.deployments.get(table.resolve(deployment))
-    if entry is None:
-        raise ValueError(
-            f"deployment {deployment!r} not in model registry; "
-            "deploy.sh discovers selected models into the "
-            "registry -- commit it and roll the image"
-        )
-    return entry.endpoint
-
-
-def _deployment_model(deployment: str, provider: Any) -> Model:
-    if _registry_endpoint(deployment) == "chat":
+def _deployment_model(
+    deployment: str, provider: Any, registry: PriceTable
+) -> Model:
+    if registry.endpoint_for(deployment) == "chat":
         return OpenAIChatModel(deployment, provider=provider)
     return OpenAIResponsesModel(deployment, provider=provider)
 

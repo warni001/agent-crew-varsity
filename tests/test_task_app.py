@@ -43,6 +43,7 @@ from varsity.task_queue import (
     wipe_and_verify,
 )
 
+from price_fixture import price_table
 REPO = "warni001/agent-crew-varsity"
 
 
@@ -506,7 +507,7 @@ async def test_receiver_queue_mode_stays_starting_until_claim() -> None:
         KillFence(InMemoryFenceStore(), github),  # type: ignore[arg-type]
         github,
         QueueTaskStarter(queue),
-        gate=SpendGate(InMemorySpendStore(), PriceTable.load_default(), task_cap_usd=Decimal("3")),
+        gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         repo=REPO,
         webhook_secret="secret",
         defer_running_to_claim=True,

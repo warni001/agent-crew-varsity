@@ -25,7 +25,12 @@ jobs:
     permissions:
       contents: read
     env:
-      RG: rg-agent-crew-varsity
+      # Deployment names derive from BASE_NAME / RESOURCE_GROUP
+      # repo variables (issue #247); unset preserves the live
+      # deployment exactly.
+      BASE_NAME: ${{ vars.BASE_NAME || 'varsity' }}
+      RG: ${{ vars.RESOURCE_GROUP || 'rg-agent-crew-varsity' }}
+      RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP || 'rg-agent-crew-varsity' }}
     steps:
       - uses: actions/checkout@v7
         with:

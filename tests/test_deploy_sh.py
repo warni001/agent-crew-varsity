@@ -704,7 +704,9 @@ def test_operator_foundry_review_grant() -> None:
 def test_drone_swarm_repo_config_and_webhook() -> None:
     bicep = (_DEPLOY_SH.parent / "main.bicep").read_text()
     assert '"warni001/drone-swarm"' in bicep
-    assert '"sandbox_app":"ca-varsity-sandbox-rust-app"' in bicep
+    # Sandbox app names derive from baseName (issue #247), never literals.
+    assert '"sandbox_app":"${rustSandboxAppName}"' in bicep
+    assert "var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'" in bicep
     assert "cargo clippy --all-targets" in bicep
     assert "warni001/drone-swarm; do" in _DEPLOY_SH.read_text()
 

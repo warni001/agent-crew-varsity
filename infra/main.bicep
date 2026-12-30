@@ -219,7 +219,9 @@ param deployPrincipalId string = ''
 
 // Multi-repo allowlist (issue #163): JSON mapping owner/repo to
 // RepoConfig. Authoritative when set; receiver routes by repo.
-param repoConfigs string = '{"warni001/agent-crew-varsity":{"sandbox_app":"ca-varsity-sandbox-app"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"ca-varsity-sandbox-app"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"ca-varsity-sandbox-rust-app"}}'
+// Empty derives the default allowlist from baseName below
+// (issue #247) instead of hardcoding sandbox app names.
+param repoConfigs string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${baseName}-${take(suffix, 8)}'
@@ -238,6 +240,8 @@ var smokeJobName = 'ca-${baseName}-smoke'
 var taskAppName = 'ca-${baseName}-task-app'
 var sandboxAppName = 'ca-${baseName}-sandbox-app'
 var rustSandboxAppName = 'ca-${baseName}-sandbox-rust-app'
+var defaultRepoConfigs = '{"warni001/agent-crew-varsity":{"sandbox_app":"${sandboxAppName}"},"warni001/crowsglass":{"test_command":["uv","run","--with","pytest","pytest","-q"],"sandbox_app":"${sandboxAppName}"},"warni001/drone-swarm":{"test_command":["sh","-c","cargo check --message-format=short && cargo clippy --all-targets -- -D warnings && cargo test"],"sandbox_app":"${rustSandboxAppName}"}}'
+var effectiveRepoConfigs = empty(repoConfigs) ? defaultRepoConfigs : repoConfigs
 var admissionQueueName = 'varsity-admissions'
 var spendTableName = 'VarsitySpend'
 var spendTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${spendTableName}'
@@ -556,8 +560,14 @@ var sharedEnvBase = [
     value: '${storage.properties.primaryEndpoints.queue}${admissionQueueName}'
   }
   {
+    // Deployment base name (issue #247): runtime name defaults
+    // derive from this instead of literals.
+    name: 'BASE_NAME'
+    value: baseName
+  }
+  {
     name: 'VARSITY_REPO_CONFIGS'
-    value: repoConfigs
+    value: effectiveRepoConfigs
   }
   { name: 'VARSITY_PLANNER_MODEL', value: plannerDeployment }
   { name: 'VARSITY_BUILDER_MODEL', value: builderDeployment }

@@ -35,11 +35,11 @@ from pydantic_ai.usage import RequestUsage
 
 from varsity.agents import build_builder_agent
 from varsity.canary_issue import QUEUE_CANARY_CONTENT, QUEUE_CANARY_PATH
+from varsity.durations import CANARY_TIMEOUT_SECONDS, TASK_LIMIT
 from varsity.failures import redact
 from varsity.github import PullRequest
 from varsity.models import Admission, AdmissionDeps, Role
 from varsity.pipeline import GitWorkspace, SandboxFactory, WorkspaceFactory
-from varsity.sandbox import TASK_LIMIT
 
 _LOG = logging.getLogger("varsity.canary")
 
@@ -438,7 +438,7 @@ async def _builder_workflow(backend: Any, cid: str, filename: str, *, discovery:
         f"Canary builder workflow {cid}: implement only {filename}.",
         deps=AdmissionDeps(admission_id=f"canary-{cid}", role=Role.BUILDER),
         workspace=backend,
-        timeout=900,
+        timeout=CANARY_TIMEOUT_SECONDS,
     )
     if state[0] != state[1]:
         raise RuntimeError(

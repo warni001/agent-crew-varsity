@@ -19,7 +19,7 @@ import secrets
 from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -73,8 +73,25 @@ from varsity.prices import REASONING_EFFORTS, PriceTable
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 _EFFORTS: frozenset[str] = frozenset(REASONING_EFFORTS)
+# Model name defaults have one home (issue #241): these two
+# constants. .env selection (VARSITY_ROLE_MODEL /
+# VARSITY_JUDGE_MODEL) overrides them; deploy.sh derives its
+# unset fallback from here instead of re-typing the names;
+# bicepparam and .env.example carry no default copy (empty /
+# unset falls through). The one structural copy left is the
+# bicep var fallback in infra/main.bicep (a template applied
+# without deploy.sh still needs a literal); a parity test pins
+# it to these constants so drift fails the suite.
+ROLE_DEFAULT_MODEL = "gpt-6-luna"
 JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.3-astra"
 JUDGE_DEFAULT_EFFORT: ReasoningEffort = "medium"
+# Judge trigger defaults only when deploy config is absent
+# (issue #240): spend threshold owner Dec 24, 2026. Tuning is
+# VARSITY_JUDGE_SPEND_THRESHOLD_USD / _WINDOW_TOKENS / _EVERY
+# in .env, wired through deploy.sh/bicep like VARSITY_JUDGE.
+JUDGE_DEFAULT_SPEND_THRESHOLD_USD = Decimal("0.20")
+JUDGE_DEFAULT_WINDOW_TOKENS = 20_000
+JUDGE_DEFAULT_EVERY = 1
 
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 PONYTAIL_REVIEW_PATH = (
@@ -330,13 +347,13 @@ ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
-# All pipeline roles default to Luna; the trajectory judge has its own
-# Astra default.
+# All pipeline roles default to ROLE_DEFAULT_MODEL; the
+# trajectory judge has its own JUDGE_DEFAULT_DEPLOYMENT.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
-    Role.BUILDER: "gpt-6-luna",
-    Role.PLANNER: "gpt-6-luna",
-    Role.REVIEWER: "gpt-6-luna",
-    Role.AUDITOR: "gpt-6-luna",
+    Role.BUILDER: ROLE_DEFAULT_MODEL,
+    Role.PLANNER: ROLE_DEFAULT_MODEL,
+    Role.REVIEWER: ROLE_DEFAULT_MODEL,
+    Role.AUDITOR: ROLE_DEFAULT_MODEL,
 }
 
 HEADLESS_TEXT = (
@@ -443,10 +460,10 @@ class AgentConfig:
     registry: PriceTable = field(
         default_factory=lambda: PriceTable(deployments={})
     )
-    planner: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    builder: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    reviewer: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
-    auditor: RoleModelConfig = RoleModelConfig(deployment="gpt-6-luna")
+    planner: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    builder: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    reviewer: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
+    auditor: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
     judge: RoleModelConfig = RoleModelConfig(
         deployment=JUDGE_DEFAULT_DEPLOYMENT,
         reasoning_effort=JUDGE_DEFAULT_EFFORT,
@@ -455,6 +472,9 @@ class AgentConfig:
     # default; it re-earns its place via A/B (VARSITY_JUDGE=on).
     judge_enabled: bool = False
     harness: HarnessConfig = field(default_factory=HarnessConfig)
+    judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD
+    judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS
+    judge_every: int = JUDGE_DEFAULT_EVERY
 
     @classmethod
     def from_env(
@@ -509,6 +529,39 @@ class AgentConfig:
         if judge_switch not in ("on", "off"):
             raise ValueError("VARSITY_JUDGE must be on or off")
 
+        def judge_decimal(var: str, default: Decimal) -> Decimal:
+            raw = values.get(var)
+            if raw is None:
+                return default
+            try:
+                amount = Decimal(raw.strip())
+            except InvalidOperation:
+                raise ValueError(
+                    f"{var} must be a positive dollar amount, got {raw!r}"
+                ) from None
+            # Decimal() accepts NaN/Infinity; neither is a threshold.
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError(
+                    f"{var} must be a positive dollar amount, got {raw!r}"
+                )
+            return amount
+
+        def judge_positive_int(var: str, default: int) -> int:
+            raw = values.get(var)
+            if raw is None:
+                return default
+            try:
+                amount = int(raw.strip())
+            except ValueError:
+                raise ValueError(
+                    f"{var} must be a positive integer, got {raw!r}"
+                ) from None
+            if amount <= 0:
+                raise ValueError(
+                    f"{var} must be a positive integer, got {raw!r}"
+                )
+            return amount
+
         return cls(
             foundry_endpoint=endpoint,
             registry=registry
@@ -524,6 +577,16 @@ class AgentConfig:
             ),
             judge_enabled=judge_switch == "on",
             harness=HarnessConfig.from_env(values),
+            judge_spend_threshold_usd=judge_decimal(
+                "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
+                JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
+            ),
+            judge_window_tokens=judge_positive_int(
+                "VARSITY_JUDGE_WINDOW_TOKENS", JUDGE_DEFAULT_WINDOW_TOKENS
+            ),
+            judge_every=judge_positive_int(
+                "VARSITY_JUDGE_EVERY", JUDGE_DEFAULT_EVERY
+            ),
         )
 
     def for_role(self, role: Role) -> RoleModelConfig:
@@ -627,13 +690,11 @@ def _deployment_model(
     return OpenAIResponsesModel(deployment, provider=provider)
 
 
-# Builder spend trigger (owner, Dec 24, 2026) and judge window.
 # No output cap (owner, Dec 21): reasoning tokens count against
 # max_tokens; a 1,024 cap killed a builder run. The judge defaults to
 # Astra at medium effort; actual usage is charged at its deployment's
-# rates.
-JUDGE_SPEND_THRESHOLD = Decimal("0.20")
-JUDGE_WINDOW = 20_000
+# rates. Trigger numbers are deploy config (issue #240); the
+# JUDGE_DEFAULT_* values above apply only when config is absent.
 JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
 You are shown the most recent slice of its trajectory as JSON entries.
 Deliver exactly one verdict: all-good when the run is on track, or
@@ -682,8 +743,9 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
 
     gate: SpendGate
     deployment: str
+    spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD
     # The Harness hook is invoked only on threshold-qualified responses.
-    every: int = 1
+    every: int = JUDGE_DEFAULT_EVERY
     _last_evaluated: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -716,7 +778,7 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         if request_spend is None:
             raise RuntimeError("spend gate did not price builder response")
         self._builder_spend_since_verdict += request_spend
-        if self._builder_spend_since_verdict < JUDGE_SPEND_THRESHOLD:
+        if self._builder_spend_since_verdict < self.spend_threshold_usd:
             return response
         if self._work is not None and self._work.state == "running":
             # Preserve the latest trigger while an evaluation is in
@@ -786,7 +848,7 @@ class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
         self._queued_response = None
         if queued is None:
             return
-        if self._builder_spend_since_verdict < JUDGE_SPEND_THRESHOLD:
+        if self._builder_spend_since_verdict < self.spend_threshold_usd:
             return
         ctx, request_context, response = queued
 
@@ -843,6 +905,9 @@ def build_builder_agent(
     judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
     judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
     harness: HarnessConfig | None = None,
+    judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
+    judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS,
+    judge_every: int = JUDGE_DEFAULT_EVERY,
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
@@ -869,6 +934,8 @@ def build_builder_agent(
                 _ChargedTrajectoryJudge(
                     gate=gate,
                     deployment=judge_deployment,
+                    spend_threshold_usd=judge_spend_threshold_usd,
+                    every=judge_every,
                     agent=Agent(
                         judge_model,
                         instructions=JUDGE_INSTRUCTIONS,
@@ -882,7 +949,7 @@ def build_builder_agent(
                             _LogNarration(Role.JUDGE),
                         ],
                     ),
-                    window=JUDGE_WINDOW,
+                    window=judge_window_tokens,
                     on_verdict=_log_judge_verdict,
                 )
             )
@@ -1136,6 +1203,9 @@ def build_role_agents(
                 else config.judge.reasoning_effort
             ),
             harness=config.harness,
+            judge_spend_threshold_usd=config.judge_spend_threshold_usd,
+            judge_window_tokens=config.judge_window_tokens,
+            judge_every=config.judge_every,
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

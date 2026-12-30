@@ -328,7 +328,12 @@ jobs:
       contents: read
       actions: read
     env:
-      RG: rg-agent-crew-varsity
+      # Deployment names derive from BASE_NAME / RESOURCE_GROUP
+      # repo variables (issue #247); unset preserves the live
+      # deployment exactly.
+      BASE_NAME: ${{ vars.BASE_NAME || 'varsity' }}
+      RG: ${{ vars.RESOURCE_GROUP || 'rg-agent-crew-varsity' }}
+      RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP || 'rg-agent-crew-varsity' }}
       RUNTIME_IMAGE: ghcr.io/warni001/agent-crew-varsity
       SANDBOX_IMAGE: ghcr.io/warni001/agent-crew-varsity-sandbox
       SANDBOX_RUST_IMAGE: ghcr.io/warni001/agent-crew-varsity-sandbox-rust
@@ -451,16 +456,16 @@ jobs:
             "$@" >"/tmp/update-$name.log" 2>&1 &
             names+=("$name"); pids+=("$!")
           }
-          launch ca-varsity-task az containerapp job update -g "$RG" \
-            -n ca-varsity-task --image "$IMAGE" \
+          launch "ca-$BASE_NAME-task" az containerapp job update -g "$RG" \
+            -n "ca-$BASE_NAME-task" --image "$IMAGE" \
             --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX" \
               "VARSITY_SANDBOX_RUST_IMAGE=$SANDBOX_RUST"
-          launch ca-varsity-reconcile az containerapp job update -g "$RG" \
-            -n ca-varsity-reconcile --image "$IMAGE" \
+          launch "ca-$BASE_NAME-reconcile" az containerapp job update -g "$RG" \
+            -n "ca-$BASE_NAME-reconcile" --image "$IMAGE" \
             --set-env-vars "VARSITY_SANDBOX_IMAGE=$SANDBOX"
-          launch ca-varsity-sandbox az containerapp job update -g "$RG" \
-            -n ca-varsity-sandbox --image "$SANDBOX"
-          launch ca-varsity-smoke update_optional_job ca-varsity-smoke \
+          launch "ca-$BASE_NAME-sandbox" az containerapp job update -g "$RG" \
+            -n "ca-$BASE_NAME-sandbox" --image "$SANDBOX"
+          launch "ca-$BASE_NAME-smoke" update_optional_job "ca-$BASE_NAME-smoke" \
             "$IMAGE" "VARSITY_SANDBOX_IMAGE=$SANDBOX"
           failed=()
           for i in "${!pids[@]}"; do
@@ -501,6 +506,6 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:7}"
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
           python3 scripts/rollback_watch.py --rollback-only \
-            --new-revision "ca-varsity-receiver--$SUFFIX" \
+            --new-revision "ca-$BASE_NAME-receiver--$SUFFIX" \
             --previous-revision "${{ steps.last-good.outputs.revision }}" \
             --previous-state previous-state.json

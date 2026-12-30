@@ -107,7 +107,47 @@ async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(
     assert not caplog.records
 
 
-def test_configure_logging_info_stdout() -> None:
+def test_configure_logging_info_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defaults preserve current live values exactly (issue #248).
+    monkeypatch.delenv("VARSITY_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("VARSITY_LOG_LEVEL_SDK", raising=False)
     configure_logging()
+    assert logging.getLogger().level == logging.INFO
     assert logging.getLogger("varsity.pipeline").isEnabledFor(logging.INFO)
+    for name in ("azure", "httpx", "httpcore", "openai"):
+        assert logging.getLogger(name).level == logging.WARNING
+
+
+def test_configure_logging_level_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VARSITY_LOG_LEVEL", "debug")
+    monkeypatch.setenv("VARSITY_LOG_LEVEL_SDK", "ERROR")
+    try:
+        configure_logging()
+        assert logging.getLogger().level == logging.DEBUG
+        for name in ("azure", "httpx", "httpcore", "openai"):
+            assert logging.getLogger(name).level == logging.ERROR
+    finally:
+        monkeypatch.delenv("VARSITY_LOG_LEVEL")
+        monkeypatch.delenv("VARSITY_LOG_LEVEL_SDK")
+        configure_logging()
+
+
+@pytest.mark.parametrize(
+    "variable", ["VARSITY_LOG_LEVEL", "VARSITY_LOG_LEVEL_SDK"]
+)
+def test_configure_logging_invalid_level_fails_loud(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.delenv("VARSITY_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("VARSITY_LOG_LEVEL_SDK", raising=False)
+    configure_logging()
+    monkeypatch.setenv(variable, "chatty")
+    with pytest.raises(ValueError, match=variable):
+        configure_logging()
+    # Validated before any logger is touched: defaults intact.
+    assert logging.getLogger().level == logging.INFO
     assert logging.getLogger("azure").level == logging.WARNING

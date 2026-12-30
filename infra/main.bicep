@@ -131,6 +131,14 @@ param cutoffAt string = ''
 @description('Reconcile schedule, 5-field cron in UTC (issue #7). OWNER NUMBER: each execution is billed compute, so the interval is a spend decision needing the owner word before it goes live. Owner decision Dec 15, 2026: every 30 minutes, the old agent-crew cadence, for cost (~1,440 runs/mo vs 8,640 at 5 minutes). Backstop cadence -- operator cancel/global-stop drive disarm synchronously, and the receiver timer still runs every minute while it is awake; this job only guarantees a pending disarm is driven when the receiver has scaled to zero.')
 param reconcileCron string = '*/30 * * * *'
 
+@description('Root log level wired to VARSITY_LOG_LEVEL on every workload (issue #248). Default INFO preserves current live verbosity; set VARSITY_LOG_LEVEL in .env (DEBUG to debug a live run, WARNING to quiet a chatty deploy) and redeploy -- no image rebuild. Invalid values are refused here and again at startup in varsity/logsetup.py.')
+@allowed(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'])
+param logLevel string = 'INFO'
+
+@description('Level for the chatty SDK loggers (azure/httpx/httpcore/openai) wired to VARSITY_LOG_LEVEL_SDK on every workload (issue #248). Default WARNING preserves current live behaviour; set VARSITY_LOG_LEVEL_SDK in .env to override.')
+@allowed(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'])
+param logLevelSdk string = 'WARNING'
+
 @description('Set false to deploy infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
 
@@ -537,6 +545,8 @@ var sharedEnvBase = [
   { name: 'VARSITY_JUDGE', value: judge }
   { name: 'VARSITY_JUDGE_MODEL', value: judgeModel }
   { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
+  { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+  { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
 ]
 
 // Cutoff (issue #13): omitted entirely when unconfigured —
@@ -1089,6 +1099,8 @@ resource sandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deplo
           resources: { cpu: json(sandboxCpu), memory: sandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+            { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
             { name: 'HOME', value: '/home/varsity' }
@@ -1140,6 +1152,8 @@ resource rustSandboxApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (d
           resources: { cpu: json(rustSandboxCpu), memory: rustSandboxMemory }
           env: [
             { name: 'VARSITY_SESSION_PUBLIC_KEY', value: sessionPublicKey }
+            { name: 'VARSITY_LOG_LEVEL', value: logLevel }
+            { name: 'VARSITY_LOG_LEVEL_SDK', value: logLevelSdk }
             { name: 'PORT', value: '8080' }
             { name: 'PATH', value: '/home/varsity/.cargo/bin:/app/.venv/bin:/usr/local/bin:/usr/bin:/bin' }
             { name: 'HOME', value: '/home/varsity' }

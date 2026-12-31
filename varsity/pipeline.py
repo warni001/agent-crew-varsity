@@ -80,29 +80,6 @@ class PipelineStall(RuntimeError):
     """Deterministic stall; settlement receives it as an outcome."""
 
 
-_VERDICT_LINE = re.compile(r"Verdict:\s*(Ship\.|fix\b.*\bfirst\.)\s*")
-
-
-def parse_verdict_prose(prose: str) -> bool:
-    """Approved iff the prose review's final line is a Ship verdict.
-
-    The reviewer is instructed to end with the Verdict line, so only
-    the final nonblank line counts, full-match: a quoted or example
-    Verdict earlier in the prose is not a verdict, and a verdict
-    followed by more prose is not final. Deterministic
-    transcription: no model rewrites the verdict. Missing or
-    malformed final line fails loud -- never guess approval.
-    """
-    lines = [line for line in prose.splitlines() if line.strip()]
-    match = _VERDICT_LINE.fullmatch(lines[-1].strip()) if lines else None
-    if match is None:
-        raise PipelineStall(
-            "reviewer prose does not end with a Verdict line; "
-            "refusing to guess approval"
-        )
-    return bool(match.group(1) == "Ship.")
-
-
 class SyncConflict(PipelineStall):
     def __init__(self, paths: Sequence[str]) -> None:
         super().__init__(f"sync conflict in: {', '.join(paths) or 'unknown paths'}")
@@ -1404,6 +1381,7 @@ class Pipeline:
             f"- approved: {str(verdict.approved).lower()}\n"
             f"- fault_target: {verdict.fault_target}\n"
             f"- head: `{state.head_sha}`\n\n"
+            f"### Review\n\n{_redacted(verdict.review)}\n\n"
             f"### Findings\n\n{findings}\n"
         )
         await self.github.create_issue_comment(
@@ -1599,7 +1577,7 @@ class Pipeline:
                 for e in state.scope_expansions
             ) or "(none)")
             + f"\n\nDiff:\n{diff}\n\n"
-            "Review the diff as instructed; end with the Verdict line."
+            "Review the diff as instructed."
         )
         result = await self.agents.reviewer.run(
             prompt,
@@ -1609,19 +1587,9 @@ class Pipeline:
             timeout=self._remaining(state),
             usage_limits=NO_USAGE_LIMITS,
         )
-        prose = result.output
-        approved = parse_verdict_prose(prose)
-        if approved:
-            return Verdict(approved=True, findings=[prose])
-        # Issue #282: routing is the deterministic default --
-        # a rejected review faults the build. The billed
-        # fault-router transcription call is deleted; nothing
-        # re-plans on a model's say-so.
-        return Verdict(
-            approved=False,
-            findings=[prose],
-            fault_target=FaultTarget.BUILD,
-        )
+        # Typed verdict (issue #295): the fields route, the
+        # `review` prose is posted to the PR unparsed.
+        return result.output
 
     async def _read_pr(self, state: _State) -> PullRequest:
         assert state.pr is not None

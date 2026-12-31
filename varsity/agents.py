@@ -61,6 +61,7 @@ from varsity.models import (
     Plan,
     Prescription,
     Role,
+    Verdict,
 )
 from varsity.prices import (
     NIM_DEFAULT_BASE_URL,
@@ -473,12 +474,13 @@ in the builder summary record -- warranted expansion ships, unwarranted
 expansion is a must-fix finding faulting the build.
 
 {ponytail_review}
-Output contract: return the prose review exactly in the format above.
-Always end with the Verdict line -- `Verdict: Ship.` when nothing must
-be fixed (including the nothing-found case), otherwise
-`Verdict: fix <numbers> first.` -- even when the format above would
-omit it. The pipeline parses that line deterministically; no other
-structure is wanted."""
+Output contract: return the typed verdict. Put the prose review,
+written exactly in the format above, in the `review` field; the
+pipeline posts that prose to the PR verbatim and never parses it.
+Express the verdict ONLY in the fields: `approved`, `findings`
+(the must-fix items, empty when approved), and `fault_target`
+(`none` when approved; when rejected, `plan` if the plan is at
+fault or `build` if the implementation is at fault)."""
 
 
 _AUDITOR = """You are the auditor. Given deterministic evidence about a stall,
@@ -634,7 +636,7 @@ class AgentConfig:
 class RoleAgents:
     planner: Agent[AdmissionDeps, Plan]
     builder: Agent[AdmissionDeps, BuildReport]
-    reviewer: Agent[AdmissionDeps, str]
+    reviewer: Agent[AdmissionDeps, Verdict]
     auditor: Agent[AdmissionDeps, Prescription | None]
 
 
@@ -1039,7 +1041,7 @@ def build_role_agents(
 
         Foundry keeps the existing tool-output contract for
         every role. NIM tool-free roles (planner,
-        fault-router, auditor) use NativeOutput strict=True:
+        reviewer, auditor) use NativeOutput strict=True:
         response_format json_schema with the nested schema
         enforced by the provider, no schema in the prompt and
         no final_result tool. Strict nested schema verified
@@ -1098,7 +1100,7 @@ def build_role_agents(
         reviewer=Agent(
             resolved[Role.REVIEWER],
             deps_type=AdmissionDeps,
-            output_type=str,
+            output_type=output_for(Role.REVIEWER, Verdict),
             instructions=_REVIEWER.format(ponytail_review=ponytail_review),
             model_settings=settings(Role.REVIEWER),
             retries={

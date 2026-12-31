@@ -48,7 +48,7 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, FaultTarget, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
@@ -58,7 +58,6 @@ from varsity.pipeline import (
     _State,
     _format_issue_comments,
     is_protected_path,
-    parse_verdict_prose,
     stall_branch_name,
 )
 from varsity.prices import PriceTable
@@ -74,8 +73,25 @@ PLAN = {
     "scenarios": [{"given": "g", "when": "w", "then": "t"}],
     "approach": "smallest change",
 }
-APPROVE = "What this change does: x.\nLooks good. Ship.\nVerdict: Ship."
-REJECT = "What this change does: x.\n1. **Bug**\nVerdict: fix 1 first."
+# Typed reviewer verdicts (issue #295): neither prose review
+# carries a verdict line at all -- the fields alone decide.
+APPROVE: dict[str, Any] = {
+    "review": "What this change does: x.\nLooks good. Ship.",
+    "approved": True,
+    "findings": [],
+    "fault_target": "none",
+}
+REJECT: dict[str, Any] = {
+    "review": "What this change does: x.\n1. **Bug**",
+    "approved": False,
+    "findings": ["1. **Bug**"],
+    "fault_target": "build",
+}
+REJECT_PLAN: dict[str, Any] = {
+    **REJECT,
+    "findings": ["the plan misses a file"],
+    "fault_target": "plan",
+}
 
 
 def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate, prompts: list[tuple[str, str]] | None = None) -> Agent[Any, Any]:
@@ -456,7 +472,7 @@ def make_pipeline(
             gate,
             prompts,
         ),
-        reviewer=fake_agent(str, verdicts or [APPROVE], calls, "reviewer", gate),
+        reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
         auditor=fake_agent(
             Prescription | None,
             audits
@@ -570,13 +586,12 @@ async def test_planner_sees_issue_comments_builder_does_not(
     assert "Auditor prescription" not in builder_prompt
 
 
-async def test_rejected_review_routes_build_deterministically(
+async def test_rejected_review_routes_build_on_fault_target_field(
     tmp_path: Path,
 ) -> None:
-    # Issue #282: no fault-router call. A rejected review faults
-    # the build by deterministic default -- even when the finding
-    # reads like a plan defect, the planner is not re-run and no
-    # extra model call is billed for routing.
+    # Issue #295: routing is the verdict's fault_target field.
+    # fault_target=build repairs with the builder only -- the
+    # planner is not re-run.
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
         verdicts=[REJECT, APPROVE],
@@ -585,6 +600,60 @@ async def test_rejected_review_routes_build_deterministically(
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+
+
+async def test_rejected_review_with_plan_fault_replans(
+    tmp_path: Path,
+) -> None:
+    # Issue #295: fault_target=plan routes the next cycle back
+    # through the planner (carrying the findings), then rebuilds.
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        plans=[PLAN, PLAN],
+        verdicts=[REJECT_PLAN, APPROVE],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == [
+        "planner", "builder", "reviewer", "planner", "builder", "reviewer",
+    ]
+
+
+async def test_prose_without_verdict_line_ships_or_faults_on_fields(
+    tmp_path: Path,
+) -> None:
+    # Issue #295: no verdict line exists in either prose review
+    # (APPROVE / REJECT carry none); approved=True ships and
+    # approved=False faults purely on the typed fields.
+    assert "Verdict:" not in APPROVE["review"]
+    assert "Verdict:" not in REJECT["review"]
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        verdicts=[REJECT, APPROVE],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+
+
+def test_verdict_validator_rejects_inconsistent_route() -> None:
+    # Issue #295: approved routes nowhere; rejected must route.
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, fault_target=FaultTarget.PLAN)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, fault_target=FaultTarget.BUILD)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False, fault_target=FaultTarget.NONE)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False)
+    assert Verdict(review="x", approved=True).fault_target is FaultTarget.NONE
+    assert (
+        Verdict(review="x", approved=False, fault_target=FaultTarget.PLAN)
+        .fault_target
+        is FaultTarget.PLAN
+    )
 
 
 async def test_verdict_findings_logged_and_posted_to_pr(
@@ -599,7 +668,12 @@ async def test_verdict_findings_logged_and_posted_to_pr(
         tmp_path,
         plans=[PLAN, PLAN],
         verdicts=[
-            f"What this change does: x.\n{long_finding}\nVerdict: fix 1 first.",
+            {
+                "review": f"What this change does: x.\n{long_finding}",
+                "approved": False,
+                "findings": [long_finding],
+                "fault_target": "build",
+            },
             APPROVE,
         ],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
@@ -625,7 +699,9 @@ async def test_verdict_findings_logged_and_posted_to_pr(
     assert "cycle 2" in approved and "approved: true" in approved
     assert f"head: `{outcome.head_sha}`" in approved
     assert f"head: `{github.posted_comment_heads[2]}`" in approved
-    assert "Verdict: Ship." in approved
+    # The approved comment carries the prose review from the
+    # `review` field, unparsed (it has no verdict line).
+    assert "What this change does: x.\nLooks good. Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text
         assert "GITHUB_TOKEN=[redacted]" in text
@@ -873,7 +949,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     review_text = review_raw.decode()
     assert load_ponytail_review_text() == review_text
     assert review_text in reviewer_instructions
-    assert "Verdict: Ship." in reviewer_instructions
     assert "curl -s localhost:8080/tools" in builder_instructions
     assert (
         "Batch independent tool calls in one response: several file reads, "
@@ -884,29 +959,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     assert text in builder_instructions
     assert text in planner_instructions
     assert text in auditor_instructions
-
-
-def test_parse_verdict_prose() -> None:
-    assert parse_verdict_prose("Looks good. Ship.\nVerdict: Ship.") is True
-    assert parse_verdict_prose("1. Bug\nVerdict: fix 1 and 3 first.") is False
-    # Only the final nonblank line counts: an earlier Verdict line,
-    # quoted or superseded, is not the verdict.
-    assert parse_verdict_prose(
-        "Verdict: fix 1 first.\nOn reflection, the fix is in.\nVerdict: Ship."
-    ) is True
-    assert parse_verdict_prose(
-        "Verdict: Ship.\nVerdict: fix 1 first."
-    ) is False
-    for bad in [
-        "no verdict here",
-        "Verdict: maybe.",
-        "",
-        # A verdict followed by more prose is not final.
-        "Verdict: Ship.\nWait, one more thing.",
-        "Verdict: Ship.\nShip.",
-    ]:
-        with pytest.raises(PipelineStall):
-            parse_verdict_prose(bad)
 
 
 def test_protected_paths_at_any_depth() -> None:
@@ -1853,7 +1905,8 @@ async def test_connection_errors_retry_for_each_role(
     elif role is Role.BUILDER:
         assert result.output.summary == "done"
     elif role is Role.REVIEWER and agent_name == "reviewer":
-        assert result.output == APPROVE
+        assert result.output.approved is True
+        assert result.output.review == APPROVE["review"]
     elif role is Role.REVIEWER:
         assert result.output.quote == "Bug"
     else:

@@ -1,7 +1,7 @@
 // Parameter file for infra/main.bicep. Values that vary per run
 // come from the environment; deploy.sh parses .env without sourcing
 // it. OWNER NUMBERS (his word before first deploy):
-// location, model capacities, daily ingestion cap, images.
+// location, model capacities, images.
 
 using './main.bicep'
 
@@ -12,13 +12,6 @@ param baseName = readEnvironmentVariable('BASE_NAME', 'varsity')
 // VARSITY_LOCATION from its LOCATION so the resource group and
 // the template cannot disagree.
 param location = readEnvironmentVariable('VARSITY_LOCATION', 'westus3')
-
-// OWNER NUMBER: Log Analytics + App Insights ingestion cap,
-// GB/day. Default 0.1 is deliberately conservative — ingestion
-// bills against the same trial credits as the models. When the
-// cap trips, ingestion stops until the daily reset (traces
-// included). -1 = unlimited.
-param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1')
 
 // OWNER NUMBER: images. Both must be digest-pinned
 // (<image>@sha256:<64 hex>, from the images workflow summary).

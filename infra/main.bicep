@@ -6,11 +6,9 @@
 // New resource group, new everything — nothing here touches the
 // agent-crew resources. Same bicep+script technique as agent-crew,
 // slimmed to what varsity needs:
-//   Log Analytics + workspace-based Application Insights. The
-//     workspace daily cap is the ingestion-cost knob (see
-//     dailyIngestionCapGb): OpenTelemetry traces land here, and
-//     stall debugging is ex post facto, so the cap trades cost
-//     against trace fidelity when it trips.
+//   Log Analytics + workspace-based Application Insights (no
+//     daily ingestion cap): OpenTelemetry traces land here, and
+//     stall debugging is ex post facto.
 //   Container Apps environment; receiver container app
 //     (minReplicas 0, wakes on a webhook delivery); task job and
 //     builder sandbox job (Container Apps Jobs, manual trigger);
@@ -54,7 +52,7 @@
 // purge-protected Key Vault must be recovered, not purged).
 //
 // Owner numbers (his word before this goes live): location,
-// model capacities, dailyIngestionCapGb, container image.
+// model capacities, container image.
 
 targetScope = 'resourceGroup'
 
@@ -63,9 +61,6 @@ param baseName string = 'varsity'
 
 @description('Azure region. OWNER NUMBER: default westus3 mirrors agent-crew, where the model catalog/quota were verified; confirm before first deploy.')
 param location string = resourceGroup().location
-
-@description('Log Analytics workspace daily ingestion cap in GB/day, as a string because bicep has no float type (converted with json()). OWNER NUMBER: this is the telemetry spend knob — when the cap trips, ingestion stops until the daily reset, including the traces stall debugging needs. Default 0.1 is deliberately conservative; -1 means unlimited.')
-param dailyIngestionCapGb string = '0.1'
 
 @description('Container image for the receiver app and task job (public GHCR, digest-pinned). Required: deploy.sh always supplies the resolved digest (issue #282 removed the placeholder default -- a template applied without it fails loud instead of deploying a hello-world image). OWNER NUMBER.')
 param containerImage string
@@ -80,7 +75,7 @@ param deployRustSandbox bool = false
 @description('Container image for the Rust sandbox app, digest-pinned. Required: deploy.sh always supplies the resolved digest (issue #282). OWNER NUMBER.')
 param rustSandboxImage string
 
-@description('Runtime container size for receiver, task job/app, reconcile, and smoke (issue #246). CPU is a string because bicep has no float type (converted with json(), like dailyIngestionCapGb). OWNER NUMBERS: defaults preserve the live 0.5 vCPU / 1Gi exactly; set VARSITY_RUNTIME_CPU / VARSITY_RUNTIME_MEMORY in .env, and any new size needs the owner word on that number. ACA ties memory to CPU (2Gi per vCPU); Azure rejects invalid pairs at deploy.')
+@description('Runtime container size for receiver, task job/app, reconcile, and smoke (issue #246). CPU is a string because bicep has no float type (converted with json()). OWNER NUMBERS: defaults preserve the live 0.5 vCPU / 1Gi exactly; set VARSITY_RUNTIME_CPU / VARSITY_RUNTIME_MEMORY in .env, and any new size needs the owner word on that number. ACA ties memory to CPU (2Gi per vCPU); Azure rejects invalid pairs at deploy.')
 param runtimeCpu string = '0.5'
 param runtimeMemory string = '1Gi'
 
@@ -330,7 +325,7 @@ var queueContributorRoleId = '974c5e8b-45b9-4653-ba55-5f855dd0fb88' // Storage Q
 // --- Observability -------------------------------------------------
 
 // Workspace-based App Insights: traces and container logs share
-// this workspace, so the one daily cap bounds all ingestion cost.
+// this workspace.
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: logAnalyticsName
   location: location
@@ -339,9 +334,6 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
       name: 'PerGB2018'
     }
     retentionInDays: 30
-    workspaceCapping: {
-      dailyQuotaGb: json(dailyIngestionCapGb)
-    }
   }
 }
 

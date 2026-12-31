@@ -304,11 +304,74 @@ class HarnessConfig:
         )
 
 
+class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
+    """RetryOnModelErrors + one log record per attempt (issue #283).
+
+    Behaviour is the base class's exactly; the overrides only
+    observe. Before this, a run that retried and recovered was
+    indistinguishable in the logs from one that never retried,
+    and an exhausted retry looked like a first-attempt failure:
+    attempt-level records at the retry boundary (role=, attempt
+    n/max, outcome=) make both visible to CrowsGlass/log review.
+    """
+
+    def _log_attempt(
+        self, ctx: RunContext[Any], outcome: str, error: str = ""
+    ) -> None:
+        role = getattr(ctx.deps, "role", None)
+        admission_id = getattr(ctx.deps, "admission_id", "")
+        _LOG.info(
+            "model request attempt role=%s admission=%s attempt=%d/%d "
+            "outcome=%s%s",
+            role.value if role is not None else "unknown",
+            admission_id,
+            self._attempt,
+            self.max_attempts,
+            outcome,
+            f" error={error}" if error else "",
+        )
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: Any,
+        response: Any,
+    ) -> Any:
+        result = await super().after_model_request(
+            ctx, request_context=request_context, response=response
+        )
+        # The base returns the response only when it is accepted
+        # (exception-only predicates: always, unless a retry is
+        # raised from _retry_later, which never reaches here).
+        self._log_attempt(ctx, "success")
+        return result
+
+    async def on_model_request_error(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: Any,
+        error: Exception,
+    ) -> Any:
+        # Log before super(): it raises (RetryModelRequest for a
+        # retry, the error itself when attempts are exhausted).
+        final = self._attempt >= self.max_attempts
+        self._log_attempt(
+            ctx,
+            "error-final" if final else "error",
+            type(error).__name__,
+        )
+        return await super().on_model_request_error(
+            ctx, request_context=request_context, error=error
+        )
+
+
 def _connection_retry(
     harness: HarnessConfig | None = None,
 ) -> RetryOnModelErrors[Any]:
     config = harness if harness is not None else HarnessConfig()
-    return RetryOnModelErrors(
+    return _LoggingConnectionRetry(
         retry_on=(ModelConnectionError,),
         max_attempts=config.connection_retry_max_attempts,
         initial_delay=config.connection_retry_initial_delay_seconds,

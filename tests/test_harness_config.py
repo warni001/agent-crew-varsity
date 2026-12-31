@@ -219,7 +219,7 @@ def test_harness_defaults_match_pre_config_literals() -> None:
     assert "Work fully autonomously" in _capability(
         agent, "_CoderGuidance"
     ).guidance
-    retry = _capability(agent, "RetryOnModelErrors")
+    retry = _capability(agent, "_LoggingConnectionRetry")
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
         3, 0.1, 0.1,
     )
@@ -265,7 +265,7 @@ def test_harness_overrides_reach_capabilities() -> None:
         for c in agent.root_capability.capabilities
     )
     assert "Propose a plan" in _capability(agent, "_CoderGuidance").guidance
-    retry = _capability(agent, "RetryOnModelErrors")
+    retry = _capability(agent, "_LoggingConnectionRetry")
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
         5, 0.25, 2.0,
     )
@@ -288,7 +288,7 @@ def test_harness_overrides_reach_capabilities() -> None:
     ):
         assert role_agent._max_tool_retries == 2
         assert role_agent._max_output_retries == 3
-        assert _capability(role_agent, "RetryOnModelErrors").max_attempts == 5
+        assert _capability(role_agent, "_LoggingConnectionRetry").max_attempts == 5
 
 
 def test_harness_invalid_values_fail_loud() -> None:

@@ -2054,3 +2054,119 @@ async def test_non_connection_error_does_not_retry(
     assert delays == []
     assert await unresolved.current() is not None
     assert unresolved.audit_rows == []
+
+
+# --- Issue #283: attempt-level retry observability -----------------------
+
+
+def _attempt_records(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "model request attempt" in record.getMessage()
+    ]
+
+
+async def test_connection_retry_attempts_are_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Two connection failures then success: three attempt
+    # records at the retry boundary, role= and attempt= pinned.
+    _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [
+            ModelConnectionError("gpt-6.2-sol", "connection dropped"),
+            ModelConnectionError("gpt-6.2-sol", "connection dropped"),
+        ],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        result = await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(admission_id="retry-adm", role=Role.PLANNER),
+        )
+    assert result.output.approach == "smallest change"
+    records = _attempt_records(caplog)
+    assert len(records) == 3
+    assert "role=planner" in records[0]
+    assert "attempt=1/3" in records[0] and "outcome=error" in records[0]
+    assert "attempt=2/3" in records[1] and "outcome=error" in records[1]
+    assert "attempt=3/3" in records[2] and "outcome=success" in records[2]
+
+
+async def test_connection_retry_exhaustion_logs_final_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelConnectionError("gpt-6.2-sol", "connection dropped")] * 3,
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        with pytest.raises(ModelConnectionError):
+            await agents.planner.run(
+                "retry",
+                deps=AdmissionDeps(
+                    admission_id="retry-adm", role=Role.PLANNER
+                ),
+            )
+    records = _attempt_records(caplog)
+    assert len(records) == 3
+    assert "attempt=3/3" in records[2]
+    assert "outcome=error-final" in records[2]
+    assert "error=ModelConnectionError" in records[2]
+
+
+async def test_single_attempt_success_logs_one_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[int] = []
+    models = _retry_test_models([], PLAN, calls)
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        await agents.planner.run(
+            "once",
+            deps=AdmissionDeps(admission_id="retry-adm", role=Role.PLANNER),
+        )
+    records = _attempt_records(caplog)
+    assert len(records) == 1
+    assert "attempt=1/3" in records[0] and "outcome=success" in records[0]

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 from collections import deque
@@ -48,17 +49,17 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, FaultTarget, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
     PipelineConfig,
     PipelineStall,
     SuiteResult,
+    SyncConflict,
     _State,
     _format_issue_comments,
     is_protected_path,
-    parse_verdict_prose,
     stall_branch_name,
 )
 from varsity.prices import PriceTable
@@ -74,8 +75,25 @@ PLAN = {
     "scenarios": [{"given": "g", "when": "w", "then": "t"}],
     "approach": "smallest change",
 }
-APPROVE = "What this change does: x.\nLooks good. Ship.\nVerdict: Ship."
-REJECT = "What this change does: x.\n1. **Bug**\nVerdict: fix 1 first."
+# Typed reviewer verdicts (issue #295): neither prose review
+# carries a verdict line at all -- the fields alone decide.
+APPROVE: dict[str, Any] = {
+    "review": "What this change does: x.\nLooks good. Ship.",
+    "approved": True,
+    "findings": [],
+    "fault_target": "none",
+}
+REJECT: dict[str, Any] = {
+    "review": "What this change does: x.\n1. **Bug**",
+    "approved": False,
+    "findings": ["1. **Bug**"],
+    "fault_target": "build",
+}
+REJECT_PLAN: dict[str, Any] = {
+    **REJECT,
+    "findings": ["the plan misses a file"],
+    "fault_target": "plan",
+}
 
 
 def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str, gate: SpendGate, prompts: list[tuple[str, str]] | None = None) -> Agent[Any, Any]:
@@ -143,6 +161,8 @@ class FakeWorkspace:
         self.tree = "tree1"
         self.tree_sequence: deque[str] = deque()
         self.changed = ["varsity/x.py"]
+        self.branch_changed: list[str] = []
+        self.sync_error: Exception | None = None
 
     @property
     def root(self) -> Path:
@@ -166,7 +186,13 @@ class FakeWorkspace:
 
     async def sync_base(self, base_branch: str) -> str:
         self.events.append("sync")
+        if self.sync_error is not None:
+            raise self.sync_error
         return self.head
+
+    async def branch_changed_paths(self, base_branch: str) -> list[str]:
+        self.events.append("branch-changed")
+        return list(self.branch_changed)
 
     async def push(self, branch: str) -> None:
         self.events.append("push")
@@ -456,7 +482,7 @@ def make_pipeline(
             gate,
             prompts,
         ),
-        reviewer=fake_agent(str, verdicts or [APPROVE], calls, "reviewer", gate),
+        reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
         auditor=fake_agent(
             Prescription | None,
             audits
@@ -524,6 +550,68 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     assert calls == ["planner", "builder", "reviewer"]
 
 
+# -- issue #297: branch sync before the builder session -----------------------
+
+
+async def test_sync_before_builder_session_scope_gate_passes(
+    tmp_path: Path,
+) -> None:
+    # Resume shape from #293: the branch is behind a main that
+    # changed files outside the plan's scope. The pipeline syncs
+    # first (the fake workspace's sync step stands in for that
+    # merge), so the builder export the scope gate measures
+    # contains only the planned file the builder edited.
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path, changed=["varsity/x.py"]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert events.index("sync") < events.index("sandbox")
+    assert events.index("sync") < events.index("apply")
+    assert "reviewer" in calls
+
+
+async def test_sync_conflict_stalls_naming_conflict_before_builder(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, calls, workspace = make_pipeline(tmp_path)
+    workspace.sync_error = SyncConflict(["varsity/x.py"])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "sync conflict in: varsity/x.py" in outcome.stall_reason
+    assert "builder" not in calls
+    assert "sandbox" not in events
+
+
+async def test_resume_branch_already_carries_planned_diff_proceeds(
+    tmp_path: Path,
+) -> None:
+    # Empty builder session delta, but the branch already carries
+    # the planned diff from the interrupted earlier run: the run
+    # hands off to the test gate / review instead of stalling
+    # "builder made no changes", and commits nothing new.
+    pipeline, events, calls, workspace = make_pipeline(tmp_path, changed=[])
+    workspace.branch_changed = ["varsity/x.py"]
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert outcome.stall_reason is None
+    assert "reviewer" in calls
+    assert not any(event.startswith("commit:") for event in events)
+    assert events.index("branch-changed") < events.index("test")
+
+
+async def test_empty_delta_with_out_of_scope_branch_diff_still_stalls(
+    tmp_path: Path,
+) -> None:
+    pipeline, _, calls, workspace = make_pipeline(tmp_path, changed=[])
+    workspace.branch_changed = ["varsity/other.py"]
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason == "builder made no changes"
+    assert "reviewer" not in calls
+
+
 def test_format_issue_comments_uncapped() -> None:
     comments = [
         Comment.model_validate(
@@ -570,13 +658,12 @@ async def test_planner_sees_issue_comments_builder_does_not(
     assert "Auditor prescription" not in builder_prompt
 
 
-async def test_rejected_review_routes_build_deterministically(
+async def test_rejected_review_routes_build_on_fault_target_field(
     tmp_path: Path,
 ) -> None:
-    # Issue #282: no fault-router call. A rejected review faults
-    # the build by deterministic default -- even when the finding
-    # reads like a plan defect, the planner is not re-run and no
-    # extra model call is billed for routing.
+    # Issue #295: routing is the verdict's fault_target field.
+    # fault_target=build repairs with the builder only -- the
+    # planner is not re-run.
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
         verdicts=[REJECT, APPROVE],
@@ -585,6 +672,68 @@ async def test_rejected_review_routes_build_deterministically(
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+
+
+async def test_rejected_review_with_plan_fault_replans(
+    tmp_path: Path,
+) -> None:
+    # Issue #295: fault_target=plan routes the next cycle back
+    # through the planner (carrying the findings), then rebuilds.
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        plans=[PLAN, PLAN],
+        verdicts=[REJECT_PLAN, APPROVE],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == [
+        "planner", "builder", "reviewer", "planner", "builder", "reviewer",
+    ]
+
+
+async def test_prose_without_verdict_line_ships_or_faults_on_fields(
+    tmp_path: Path,
+) -> None:
+    # Issue #295: no verdict line exists in either prose review
+    # (APPROVE / REJECT carry none); approved=True ships and
+    # approved=False faults purely on the typed fields.
+    assert "Verdict:" not in APPROVE["review"]
+    assert "Verdict:" not in REJECT["review"]
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        verdicts=[REJECT, APPROVE],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
+
+
+def test_verdict_validator_rejects_inconsistent_route() -> None:
+    # Issue #295: approved routes nowhere; rejected must route.
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, fault_target=FaultTarget.PLAN)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, fault_target=FaultTarget.BUILD)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False, fault_target=FaultTarget.NONE)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, findings=["fix x first"])
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False, fault_target=FaultTarget.BUILD)
+    assert Verdict(review="x", approved=True).fault_target is FaultTarget.NONE
+    assert (
+        Verdict(
+            review="x",
+            approved=False,
+            findings=["fix x first"],
+            fault_target=FaultTarget.PLAN,
+        ).fault_target
+        is FaultTarget.PLAN
+    )
 
 
 async def test_verdict_findings_logged_and_posted_to_pr(
@@ -599,7 +748,12 @@ async def test_verdict_findings_logged_and_posted_to_pr(
         tmp_path,
         plans=[PLAN, PLAN],
         verdicts=[
-            f"What this change does: x.\n{long_finding}\nVerdict: fix 1 first.",
+            {
+                "review": f"What this change does: x.\n{long_finding}",
+                "approved": False,
+                "findings": [long_finding],
+                "fault_target": "build",
+            },
             APPROVE,
         ],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
@@ -625,7 +779,9 @@ async def test_verdict_findings_logged_and_posted_to_pr(
     assert "cycle 2" in approved and "approved: true" in approved
     assert f"head: `{outcome.head_sha}`" in approved
     assert f"head: `{github.posted_comment_heads[2]}`" in approved
-    assert "Verdict: Ship." in approved
+    # The approved comment carries the prose review from the
+    # `review` field, unparsed (it has no verdict line).
+    assert "What this change does: x.\nLooks good. Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text
         assert "GITHUB_TOKEN=[redacted]" in text
@@ -873,7 +1029,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     review_text = review_raw.decode()
     assert load_ponytail_review_text() == review_text
     assert review_text in reviewer_instructions
-    assert "Verdict: Ship." in reviewer_instructions
     assert "curl -s localhost:8080/tools" in builder_instructions
     assert (
         "Batch independent tool calls in one response: several file reads, "
@@ -884,29 +1039,6 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
     assert text in builder_instructions
     assert text in planner_instructions
     assert text in auditor_instructions
-
-
-def test_parse_verdict_prose() -> None:
-    assert parse_verdict_prose("Looks good. Ship.\nVerdict: Ship.") is True
-    assert parse_verdict_prose("1. Bug\nVerdict: fix 1 and 3 first.") is False
-    # Only the final nonblank line counts: an earlier Verdict line,
-    # quoted or superseded, is not the verdict.
-    assert parse_verdict_prose(
-        "Verdict: fix 1 first.\nOn reflection, the fix is in.\nVerdict: Ship."
-    ) is True
-    assert parse_verdict_prose(
-        "Verdict: Ship.\nVerdict: fix 1 first."
-    ) is False
-    for bad in [
-        "no verdict here",
-        "Verdict: maybe.",
-        "",
-        # A verdict followed by more prose is not final.
-        "Verdict: Ship.\nWait, one more thing.",
-        "Verdict: Ship.\nShip.",
-    ]:
-        with pytest.raises(PipelineStall):
-            parse_verdict_prose(bad)
 
 
 def test_protected_paths_at_any_depth() -> None:
@@ -1853,7 +1985,8 @@ async def test_connection_errors_retry_for_each_role(
     elif role is Role.BUILDER:
         assert result.output.summary == "done"
     elif role is Role.REVIEWER and agent_name == "reviewer":
-        assert result.output == APPROVE
+        assert result.output.approved is True
+        assert result.output.review == APPROVE["review"]
     elif role is Role.REVIEWER:
         assert result.output.quote == "Bug"
     else:
@@ -2305,3 +2438,96 @@ async def test_human_hash_comment_does_not_trigger_replan(
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["reviewer"]
+
+
+# --- Issue #297: LocalGitWorkspace sync against a real origin ----------------
+
+
+def _git_run(cwd: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env
+    ).stdout
+
+
+def _commit_file(repo: Path, rel: str, content: str, message: str) -> None:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    _git_run(repo, "add", rel)
+    _git_run(repo, "commit", "-qm", message)
+
+
+def _sync_repos(tmp_path: Path) -> tuple[Path, Path]:
+    """(origin, workspace root): main and crew/task-1 share a base.
+
+    The task branch carries one planned commit (varsity/x.py);
+    the caller then advances main before syncing.
+    """
+    origin = tmp_path / "origin.git"
+    _git_run(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    seed = tmp_path / "seed"
+    _git_run(tmp_path, "init", "-q", "-b", "main", str(seed))
+    _commit_file(seed, "src/app.py", "base\n", "base")
+    _commit_file(seed, "varsity/x.py", "x base\n", "x base")
+    _git_run(seed, "remote", "add", "origin", str(origin))
+    _git_run(seed, "push", "-q", "origin", "main")
+    root = tmp_path / "workspace"
+    _git_run(tmp_path, "clone", "-q", "-b", "main", str(origin), str(root))
+    _git_run(root, "checkout", "-q", "-B", "crew/task-1")
+    _commit_file(root, "varsity/x.py", "x planned\n", "planned change")
+    _git_run(root, "push", "-q", "origin", "crew/task-1")
+    return origin, root
+
+
+def _advance_main(tmp_path: Path, origin: Path, rel: str, content: str) -> None:
+    adv = tmp_path / "advance"
+    _git_run(tmp_path, "clone", "-q", "-b", "main", str(origin), str(adv))
+    _commit_file(adv, rel, content, "main advances")
+    _git_run(adv, "push", "-q", "origin", "main")
+
+
+async def _fake_token() -> str:
+    return "fake-token"
+
+
+async def test_local_sync_base_merges_main_outside_plan_scope(
+    tmp_path: Path,
+) -> None:
+    # Main changed a file outside the plan after the branch point:
+    # sync_base lands it as a merge commit authored by the crew
+    # identity, and the cumulative branch diff against main is
+    # still only the planned file.
+    origin, root = _sync_repos(tmp_path)
+    _advance_main(tmp_path, origin, "varsity/other.py", "from main\n")
+    workspace = LocalGitWorkspace(root, token_provider=_fake_token)
+    await workspace.sync_base("main")
+    assert (root / "varsity/other.py").read_text() == "from main\n"
+    parents = _git_run(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert len(parents) == 3  # a real merge commit, not a fast-forward
+    assert _git_run(root, "log", "-1", "--format=%an").strip() == (
+        "agent-crew-varsity[bot]"
+    )
+    assert await workspace.branch_changed_paths("main") == ["varsity/x.py"]
+
+
+async def test_local_sync_base_conflict_stalls_and_aborts(
+    tmp_path: Path,
+) -> None:
+    origin, root = _sync_repos(tmp_path)
+    _commit_file(root, "src/app.py", "branch\n", "branch change")
+    _advance_main(tmp_path, origin, "src/app.py", "main\n")
+    workspace = LocalGitWorkspace(root, token_provider=_fake_token)
+    with pytest.raises(SyncConflict) as raised:
+        await workspace.sync_base("main")
+    assert raised.value.paths == ["src/app.py"]
+    assert "sync conflict in: src/app.py" in str(raised.value)
+    # Aborted, not left mid-merge for an in-session resolution.
+    assert _git_run(root, "status", "--porcelain") == ""
+    assert not (root / ".git" / "MERGE_HEAD").exists()

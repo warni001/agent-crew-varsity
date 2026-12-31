@@ -4,14 +4,17 @@ clear-unresolved: the honest path out of a stuck
 spend-unresolved/current flag (Dec 15, 2026: a 404 planner request
 left the flag standing and every later admission refused, with no
 clear path but a raw table delete). Prints the flag first, refuses
-without an explicit --yes and a reconciliation --note, clears only
-the exact request_id it printed (etag-guarded in the store), and
-writes a durable audit row carrying the note. No silent clear.
+without an explicit --yes, a reconciliation --note, and a
+--request-id naming the printed flag's request, clears only that
+exact request_id (etag-guarded in the store), and writes a durable
+audit row carrying the note. No silent clear, and no clear of a
+flag the operator did not inspect.
 
 Usage:
     python -m varsity.operator clear-unresolved \
         --table-url https://<account>.table.core.windows.net/VarsitySpend \
         --note "404 ModelNotFound, no usage billed, outcome cost_unknown" \
+        --request-id <request-id printed above> \
         --yes
 
 Authentication is DefaultAzureCredential: the operator's own az
@@ -41,9 +44,9 @@ def _table_client(table_url: str) -> Any:
 
 
 async def clear_unresolved(
-    table_client: Any, *, note: str, confirmed: bool
+    table_client: Any, *, note: str, confirmed: bool, request_id: str = ""
 ) -> int:
-    """Print the flag; clear it only on explicit confirmation."""
+    """Print the flag; clear it only for the inspected request_id."""
     store = AzureTableUnresolvedRequestStore(table_client)
     flag = await store.current()
     if flag is None:
@@ -54,10 +57,19 @@ async def clear_unresolved(
         f"request_id={flag.request_id} admission_id={flag.admission_id} "
         f"role={flag.role} since={flag.created_at.isoformat()}"
     )
-    if not confirmed or not note.strip():
+    if not confirmed or not note.strip() or not request_id.strip():
         print(
-            "varsity operator: refusing to clear without --yes and a "
-            "reconciliation --note; flag left standing",
+            "varsity operator: refusing to clear without --yes, a "
+            "reconciliation --note, and --request-id naming the printed "
+            "flag; flag left standing",
+            file=sys.stderr,
+        )
+        return 2
+    if request_id.strip() != flag.request_id:
+        print(
+            "varsity operator: refusing to clear -- --request-id "
+            f"{request_id.strip()!r} does not match the standing flag "
+            f"request_id={flag.request_id}; flag left standing",
             file=sys.stderr,
         )
         return 2
@@ -110,6 +122,11 @@ def main(
         help="reconciliation note, recorded in the audit row",
     )
     clear.add_argument(
+        "--request-id",
+        default="",
+        help="request_id of the printed flag being cleared",
+    )
+    clear.add_argument(
         "--yes",
         action="store_true",
         help="explicit confirmation to clear the printed flag",
@@ -124,7 +141,9 @@ def main(
     factory = _table_client_factory or _table_client
     client = factory(args.table_url)
     return asyncio.run(
-        clear_unresolved(client, note=args.note, confirmed=args.yes)
+        clear_unresolved(
+            client, note=args.note, confirmed=args.yes, request_id=args.request_id
+        )
     )
 
 

@@ -14,14 +14,17 @@ reviews:
   request_changes_workflow: false
   auto_review:
     enabled: true
-  path_instructions:
-    - path: "**"
-      instructions: >
-        Review against ponytail-review.md in the repository root.
-        Flag code that builds for later, adds a layer or dependency
-        a lower rung already covers, or restates a mechanism that
-        already exists. Do not flag validation, data-loss handling,
-        security, or accessibility as over-engineering.
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      # ponytail-review.md is not one of CodeRabbit's auto-detected
+      # guideline filenames (AGENTS.md, REVIEW.md, CLAUDE.md, ...),
+      # so name it explicitly and apply it repo-wide. Per CodeRabbit
+      # docs, a path instruction that mentions a file does NOT load
+      # it -- filePatterns is the loading mechanism.
+      - files:
+          - "ponytail-review.md"
+        applyTo: "**"
 chat:
   auto_reply: false
   art: false

@@ -17,10 +17,16 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent, NativeOutput, RunContext
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentRunResultEvent,
+    NativeOutput,
+    RunContext,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -925,6 +931,44 @@ class _LogNarration(AbstractCapability[Any]):
                 if line:
                     _LOG.info("%s role=%s %s", kind, self.role.value, line)
         return response
+
+
+_OutputT = TypeVar("_OutputT")
+
+
+async def run_role_streamed(
+    agent: Agent[Any, _OutputT],
+    prompt: str,
+    *,
+    role: Role,
+    **kwargs: Any,
+) -> AgentRunResult[_OutputT]:
+    """Run a role agent on the streaming path (issue #281).
+
+    run_stream_events wraps run() with an event handler and runs
+    the graph to completion: tool calls execute only on complete
+    tool-call parts (the framework assembles streamed deltas
+    first), and the final AgentRunResultEvent carries the same
+    result run() would return. Provider streaming is pinned with
+    include_usage (OpenAI chat completions send
+    stream_options.include_usage), so the gate's ledger records
+    the streamed usage chunk's tokens exactly as on the
+    non-streamed path. A stream failure raises the same
+    ModelConnectionError the retry capability and the pipeline's
+    stall handling already see from run(). Narration/thinking
+    logging stays with _LogNarration, which fires on the
+    assembled response exactly as before.
+    """
+    result: AgentRunResult[_OutputT] | None = None
+    async with agent.run_stream_events(prompt, **kwargs) as events:
+        async for event in events:
+            if isinstance(event, AgentRunResultEvent):
+                result = event.result
+    if result is None:
+        raise RuntimeError(
+            f"streamed {role.value} run ended without a result event"
+        )
+    return result
 
 
 def build_role_agents(

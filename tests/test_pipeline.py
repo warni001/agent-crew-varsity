@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
 )
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
@@ -106,8 +107,22 @@ def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str
             model_name="gpt-6.2-sol",
         )
 
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
+        # Issue #281: pipeline role runs are streamed, so the fake
+        # needs the streaming shape too (canary's _scripted_model
+        # pattern): replay the queued response as deltas -- text
+        # in chunks, tool calls as DeltaToolCall parts the
+        # framework assembles before executing.
+        response = await fake(messages, info)
+        for part in response.parts:
+            if isinstance(part, TextPart):
+                yield part.content
+            elif isinstance(part, ToolCallPart):
+                args = part.args if isinstance(part.args, str) else json.dumps(part.args)
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=args)}
+
     return Agent(
-        FunctionModel(fake, model_name="gpt-6.2-sol"),
+        FunctionModel(fake, stream_function=stream, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         output_type=output_type,
         capabilities=[gate.capability()],

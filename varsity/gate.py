@@ -603,6 +603,19 @@ class SpendGate:
         with) and any other pricing failure fail loud and block,
         exactly as before.
         """
+        # A part-less, usage-less response is the shell core
+        # records when a streamed request fails before any
+        # content arrived (issue #281): nothing was received,
+        # nothing was billed, and the request's own error --
+        # which core propagates -- owns the failure. Pricing it
+        # as missing usage would block admissions on a phantom,
+        # changing today's connection-error stall semantics.
+        if (
+            not response.parts
+            and response.usage.input_tokens == 0
+            and response.usage.output_tokens == 0
+        ):
+            return Decimal(0)
         try:
             return self._prices.price_response(response)
         except MissingUsageError as exc:

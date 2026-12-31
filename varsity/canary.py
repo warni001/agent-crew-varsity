@@ -207,9 +207,14 @@ def _scripted_model(
 
     async def stream(
         messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+    ) -> AsyncIterator[dict[int, DeltaToolCall] | str]:
         response = await respond(messages, info)
         part = response.parts[0]
+        if isinstance(part, TextPart):
+            # Plain-text output (the prose reviewer): stream the
+            # text itself (issue #281 -- role runs are streamed).
+            yield part.content
+            return
         assert isinstance(part, ToolCallPart)
         yield {
             0: DeltaToolCall(

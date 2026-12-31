@@ -548,10 +548,100 @@ if [ "$NIM_SELECTED" = true ]; then
 fi
 SPEND_TABLE_URL="$(discover_spend_table_url)"
 REGISTRY_TMP=""
+
+# Deployment-ownership lease (issue #234): the Dec 29, 2026
+# collision -- deploy.sh ran against a CI deploy roll, revisions
+# moved under both. deploy.sh takes the same manifest-row lease
+# (lock_owner/lock_expires, the reconciler's 15 minutes, owned by
+# scripts/lease.py) before any Azure mutation and releases it on
+# exit, success or failure. A background renewer extends the
+# lease every third of its duration while the deploy runs, so a
+# long deploy never outlives its own lease; the exit trap stops
+# the renewer before releasing. A live lease held by another owner
+# defers: name the owner and expiry, touch nothing, never wait or
+# retry -- the operator re-runs. Expired leases are taken over
+# (the reconciler's rule); fields deploy.sh does not own are
+# preserved on write. LEASE_BIN is the single test seam; the
+# default is the real helper.
+LEASE_BIN="${LEASE_BIN:-python3 $REPO_ROOT/scripts/lease.py}"
+LEASE_OWNER="deploy-$(date -u +%s)-$$"
+LEASE_ACQUIRED=false
+LEASE_RENEWER_PID=""
+# Grace between stopping the renewer and releasing: a renew call
+# already in flight when the trap kills the loop can still land
+# for a few seconds; release after it, so it cannot resurrect
+# the lease behind the release's back.
+LEASE_RELEASE_GRACE_SECS=5
+stop_lease_renewer() {
+  if [ -n "${LEASE_RENEWER_PID:-}" ]; then
+    kill "$LEASE_RENEWER_PID" 2>/dev/null || true
+    wait "$LEASE_RENEWER_PID" 2>/dev/null || true
+    LEASE_RENEWER_PID=""
+  fi
+}
+release_deployment_lease() {
+  local _status=$?
+  if [ -n "${LEASE_RENEWER_PID:-}" ]; then
+    stop_lease_renewer
+    sleep "$LEASE_RELEASE_GRACE_SECS"
+  fi
+  if [ "$LEASE_ACQUIRED" = true ]; then
+    $LEASE_BIN release --resource-group "$RESOURCE_GROUP" \
+      --owner "$LEASE_OWNER" \
+      || echo "warning: deployment lease release failed; the lease expires on its own." >&2
+  fi
+  exit "$_status"
+}
+acquire_deployment_lease() {
+  echo "Acquiring deployment-ownership lease (owner $LEASE_OWNER) ..."
+  if ! $LEASE_BIN acquire --resource-group "$RESOURCE_GROUP" --owner "$LEASE_OWNER"; then
+    echo "error: deploy deferred by the deployment-ownership lease; nothing was mutated. Re-run deploy.sh when the lease stands no more." >&2
+    return 1
+  fi
+  LEASE_ACQUIRED=true
+}
+renew_deployment_lease_loop() {
+  # Renew every third of the lease duration (LEASE_RENEW_INTERVAL_SECS,
+  # derived from reconcile_apps.LEASE_DURATION by the caller). A
+  # failed renew warns and the loop continues: the lease may still
+  # have time, and the deploy's own verdict stands.
+  while :; do
+    sleep "$LEASE_RENEW_INTERVAL_SECS"
+    $LEASE_BIN renew --resource-group "$RESOURCE_GROUP" \
+      --owner "$LEASE_OWNER" \
+      || echo "warning: deployment lease renew failed; the lease may expire before this deploy finishes." >&2
+  done
+}
+start_lease_renewer() {
+  renew_deployment_lease_loop &
+  LEASE_RENEWER_PID=$!
+}
+
 if [ -n "$SPEND_TABLE_URL" ] && [ "$SPEND_TABLE_URL" != "null" ]; then
+  # The RBAC grant above is idempotent lease-read setup (the
+  # deployer must reach the table to read the manifest at all);
+  # the lease is taken before the first mutating operation (the
+  # registry write inside resolve-deployments, the group create
+  # below, and the deployment).
   ensure_deployer_table_access "$SPEND_TABLE_URL"
+  # Renew interval is a third of the reconciler's lease duration,
+  # read from reconcile_apps.LEASE_DURATION itself -- never a
+  # restated number here.
+  LEASE_RENEW_INTERVAL_SECS="$(python3 - "$REPO_ROOT/scripts/reconcile_apps.py" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("reconcile_apps", sys.argv[1])
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(int(mod.LEASE_DURATION.total_seconds() // 3))
+PYEOF
+)" || { echo "error: could not derive the lease renew interval from reconcile_apps.LEASE_DURATION; nothing was mutated." >&2; exit 1; }
+  trap release_deployment_lease EXIT
+  acquire_deployment_lease || exit 1
+  start_lease_renewer
   MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --table-url "$SPEND_TABLE_URL")" || exit 1
 else
+  echo "note: no spend table yet (first bootstrap); no deployment lease exists and no CI deploy roll is in flight; continuing without one." >&2
   REGISTRY_TMP="$(mktemp)"
   if ! MODEL_DEPLOYMENTS="$(PYTHONPATH="$REPO_ROOT" python3 -m varsity.catalog resolve-deployments --location "$LOCATION" --registry-out "$REGISTRY_TMP")"; then
     rm -f "$REGISTRY_TMP"

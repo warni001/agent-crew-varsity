@@ -137,6 +137,10 @@ _KNOWN = _ACTIVE | frozenset(
     {"pending_fence", "admitted", "start_failed", "refused", "settled"}
 )
 _STARTING_STALE = timedelta(minutes=5)
+# Deployment-ownership lease duration (lock_owner/lock_expires on
+# the release-manifest row). scripts/lease.py imports this so
+# deploy.sh and the reconciler share the one duration (issue #234).
+LEASE_DURATION = timedelta(minutes=15)
 # Default claim-stale (configured task limit unset); reconcile()
 # discovers the live configured limit and derives from it instead.
 _CLAIM_STALE = _durations.CLAIM_STALE_AFTER
@@ -578,7 +582,7 @@ def reconcile(runner, rg: str, suffix: str, sleep=time.sleep,
               "superseded by current desired release.")
     manifest = {**manifest, "desired": targets,
                 "in_progress": targets, "lock_owner": suffix,
-                "lock_expires": (now() + timedelta(minutes=15)).isoformat()}
+                "lock_expires": (now() + LEASE_DURATION).isoformat()}
     try:
         manifest_write(runner, rg, manifest, now)
     except Exception as exc:

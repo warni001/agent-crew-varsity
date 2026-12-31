@@ -294,18 +294,19 @@ def desired_effects(outcome: Mapping[str, Any]) -> list[EffectKind]:
     """The deterministic effect set for an outcome, in apply order.
 
     Merged (or already merged in the kill race): done-note, clear
-    any stall tag, close. Armed/ready: done-note and clear the
-    tag, but the issue stays open -- pending delivery (awaiting
-    collaborator approval, CI, merge, or manual merge, issue
-    #10) is neither merged nor stalled, and closing or stall-
-    tagging here would bury a PR that has not landed. Anything
-    else: summary note and the stalled hold tag; the issue stays
-    open for explicit re-admission by body edit.
+    any stall tag, close. Armed/ready/verified-draft: done-note
+    and clear the tag, but the issue stays open -- pending
+    delivery (awaiting collaborator approval, CI, merge, or
+    manual merge, issue #10) is neither merged nor stalled, and
+    closing or stall-tagging here would bury a PR that has not
+    landed. Anything else: summary note and the stalled hold
+    tag; the issue stays open for explicit re-admission by
+    body edit.
     """
     status = outcome["status"]
     if status in ("merged", "already_merged"):
         return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED, EffectKind.CLOSE_ISSUE]
-    if status in ("armed", "ready"):
+    if status in ("armed", "ready", "verified_draft"):
         return [EffectKind.COMMENT, EffectKind.REMOVE_STALLED]
     return [EffectKind.COMMENT, EffectKind.ADD_STALLED]
 

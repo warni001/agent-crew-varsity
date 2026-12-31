@@ -1110,6 +1110,37 @@ async def test_ship_refuses_to_arm_past_hard_deadline(
     assert not github.armed
 
 
+async def test_ship_past_deadline_arming_off_settles_verified_draft(
+    tmp_path: Path,
+) -> None:
+    # Part 3 of #274: with arming off, the hard deadline passing
+    # before mark-ready leaves the PR as-is (still draft) -- that
+    # is a verified draft, not a PR ready at the reviewed head.
+    pipeline, events, _, workspace = make_pipeline(
+        tmp_path,
+        gate=_past_deadline_gate(),
+        config=PipelineConfig(auto_merge_arming=False, ship_poll_seconds=0),
+    )
+    github = pipeline.github
+    assert isinstance(github, FakeGitHub)
+    github.draft = True
+    github.pr = github._make_pr()
+    state = _State(
+        admission=ADMISSION,
+        pr=github.pr,
+        head_sha=workspace.head,
+        tree_sha=workspace.tree,
+        tested_tree_sha=workspace.tree,
+        tested_fingerprint=tree_fingerprint(tmp_path),
+    )
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.VERIFIED_DRAFT
+    assert "mark-ready" not in events
+    assert "arm" not in events
+    assert any("hard deadline passed" in f for f in outcome.findings)
+
+
 # -- issue #10: shipping completion -------------------------------------------
 
 

@@ -113,6 +113,12 @@ def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
             "manual merge (see findings). Not armed, not merged; "
             "the issue stays open for revisit."
         )
+    elif status == "verified_draft":
+        lines.append(
+            "Crew task PR is a verified draft at the reviewed "
+            "head (see findings). Not armed, not merged; the "
+            "issue stays open for revisit."
+        )
     elif status == "armed":
         lines.append(
             "Crew task armed for auto-merge at the reviewed head; "

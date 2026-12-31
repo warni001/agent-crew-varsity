@@ -666,6 +666,7 @@ async def test_every_pipeline_status_settles_by_its_own_effects() -> None:
         # status: (issue state after, stalled label present)
         "armed": ("open", False),  # armed is not merged: no close
         "ready": ("open", False),  # pending delivery: no close, no stall tag
+        "verified_draft": ("open", False),  # verified draft: no close, no stall tag
         "merged": ("closed", False),
         "already_merged": ("closed", False),
         "closed_unmerged": ("open", True),
@@ -1521,6 +1522,17 @@ async def test_fence_monitor_cancels_running_pipeline() -> None:
     assert outcome.outcome["status"] == "refused"
     assert outcome.outcome["cost_unknown"] is True
     assert "stalled" in rig.github.labels
+
+
+def test_verified_draft_comment_distinct_from_ready() -> None:
+    """Part 3 of #274: verified draft renders distinctly from ready."""
+    draft = render_outcome_comment(_outcome("verified_draft"), "marker")
+    assert "verified draft at the reviewed head" in draft
+    assert "Not armed, not merged" in draft
+    assert "Crew task stalled" not in draft
+    ready = render_outcome_comment(_outcome("ready"), "marker")
+    assert "PR is ready at the reviewed head" in ready
+    assert "verified draft" not in ready
 
 
 def test_cost_unknown_comment_shows_recorded_subtotal() -> None:

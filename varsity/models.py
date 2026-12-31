@@ -261,6 +261,7 @@ def bound_evidence(text: str, cap: int, *, tail: bool = False) -> str:
 
 class TaskStatus(StrEnum):
     READY = "ready"
+    VERIFIED_DRAFT = "verified_draft"
     ARMED = "armed"
     MERGED = "merged"
     ALREADY_MERGED = "already_merged"

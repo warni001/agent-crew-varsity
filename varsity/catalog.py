@@ -1272,8 +1272,8 @@ def resolve_deployments(
     """Selected model deployments for deploy.sh, discovering unknowns.
 
     Selections/providers/capacities come from env (per-role
-    overrides fall back to the role model/provider/capacity;
-    the judge is independent). The registry is read from
+    overrides fall back to the role model/provider/capacity).
+    The registry is read from
     storage; known Foundry entries with a recorded effort
     capability resolve with no Foundry/catalog call. Unknown
     Foundry selections (and known entries predating effort
@@ -1303,11 +1303,10 @@ def resolve_deployments(
     -- Foundry selections only, final registry table).
     """
     role_model = env.get("VARSITY_ROLE_MODEL", "")
-    judge_model = env.get("VARSITY_JUDGE_MODEL", "")
-    if not role_model or not judge_model:
+    if not role_model:
         raise CatalogError(
-            "VARSITY_ROLE_MODEL and VARSITY_JUDGE_MODEL must be set "
-            "(deploy.sh supplies the defaults)"
+            "VARSITY_ROLE_MODEL must be set "
+            "(deploy.sh supplies the default)"
         )
 
     def provider(var: str, fallback_var: str | None = None) -> str:
@@ -1329,8 +1328,6 @@ def resolve_deployments(
             env.get(f"VARSITY_{role}_MODEL") or role_model,
             provider(f"VARSITY_{role}_PROVIDER", "VARSITY_ROLE_PROVIDER"),
         )
-    selections["judge"] = (judge_model, provider("VARSITY_JUDGE_PROVIDER"))
-
     # One registry key per model name: the same name selected
     # under two providers cannot both be the priced identity.
     by_name: dict[str, str] = {}
@@ -1347,13 +1344,12 @@ def resolve_deployments(
     for role, (name, selected_provider) in selections.items():
         if selected_provider != "foundry":
             continue  # NIM: no Azure capacity claim to make
-        if role == "judge":
-            var, raw = "VARSITY_JUDGE_CAPACITY", env.get("VARSITY_JUDGE_CAPACITY")
-        else:
-            raw = env.get(f"VARSITY_{role.upper()}_CAPACITY") or env.get(
-                "VARSITY_ROLE_CAPACITY"
-            )
-            var = "VARSITY_ROLE_CAPACITY"
+        # Issue #282: one capacity claim per model -- the
+        # per-role VARSITY_<ROLE>_CAPACITY overrides duplicated
+        # VARSITY_ROLE_CAPACITY (deployments are per model, and
+        # roles sharing a model already took the max).
+        raw = env.get("VARSITY_ROLE_CAPACITY")
+        var = "VARSITY_ROLE_CAPACITY"
         if not raw:
             raise CatalogError(
                 f"{var} not set; capacity is an owner number, no default"

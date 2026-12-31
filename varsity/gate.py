@@ -58,12 +58,11 @@ from pydantic_ai.capabilities import WrapModelRequestHandler
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction import estimate_context_tokens
 from pydantic_ai_harness.spend_limits import (
     BatchSpendStore,
     Budget,
-    BudgetStatus,
     SpendEntry,
     SpendLimitExceeded,
     SpendLimits,
@@ -87,6 +86,12 @@ _RATE_LIMIT_AUDIT_NOTE = (
     "no usage billed."
 )
 
+_AUTO_RECONCILE_NOTE = (
+    "Auto-reconciled at settlement (issue #285): the flagged "
+    "request's admission is already settled, so the flag is a "
+    "dead record, not live uncertainty."
+)
+
 # Per-admission cap: required deploy config, no code default
 # (issue #207). The owner's number lives in .env
 # (VARSITY_TASK_CAP_USD), wired through bicep sharedEnv.
@@ -103,9 +108,8 @@ class _PricingBounds:
     The SpendLimits price callable sees only the response, so
     wrap_model_request -- which has the request messages and the
     role -- publishes the bounds here for the accrual it encloses.
-    A ContextVar, not instance state: judge evaluations and any
-    concurrent request run in their own tasks and must not read
-    another request's bounds.
+    A ContextVar, not instance state: concurrent requests run
+    in their own tasks and must not read another request's bounds.
     """
 
     input_bound: int
@@ -128,7 +132,9 @@ _PRICING_BOUNDS: ContextVar[_PricingBounds | None] = ContextVar(
 # the former per-role bounds exactly (planner/reviewer 16,384,
 # auditor 24,576, builder 32,768), and judge/diagnosis -- absent
 # from the old dict, silently falling back to its max -- are now
-# explicit at that same 32,768. Every Role is listed, so a new
+# explicit at that same 32,768. Judge/diagnosis are legacy ledger
+# roles only (no judge runs since issue #280); their ratios size
+# estimates for historical attribution, never a live request. Every Role is listed, so a new
 # role fails loud (KeyError, and the completeness test) instead
 # of silently inheriting a bound.
 _ROLE_OUTPUT_RATIO: dict[Role, Fraction] = {
@@ -461,22 +467,6 @@ class _LedgerSpendLimits(SpendLimits[AdmissionDeps]):
                 )
         finally:
             _PRICING_BOUNDS.reset(token)
-        # warn_at logging without the deprecated on_spend callback
-        # (and without SpendRecordedEvent, whose listener would
-        # force streamed requests): read statuses back after
-        # accrual. A status failure must not kill a paid, accrued,
-        # recorded request or skip flag clearing below.
-        try:
-            _log_spend_warnings(await self.status(ctx))
-        except Exception as exc:
-            _LOG.warning(
-                "spend budget status check failed role=%s admission=%s "
-                "error=%s: %s",
-                ctx.deps.role.value,
-                ctx.deps.admission_id,
-                type(exc).__name__,
-                redact(str(exc)),
-            )
         if self.finish is not None and request_id is not None:
             await self.finish(request_id)
         return response
@@ -510,20 +500,6 @@ def _pricing_bounds(
         input_bound=policy.input_bound(estimate),
         output_bound=policy.output_bound(ctx.deps.role),
     )
-
-
-def _log_spend_warnings(statuses: Sequence[BudgetStatus]) -> None:
-    """warn_at logging: without it warn_at is decoration."""
-    for status in statuses:
-        if status.warning:
-            _LOG.warning(
-                "spend budget warning name=%s spent_usd=%s limit_usd=%s "
-                "remaining_usd=%s",
-                status.budget.name,
-                status.spent.usd,
-                status.usd_limit,
-                status.remaining_usd,
-            )
 
 
 class SpendGate:
@@ -633,6 +609,19 @@ class SpendGate:
         with) and any other pricing failure fail loud and block,
         exactly as before.
         """
+        # A part-less, usage-less response is the shell core
+        # records when a streamed request fails before any
+        # content arrived (issue #281): nothing was received,
+        # nothing was billed, and the request's own error --
+        # which core propagates -- owns the failure. Pricing it
+        # as missing usage would block admissions on a phantom,
+        # changing today's connection-error stall semantics.
+        if (
+            not response.parts
+            and response.usage.input_tokens == 0
+            and response.usage.output_tokens == 0
+        ):
+            return Decimal(0)
         try:
             return self._prices.price_response(response)
         except MissingUsageError as exc:
@@ -659,185 +648,6 @@ class SpendGate:
         except Exception as exc:
             self.block(f"unpriceable response: {exc}")
             raise
-
-    async def preflight_charge(self) -> None:
-        """Refuse paid work when blocked/past cutoff/at stop line.
-
-        Unresolved flag deliberately not checked: it stands during
-        the builder request concurrent work (judge) runs alongside.
-        """
-        if self._blocked_reason is not None:
-            raise AdmissionsBlockedError(
-                f"admissions blocked: {self._blocked_reason}"
-            )
-        self.check_deadline()
-        if self._total_stop is not None:
-            totals = await self._store.get_many([self._total_key()])
-            spent = totals.get(self._total_key(), Spent())
-            if spent.usd >= self._total_stop:
-                raise AdmissionsBlockedError(
-                    f"total spend ${spent.usd} at/over stop line "
-                    f"${self._total_stop}"
-                )
-
-    async def charge_actual(
-        self,
-        deps: AdmissionDeps,
-        model_name: str,
-        usage: RequestUsage | RunUsage,
-        *,
-        role: Role | None = None,
-    ) -> Decimal:
-        """Charge actual provider usage outside the request path.
-
-        Same counters/ledger as charge_estimate, exact price at
-        real rates, estimated=False. For the trajectory judge,
-        whose concurrent call cannot use the unresolved-flag path.
-        """
-        if "|" in deps.admission_id:
-            raise ValueError(
-                f"admission_id {deps.admission_id!r} contains the store-key separator"
-            )
-        usd = self._prices.price_usage(
-            model_name,
-            usage
-            if isinstance(usage, RequestUsage)
-            else RequestUsage(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_tokens=usage.cache_read_tokens,
-                cache_write_tokens=usage.cache_write_tokens,
-            ),
-        )
-        tokens = usage.input_tokens + usage.output_tokens
-        entries = [
-            SpendEntry(key=f"task|total|{deps.admission_id}|total", usd=usd, tokens=tokens, requests=1),
-            SpendEntry(key=self._total_key(), usd=usd, tokens=tokens, requests=1),
-            SpendEntry(key=f"role|total|{(role or deps.role).value}|total", usd=usd, tokens=tokens, requests=1),
-        ]
-        await self._store.add_many(entries)
-        spend = SpendEvent(
-            admission_id=deps.admission_id,
-            role=role or deps.role,
-            model=self._prices.resolve(model_name),
-            provider=self._prices.provider_for(model_name),
-            input_tokens=usage.input_tokens,
-            cache_read_tokens=usage.cache_read_tokens,
-            cache_write_tokens=usage.cache_write_tokens,
-            output_tokens=usage.output_tokens,
-            reasoning_tokens=usage.output_reasoning_tokens,
-            usd=usd,
-            estimated=False,
-        )
-        try:
-            await self.ledger.append(spend)
-        except Exception as exc:
-            self.block(f"spend ledger write failed: {exc!r}")
-            raise
-        _LOG.info(
-            "actual charge role=%s admission=%s model=%s cost_usd=%s input=%d output=%d",
-            (role or deps.role).value, deps.admission_id, spend.model, usd,
-            usage.input_tokens, usage.output_tokens,
-        )
-        return usd
-
-    async def charge_estimate(
-        self,
-        deps: AdmissionDeps,
-        model_name: str,
-        *,
-        input_bound: int,
-        output_bound: int,
-    ) -> Decimal:
-        """Charge a bounded estimate outside a model request.
-
-        For billable work that cannot route through the gate's
-        request path -- the trajectory judge evaluates concurrently
-        with the builder, and the single unresolved-request flag
-        would collide with the builder's in-flight request. Accrues
-        the same task/total/role counters SpendLimits writes (same
-        store keys) and appends an estimated ledger row, so the
-        task-cap/total-stop totals include it: never silent undercount. Charged
-        before the work runs; an evaluation that then fails or is
-        cancelled overcounts by the bound, the safe direction.
-        Unknown deployment raises before anything is charged.
-        Preflight refuses (AdmissionsBlockedError, nothing charged)
-        when blocked, past the deadline, or at/over the total stop
-        line, so no paid work starts past the hard cutoff. The
-        unresolved flag is not checked: it stands during the
-        builder request this work runs concurrently with.
-        """
-        if self._blocked_reason is not None:
-            raise AdmissionsBlockedError(
-                f"admissions blocked: {self._blocked_reason}"
-            )
-        self.check_deadline()
-        if self._total_stop is not None:
-            totals = await self._store.get_many([self._total_key()])
-            spent = totals.get(self._total_key(), Spent())
-            if spent.usd >= self._total_stop:
-                raise AdmissionsBlockedError(
-                    f"total spend ${spent.usd} at/over stop line "
-                    f"${self._total_stop}"
-                )
-        if "|" in deps.admission_id:
-            raise ValueError(
-                f"admission_id {deps.admission_id!r} contains the store-key separator"
-            )
-        usd = self._prices.estimate_usage(
-            model_name, None, input_bound=input_bound, output_bound=output_bound
-        )
-        token = uuid.uuid4().hex
-        entries = [
-            SpendEntry(
-                key=f"task|total|{deps.admission_id}|total",
-                usd=usd,
-                tokens=input_bound + output_bound,
-                requests=1,
-                token=token,
-            ),
-            SpendEntry(
-                key=self._total_key(),
-                usd=usd,
-                tokens=input_bound + output_bound,
-                requests=1,
-                token=token,
-            ),
-            SpendEntry(
-                key=f"role|total|{deps.role.value}|total",
-                usd=usd,
-                tokens=input_bound + output_bound,
-                requests=1,
-                token=token,
-            ),
-        ]
-        await self._store.add_many(entries)
-        spend = SpendEvent(
-            admission_id=deps.admission_id,
-            role=deps.role,
-            model=self._prices.resolve(model_name),
-            provider=self._prices.provider_for(model_name),
-            input_tokens=input_bound,
-            output_tokens=output_bound,
-            usd=usd,
-            estimated=True,
-        )
-        try:
-            await self.ledger.append(spend)
-        except Exception as exc:
-            self.block(f"spend ledger write failed: {exc!r}")
-            raise
-        _LOG.info(
-            "estimated charge role=%s admission=%s model=%s cost_usd=%s "
-            "input_bound=%d output_bound=%d",
-            deps.role.value,
-            deps.admission_id,
-            spend.model,
-            usd,
-            input_bound,
-            output_bound,
-        )
-        return usd
 
     @staticmethod
     def _unresolved_detail(request: UnresolvedRequest) -> str:
@@ -1022,6 +832,42 @@ class SpendGate:
     async def cost_report(self, admission_id: str | None = None) -> CostReport:
         """Queryable totals: overall, or one admission's rollup."""
         return await self.ledger.report(admission_id)
+
+    async def reconcile_unresolved_for_settled(
+        self, is_settled: Callable[[str], Awaitable[bool]]
+    ) -> bool:
+        """Clear the standing unresolved flag iff its admission settled.
+
+        Issue #285: a flag whose admission is already settled is
+        a dead record -- that admission's cost is final in its
+        settled outcome, and the flag only blocks later cost
+        reporting as unknown. Clearing goes through the store's
+        etag-guarded clear_with_audit (never a raw delete) with
+        an audit row naming the request and the auto-reconcile
+        reason. A flag for a live or unsettled admission is live
+        uncertainty and stays standing. Returns True iff a flag
+        was cleared.
+        """
+        current = await self._unresolved.current()
+        if current is None:
+            return False
+        if not await is_settled(current.admission_id):
+            return False
+        audit = unresolved_clear_audit_row(
+            current,
+            f"{_AUTO_RECONCILE_NOTE} request_id={current.request_id} "
+            f"admission_id={current.admission_id}.",
+        )
+        cleared = await self._unresolved.clear_with_audit(
+            current.request_id, audit
+        )
+        if cleared:
+            _LOG.info(
+                "auto-reconciled unresolved flag request=%s admission=%s",
+                current.request_id,
+                current.admission_id,
+            )
+        return cleared
 
     async def unresolved_for(
         self, admission_id: str

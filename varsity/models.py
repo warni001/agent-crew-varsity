@@ -22,6 +22,9 @@ class Role(StrEnum):
     BUILDER = "builder"
     REVIEWER = "reviewer"
     AUDITOR = "auditor"
+    # Legacy ledger role only: the trajectory judge was removed
+    # (issue #280); old spend rows still carry this role and must
+    # keep parsing, so the member stays. No run uses it.
     JUDGE = "judge"
     DIAGNOSIS = "diagnosis"
 
@@ -205,24 +208,6 @@ class Verdict(_Contract):
             raise ValueError("an approved verdict must have fault_target=none")
         if not self.approved and self.fault_target is FaultTarget.NONE:
             raise ValueError("a rejected verdict must route to plan or build")
-        return self
-
-
-class FaultRoute(_Contract):
-    """Transcription of a rejected prose review's route.
-
-    The verdict itself is parsed deterministically from the prose;
-    this only carries the plan-vs-build judgment his format lacks,
-    with the quoted finding text that justifies it.
-    """
-
-    fault_target: FaultTarget
-    quote: str = ""
-
-    @model_validator(mode="after")
-    def _routed(self) -> "FaultRoute":
-        if self.fault_target is FaultTarget.NONE:
-            raise ValueError("a rejected review routes to plan or build")
         return self
 
 

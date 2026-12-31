@@ -441,48 +441,6 @@ def test_webhook_secret_never_in_argv_either_write(tmp_path: Path) -> None:
     assert '"events": ["issues"]' in stdin
 
 
-def test_pull_checkout_reexecs_once_when_head_moves(tmp_path: Path) -> None:
-    # Dec 15 bootstrap: deploy.sh pulled itself mid-run and bash
-    # skipped the SP/secret block. HEAD moving across the pull
-    # must re-exec the pulled script exactly once (guard env).
-    source = _DEPLOY_SH.read_text()
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir()
-    git = stub_bin / "git"
-    git.write_text(
-        "#!/usr/bin/env bash\n"
-        'case "$*" in *rev-parse*)\n'
-        '  n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1));'
-        ' echo "$n" > "$COUNT"\n'
-        '  [ "$n" -eq 1 ] && echo aaaa || echo bbbb ;;\n'
-        "esac\n"
-    )
-    git.chmod(0o755)
-    repo = tmp_path / "repo"
-    (repo / "infra").mkdir(parents=True)
-    marker = tmp_path / "marker"
-    script = repo / "infra" / "deploy.sh"
-    script.write_text(
-        "set -u\n"
-        f'echo run >> "{marker}"\n'
-        f'REPO_ROOT="{repo}"\n'
-        + _extract_function(source, "pull_checkout")
-        + 'pull_checkout "$@"\n'
-        + 'echo "done guard=${VARSITY_DEPLOY_REEXEC:-}"\n'
-    )
-    env = dict(os.environ)
-    env["PATH"] = f"{stub_bin}:{env['PATH']}"
-    env["COUNT"] = str(tmp_path / "count")
-    env.pop("VARSITY_DEPLOY_REEXEC", None)
-    result = subprocess.run(
-        ["/bin/bash", str(script)], env=env, capture_output=True,
-        text=True, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert marker.read_text().splitlines() == ["run", "run"]
-    assert "re-execing pulled deploy.sh" in result.stderr
-    assert "done guard=1" in result.stdout
-
 def test_image_digests_resolve_from_registry_not_run_log(
     tmp_path: Path,
 ) -> None:
@@ -715,6 +673,13 @@ def test_drone_swarm_repo_config_and_webhook() -> None:
     deploy = _DEPLOY_SH.read_text()
     assert "for GITHUB_REPO in $WEBHOOK_REPOS; do" in deploy
     assert "warni001/drone-swarm; do" not in deploy
+    # Issue #282: no hardcoded repo list in deploy.sh -- the
+    # default is derived from main.bicep's defaultRepoConfigs,
+    # and the step-0 self-pull is gone.
+    assert 'WEBHOOK_REPOS="warni001/agent-crew-varsity' not in deploy
+    assert "defaultRepoConfigs" in deploy
+    assert "pull_checkout" not in deploy
+    assert "git pull" not in deploy
 
 
 def test_sandbox_language_selection() -> None:

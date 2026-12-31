@@ -16,7 +16,6 @@ import pytest
 
 from varsity.admission import ArmError, ArmJobClient
 from varsity.agents import (
-    JUDGE_DEFAULT_DEPLOYMENT,
     ROLE_DEFAULT_MODEL,
     AgentConfig,
 )
@@ -201,7 +200,7 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
     # VARSITY_ROLE_REASONING_EFFORT in .env, clamped at runtime
     # to each deployment's discovered supported efforts).
     assert re.findall(
-        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT)|VARSITY_JUDGE|VARSITY_JUDGE_MODEL|VARSITY_JUDGE_REASONING_EFFORT|VARSITY_JUDGE_SPEND_THRESHOLD_USD|VARSITY_JUDGE_WINDOW_TOKENS|VARSITY_JUDGE_EVERY)'",
+        r"name: '(VARSITY_(?:PLANNER|BUILDER|REVIEWER|AUDITOR)_(?:MODEL|REASONING_EFFORT))'",
         declared_env,
     ) == [
         "VARSITY_PLANNER_MODEL",
@@ -212,41 +211,8 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         "VARSITY_BUILDER_REASONING_EFFORT",
         "VARSITY_REVIEWER_REASONING_EFFORT",
         "VARSITY_AUDITOR_REASONING_EFFORT",
-        "VARSITY_JUDGE",
-        "VARSITY_JUDGE_MODEL",
-        "VARSITY_JUDGE_REASONING_EFFORT",
-        "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
-        "VARSITY_JUDGE_WINDOW_TOKENS",
-        "VARSITY_JUDGE_EVERY",
     ]
-    assert re.search(
-        r"name: 'VARSITY_JUDGE_MODEL',?\s+value: judgeDeployment", declared_env
-    ) is not None
-    assert re.search(
-        r"name: 'VARSITY_JUDGE_REASONING_EFFORT',?\s+value: judgeReasoningEffort",
-        declared_env,
-    ) is not None
-    for env_name, param_name in (
-        ("VARSITY_JUDGE_SPEND_THRESHOLD_USD", "judgeSpendThresholdUsd"),
-        ("VARSITY_JUDGE_WINDOW_TOKENS", "judgeWindowTokens"),
-        ("VARSITY_JUDGE_EVERY", "judgeEvery"),
-    ):
-        assert re.search(
-            rf"name: '{env_name}',?\s+value: {param_name}", declared_env
-        ) is not None
-    judge_setting = re.search(
-        r"^var judgeDeployment = judgeModel != '' \? judgeModel : '([^']+)'$",
-        bicep,
-        re.MULTILINE,
-    )
-    assert judge_setting is not None
-    judge_effort_setting = re.search(
-        r"^param judgeReasoningEffort string = '([^']+)'$", bicep, re.MULTILINE
-    )
-    assert judge_effort_setting is not None
     literals = dict(re.findall(r"name: '([^']+)',?\s+value: '([^']*)'", declared_env))
-    judge_switch = re.search(r"^param judge string = '([^']+)'$", bicep, re.MULTILINE)
-    assert judge_switch is not None
     role_setting = re.search(
         r"^var roleDeployment = roleModel != '' \? roleModel : '([^']+)'$",
         bicep,
@@ -265,19 +231,6 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
                  "VARSITY_REVIEWER_REASONING_EFFORT",
                  "VARSITY_AUDITOR_REASONING_EFFORT"):
         literals[name] = role_effort_setting[1]
-    literals["VARSITY_JUDGE"] = judge_switch[1]
-    literals["VARSITY_JUDGE_MODEL"] = judge_setting[1]
-    literals["VARSITY_JUDGE_REASONING_EFFORT"] = judge_effort_setting[1]
-    for env_name, param_name in (
-        ("VARSITY_JUDGE_SPEND_THRESHOLD_USD", "judgeSpendThresholdUsd"),
-        ("VARSITY_JUDGE_WINDOW_TOKENS", "judgeWindowTokens"),
-        ("VARSITY_JUDGE_EVERY", "judgeEvery"),
-    ):
-        setting = re.search(
-            rf"^param {param_name} string = '([^']+)'$", bicep, re.MULTILINE
-        )
-        assert setting is not None
-        literals[env_name] = setting[1]
     config = AgentConfig.from_env({"FOUNDRY_ENDPOINT": "https://example.invalid", **literals})
     expected = {
         Role.PLANNER: "gpt-6-luna",
@@ -285,13 +238,7 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
         Role.REVIEWER: "gpt-6-luna",
         Role.AUDITOR: "gpt-6-luna",
     }
-    # Effort defaults: max pipeline roles, medium trajectory judge.
-    assert config.judge_enabled is False
-    assert config.judge.deployment == "gpt-6.3-astra"
-    assert config.judge.reasoning_effort == "medium"
-    assert config.judge_spend_threshold_usd == Decimal("0.20")
-    assert config.judge_window_tokens == 20_000
-    assert config.judge_every == 1
+    # Effort defaults: max pipeline roles.
     expected_effort = {
         Role.PLANNER: "max",
         Role.BUILDER: "max",
@@ -305,8 +252,8 @@ def test_deployed_task_wires_role_model_param_to_all_roles(
 
 
 def test_model_defaults_have_one_home() -> None:
-    # Issue #241: ROLE_DEFAULT_MODEL / JUDGE_DEFAULT_DEPLOYMENT
-    # in varsity/agents.py are the one home. Every other layer
+    # Issue #241: ROLE_DEFAULT_MODEL in varsity/agents.py is
+    # the one home. Every other layer
     # derives, falls through empty, or -- bicep's structural
     # var fallback, the one copy a template applied without
     # deploy.sh still needs -- is pinned here so drift fails.
@@ -317,37 +264,28 @@ def test_model_defaults_have_one_home() -> None:
         bicep,
         re.MULTILINE,
     )
-    judge_fallback = re.search(
-        r"^var judgeDeployment = judgeModel != '' \? judgeModel : '([^']+)'$",
-        bicep,
-        re.MULTILINE,
-    )
-    assert role_fallback is not None and judge_fallback is not None
+    assert role_fallback is not None
     assert role_fallback[1] == ROLE_DEFAULT_MODEL
-    assert judge_fallback[1] == JUDGE_DEFAULT_DEPLOYMENT
     # Params carry no default of their own: empty falls through.
     assert "param roleModel string = ''" in bicep
-    assert "param judgeModel string = ''" in bicep
     param = (root / "infra" / "main.bicepparam").read_text()
     assert "readEnvironmentVariable('VARSITY_ROLE_MODEL', '')" in param
-    assert "readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')" in param
     # deploy.sh derives unset selections from agents.py and its
     # quota check uses the resolved selection; no re-typed name.
     deploy = (root / "infra" / "deploy.sh").read_text()
     assert "from varsity.agents import" in deploy
     assert "ROLE_DEFAULT_MODEL" in deploy
-    assert "JUDGE_DEFAULT_DEPLOYMENT" in deploy
     # .env.example shows the override, unset = the default.
     example = (root / ".env.example").read_text()
     assert "# VARSITY_ROLE_MODEL=" in example.splitlines()
-    assert "# VARSITY_JUDGE_MODEL=" in example.splitlines()
     # No layer outside the home and the pinned bicep fallback
     # re-types either default name.
     for text in (deploy, param, example):
         assert ROLE_DEFAULT_MODEL not in text
-        assert JUDGE_DEFAULT_DEPLOYMENT not in text
     assert bicep.count(ROLE_DEFAULT_MODEL) == 1
-    assert bicep.count(JUDGE_DEFAULT_DEPLOYMENT) == 1
+    # Issue #280: no VARSITY_JUDGE* setting survives anywhere.
+    for text in (deploy, param, example, bicep):
+        assert "VARSITY_JUDGE" not in text
 
 
 def test_container_sizing_and_scale_are_params() -> None:

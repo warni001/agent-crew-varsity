@@ -17,8 +17,6 @@ from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from varsity.agents import (
-    JUDGE_DEFAULT_DEPLOYMENT,
-    JUDGE_DEFAULT_EFFORT,
     ROLE_DEFAULT_EFFORT,
     ROLE_DEFAULT_DEPLOYMENT,
     NO_USAGE_LIMITS,
@@ -74,7 +72,6 @@ def test_no_role_output_cap() -> None:
         agents.planner,
         agents.builder,
         agents.reviewer,
-        agents.fault_router,
         agents.auditor,
     ):
         settings = agent.model_settings
@@ -100,8 +97,9 @@ def test_default_efforts() -> None:
     assert config.auditor.deployment == "gpt-6-luna"
     assert direct.planner.deployment == "gpt-6-luna"
     assert direct.planner.reasoning_effort == "max"
-    assert direct.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.3-astra"
-    assert direct.judge.reasoning_effort == JUDGE_DEFAULT_EFFORT == "medium"
+    # Issue #280: the judge is gone -- no judge config surface.
+    assert not hasattr(direct, "judge")
+    assert not hasattr(direct, "judge_enabled")
 
     planner_override = AgentConfig.from_env(
         {
@@ -126,85 +124,6 @@ def test_default_efforts() -> None:
     )
     assert auditor_override.auditor.deployment == "gpt-6.3-astra"
     assert auditor_override.auditor.reasoning_effort == "high"
-
-
-def test_judge_deployment_is_independent_of_reviewer() -> None:
-    env = {
-        "FOUNDRY_ENDPOINT": "https://x.openai.azure.com",
-        "VARSITY_REVIEWER_MODEL": "gpt-6-luna",
-    }
-    default = AgentConfig.from_env(env, price_table())
-    assert default.judge_enabled is False
-    assert AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"}).judge_enabled is True
-    with pytest.raises(ValueError, match="VARSITY_JUDGE must be on or off"):
-        AgentConfig.from_env({**env, "VARSITY_JUDGE": "yes"})
-    assert default.judge.deployment == JUDGE_DEFAULT_DEPLOYMENT == "gpt-6.3-astra"
-    assert default.judge.reasoning_effort == JUDGE_DEFAULT_EFFORT == "medium"
-
-    override = AgentConfig.from_env(
-        {
-            **env,
-            "VARSITY_JUDGE_MODEL": "gpt-6.2-sol",
-            "VARSITY_JUDGE_REASONING_EFFORT": "HIGH",
-        }
-    )
-    assert override.judge.deployment == "gpt-6.2-sol"
-    assert override.judge.reasoning_effort == "high"
-    assert override.reviewer.deployment == default.reviewer.deployment == "gpt-6-luna"
-
-    reviewer_override = AgentConfig.from_env(
-        {**env, "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"}
-    )
-    assert reviewer_override.judge.deployment == default.judge.deployment
-    assert reviewer_override.judge.reasoning_effort == default.judge.reasoning_effort
-    assert reviewer_override.reviewer.deployment == "gpt-6.2-sol"
-    assert reviewer_override.builder.deployment == "gpt-6-luna"
-    assert reviewer_override.planner.deployment == "gpt-6-luna"
-    assert reviewer_override.auditor.deployment == "gpt-6-luna"
-    with pytest.raises(ValueError, match="VARSITY_JUDGE_MODEL must not be blank"):
-        AgentConfig.from_env({**env, "VARSITY_JUDGE_MODEL": " "})
-    with pytest.raises(ValueError, match="VARSITY_JUDGE_REASONING_EFFORT"):
-        AgentConfig.from_env({**env, "VARSITY_JUDGE_REASONING_EFFORT": " "})
-
-    gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
-    # Judge off by default (D3): no capability until opted in.
-    off_agents = build_role_agents(gate, default)
-    assert not any(
-        type(capability).__name__ == "_ChargedTrajectoryJudge"
-        for capability in off_agents.builder.root_capability.capabilities
-    )
-    default = AgentConfig.from_env({**env, "VARSITY_JUDGE": "on"}, price_table())
-    override = AgentConfig.from_env(
-        {**env, "VARSITY_JUDGE": "on",
-         "VARSITY_JUDGE_MODEL": "gpt-6.2-sol",
-         "VARSITY_JUDGE_REASONING_EFFORT": "HIGH"},
-        price_table(),
-    )
-    reviewer_override = AgentConfig.from_env(
-        {**env, "VARSITY_JUDGE": "on", "VARSITY_REVIEWER_MODEL": "gpt-6.2-sol"},
-        price_table(),
-    )
-    for config, deployment, effort, reviewer_deployment in (
-        (default, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6-luna"),
-        (override, "gpt-6.2-sol", "high", "gpt-6-luna"),
-        (reviewer_override, JUDGE_DEFAULT_DEPLOYMENT, "medium", "gpt-6.2-sol"),
-    ):
-        agents = build_role_agents(gate, config)
-        root: Any = agents.builder.root_capability
-        judge = next(
-            capability
-            for capability in root.capabilities
-            if type(capability).__name__ == "_ChargedTrajectoryJudge"
-        )
-        judge_model = judge._judge.model
-        reviewer_model = agents.reviewer.model
-        assert judge.deployment == deployment
-        judge_settings: Any = judge._judge.model_settings
-        assert judge_settings["openai_reasoning_effort"] == effort
-        assert isinstance(judge_model, OpenAIResponsesModel)
-        assert judge_model.model_name == deployment
-        assert isinstance(reviewer_model, OpenAIResponsesModel)
-        assert reviewer_model.model_name == reviewer_deployment
 
 
 def test_read_file_key_includes_range() -> None:
@@ -300,7 +219,7 @@ def test_harness_defaults_match_pre_config_literals() -> None:
     assert "Work fully autonomously" in _capability(
         agent, "_CoderGuidance"
     ).guidance
-    retry = _capability(agent, "RetryOnModelErrors")
+    retry = _capability(agent, "_LoggingConnectionRetry")
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
         3, 0.1, 0.1,
     )
@@ -346,7 +265,7 @@ def test_harness_overrides_reach_capabilities() -> None:
         for c in agent.root_capability.capabilities
     )
     assert "Propose a plan" in _capability(agent, "_CoderGuidance").guidance
-    retry = _capability(agent, "RetryOnModelErrors")
+    retry = _capability(agent, "_LoggingConnectionRetry")
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
         5, 0.25, 2.0,
     )
@@ -365,11 +284,11 @@ def test_harness_overrides_reach_capabilities() -> None:
     )
     for role_agent in (
         agents.planner, agents.builder, agents.reviewer,
-        agents.fault_router, agents.auditor,
+        agents.auditor,
     ):
         assert role_agent._max_tool_retries == 2
         assert role_agent._max_output_retries == 3
-        assert _capability(role_agent, "RetryOnModelErrors").max_attempts == 5
+        assert _capability(role_agent, "_LoggingConnectionRetry").max_attempts == 5
 
 
 def test_harness_invalid_values_fail_loud() -> None:

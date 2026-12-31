@@ -222,14 +222,14 @@ def test_bicep_sets_stop_explicitly_cutoff_is_deploy_config() -> None:
     assert "readEnvironmentVariable('VARSITY_CUTOFF_AT', '')" in bicepparam
 
 
-async def test_no_deprecation_warning_and_warn_at_still_logs(
+async def test_no_deprecation_warning_on_request(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # on_spend is deprecated; warn_at logging now reads statuses
-    # back after accrual in wrap_model_request. Building the
-    # capability and running a request through it must emit no
-    # deprecation warning, and crossing warn_at (0.7 of the $2
-    # task cap = $1.40; the call costs $1.50) must still log.
+    # on_spend is deprecated. Building the capability and running
+    # a request through it must emit no deprecation warning.
+    # Issue #282 deleted the per-request status read that used to
+    # log warn_at crossings after every request; budget status is
+    # read on demand (operator/status paths), not per request.
     gate = SpendGate(
         InMemorySpendStore(),
         price_table(),
@@ -254,14 +254,11 @@ async def test_no_deprecation_warning_and_warn_at_still_logs(
             deps_type=AdmissionDeps,
             capabilities=[gate.capability()],
         )
-        with caplog.at_level(logging.WARNING, logger="varsity.gate"):
-            await agent.run(
-                "x",
-                deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER),
-            )
-    assert "spend budget warning name=task" in caplog.text
-    assert "spent_usd=1.5" in caplog.text
-    assert "limit_usd=2" in caplog.text
+        await agent.run(
+            "x",
+            deps=AdmissionDeps(admission_id="issue-1", role=Role.BUILDER),
+        )
+    assert "spend budget warning" not in caplog.text
 
 
 def test_estimate_bounds_at_defaults_pin_todays_sizes_per_role() -> None:

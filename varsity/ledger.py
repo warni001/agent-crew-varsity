@@ -42,7 +42,6 @@ _LOG = logging.getLogger(__name__)
 
 def _int64_billionths(usd: Decimal) -> EntityProperty:
     return EntityProperty(int((usd * Decimal(10) ** 9).to_integral_value()), EdmType.INT64)
-_ROW_KEY_MAX = 10**20
 
 
 class SpendEvent(BaseModel):
@@ -200,9 +199,9 @@ class AzureTableSpendLedger:
     """Append-only spend events in Azure Table storage. Not live-tested.
 
     Same table as the spend counters, own partition. RowKey is
-    reverse-time + uuid so a partition scan reads newest first
-    (old crew ledger pattern). Payload is the event JSON; one
-    entity, events are small.
+    ascending time + uuid (issue #282: the reverse-time ordering
+    was vestigial -- events() re-sorts by event timestamp).
+    Payload is the event JSON; one entity, events are small.
     """
 
     def __init__(self, client: LedgerTableClientLike) -> None:
@@ -218,7 +217,7 @@ class AzureTableSpendLedger:
     async def append(self, event: SpendEvent) -> None:
         # Single producer per process; monotonic even across clock steps.
         self._last_key_time = max(time.time_ns(), self._last_key_time + 1)
-        row_key = f"{_ROW_KEY_MAX - self._last_key_time:020}-{uuid.uuid4().hex}"
+        row_key = f"{self._last_key_time:020}-{uuid.uuid4().hex}"
         await self._client.create_entity(
             {
                 "PartitionKey": PARTITION_KEY,

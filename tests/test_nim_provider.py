@@ -114,11 +114,10 @@ def test_config_default_preserves_foundry() -> None:
         {"FOUNDRY_ENDPOINT": "https://example.openai.azure.com"}
     )
     assert config.planner.provider == "foundry"
-    assert config.judge.provider == "foundry"
     assert config.nim_base_url == "https://integrate.api.nvidia.com/v1"
 
 
-def test_config_nim_selection_per_role_and_judge() -> None:
+def test_config_nim_selection_per_role() -> None:
     config = AgentConfig.from_env(
         {
             # NIM-only: no FOUNDRY_ENDPOINT required.
@@ -129,15 +128,12 @@ def test_config_nim_selection_per_role_and_judge() -> None:
             "VARSITY_AUDITOR_MODEL": _NIM_MODEL,
             "VARSITY_AUDITOR_PROVIDER": "foundry",
             "FOUNDRY_ENDPOINT": "https://example.openai.azure.com",
-            "VARSITY_JUDGE_PROVIDER": "nvidia-nim",
-            "VARSITY_JUDGE_MODEL": _NIM_MODEL,
             "VARSITY_NVIDIA_NIM_API_KEY": _FAKE_KEY,
             "VARSITY_NIM_BASE_URL": "https://nim.example.invalid/v1/",
         }
     )
     assert config.planner.provider == "nvidia-nim"
     assert config.auditor.provider == "foundry"
-    assert config.judge.provider == "nvidia-nim"
     assert config.nim_base_url == "https://nim.example.invalid/v1"
     assert _FAKE_KEY not in repr(config)
 
@@ -316,8 +312,6 @@ def _nim_env() -> dict[str, str]:
     return {
         "VARSITY_ROLE_MODEL": _NIM_MODEL,
         "VARSITY_ROLE_PROVIDER": "nvidia-nim",
-        "VARSITY_JUDGE_MODEL": _NIM_MODEL,
-        "VARSITY_JUDGE_PROVIDER": "nvidia-nim",
     }
 
 
@@ -342,8 +336,8 @@ def test_resolve_nim_discovers_zero_entry_no_deployment() -> None:
 def test_resolve_nim_capacity_vars_are_inert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Issue #263: the owner's .env keeps VARSITY_ROLE_CAPACITY /
-    # VARSITY_JUDGE_CAPACITY set so switching back to Foundry
+    # Issue #263: the owner's .env keeps VARSITY_ROLE_CAPACITY
+    # set so switching back to Foundry
     # needs no config change (capacity is an owner number, no
     # default on Foundry). The Dec 30, 2026 NIM deploy relied on
     # those values being inert for NIM selections. The values here
@@ -352,7 +346,6 @@ def test_resolve_nim_capacity_vars_are_inert(
     # CatalogError and fail this test, never quietly succeed.
     env = _nim_env()
     env["VARSITY_ROLE_CAPACITY"] = "inert-owner-number"
-    env["VARSITY_JUDGE_CAPACITY"] = "also-inert"
     store = InMemoryRegistryStore()
     # Capacity-claim seam: discover_entry is the only
     # capacity-dependent call in resolve_deployments and is
@@ -421,16 +414,14 @@ def test_resolve_provider_mismatch_and_dual_selection_fail() -> None:
     store.create(nim_table())
     env = _nim_env()
     env["VARSITY_ROLE_PROVIDER"] = "foundry"
-    env["VARSITY_JUDGE_PROVIDER"] = "foundry"
+    env["VARSITY_AUDITOR_PROVIDER"] = "foundry"
     env["VARSITY_ROLE_CAPACITY"] = "20"
-    env["VARSITY_JUDGE_CAPACITY"] = "10"
     with pytest.raises(CatalogError, match="silent provider switch"):
         resolve_deployments(
             store, env, location="testloc", nim_model_ids={_NIM_MODEL}
         )
     dual = _nim_env()
-    dual["VARSITY_JUDGE_PROVIDER"] = "foundry"
-    dual["VARSITY_JUDGE_CAPACITY"] = "10"
+    dual["VARSITY_AUDITOR_PROVIDER"] = "foundry"
     with pytest.raises(CatalogError, match="selected under both"):
         resolve_deployments(
             InMemoryRegistryStore(), dual, location="testloc",
@@ -521,12 +512,9 @@ def _mock_nim_model(
 
 
 def _nim_agents(
-    handler: Any, *, judge: bool = False, builder_nim: bool = False
+    handler: Any, *, builder_nim: bool = False
 ) -> tuple[Any, SpendGate]:
-    config = nim_config(judge=RoleModelConfig(
-        deployment=_NIM_MODEL, provider="nvidia-nim",
-        reasoning_effort="medium",
-    ), judge_enabled=judge)
+    config = nim_config()
     gate = SpendGate(
         InMemorySpendStore(), config.registry, task_cap_usd=Decimal("3")
     )
@@ -623,14 +611,14 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert events[0].cache_read_tokens == 5
 
 
-async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
-    # The other tool-free structured shapes through the same
-    # output_for path: fault-router single type, auditor union
-    # (wrapped in the generated result envelope). Builder is
-    # the exception, pinned separately below.
+async def test_nim_auditor_strict_json_schema() -> None:
+    # The tool-free structured shape through the output_for
+    # path: auditor union (wrapped in the generated result
+    # envelope). Builder is the exception, pinned separately
+    # below. (Issue #282 deleted the fault router, the other
+    # single-type structured agent.)
     seen: list[dict[str, Any]] = []
     payloads = {
-        "FaultRoute": {"fault_target": "build", "quote": "must fix"},
         "final_result": {
             "result": {"kind": "None", "data": {"response": None}}
         },
@@ -659,19 +647,14 @@ async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
 
     agents, _gate = _nim_agents(handler)
     with override_allow_model_requests(True):
-        route = await agents.fault_router.run(
-            "route it",
-            deps=AdmissionDeps(admission_id="issue-261", role=Role.REVIEWER),
-        )
         prescription = await agents.auditor.run(
             "audit it",
             deps=AdmissionDeps(admission_id="issue-261", role=Role.AUDITOR),
         )
-    assert route.output.fault_target.value == "build"
     assert prescription.output is None
     assert [
         body["response_format"]["json_schema"]["name"] for body in seen
-    ] == ["FaultRoute", "final_result"]
+    ] == ["final_result"]
     for body in seen:
         assert body["response_format"]["type"] == "json_schema"
         assert body["response_format"]["json_schema"]["strict"] is True
@@ -753,19 +736,6 @@ async def test_nim_builder_tool_output_no_response_format(
     assert "read_file" in tool_names
 
 
-def test_nim_judge_settings_omit_effort() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no live call in construction test")
-
-    agents, _gate = _nim_agents(handler, judge=True)
-    judge = next(
-        c for c in agents.builder.root_capability.capabilities
-        if type(c).__name__ == "_ChargedTrajectoryJudge"
-    )
-    assert isinstance(judge._judge.model, OpenAIChatModel)
-    assert "openai_reasoning_effort" not in judge._judge.model_settings
-
-
 async def test_nim_429_clears_unresolved_503_leaves_it() -> None:
     for status, cleared in ((429, True), (503, False)):
         def handler(
@@ -797,7 +767,7 @@ def test_deploy_wiring_nim_secret_task_workloads_only() -> None:
     for name in (
         "VARSITY_PLANNER_PROVIDER", "VARSITY_BUILDER_PROVIDER",
         "VARSITY_REVIEWER_PROVIDER", "VARSITY_AUDITOR_PROVIDER",
-        "VARSITY_JUDGE_PROVIDER", "VARSITY_NIM_BASE_URL",
+        "VARSITY_NIM_BASE_URL",
     ):
         assert f"name: '{name}'" in bicep, name
     assert bicep.count("VARSITY_NVIDIA_NIM_API_KEY") == 3
@@ -819,7 +789,7 @@ def test_deploy_wiring_nim_secret_task_workloads_only() -> None:
     param = (_ROOT / "infra" / "main.bicepparam").read_text()
     for var in (
         "VARSITY_ROLE_PROVIDER", "VARSITY_PLANNER_PROVIDER",
-        "VARSITY_JUDGE_PROVIDER", "VARSITY_NIM_BASE_URL",
+        "VARSITY_NIM_BASE_URL",
     ):
         assert f"readEnvironmentVariable('{var}'" in param, var
     assert "VARSITY_NVIDIA_NIM_API_KEY" not in param
@@ -827,7 +797,7 @@ def test_deploy_wiring_nim_secret_task_workloads_only() -> None:
     deploy = (_ROOT / "infra" / "deploy.sh").read_text()
     for var in (
         "VARSITY_ROLE_PROVIDER", "VARSITY_PLANNER_PROVIDER",
-        "VARSITY_JUDGE_PROVIDER", "VARSITY_NIM_BASE_URL",
+        "VARSITY_NIM_BASE_URL",
     ):
         assert deploy.count(var) >= 2, var  # allowlist + unset-empty
     # The key is read from Key Vault for discovery and unset

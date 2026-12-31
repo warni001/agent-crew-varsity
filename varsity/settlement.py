@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -251,10 +251,14 @@ class SettlementService:
         github: SettlementGitHub,
         *,
         now: Callable[[], datetime] | None = None,
+        auto_reconcile_unresolved: (
+            Callable[[], Awaitable[None]] | None
+        ) = None,
     ) -> None:
         self._journal = journal
         self._github = github
         self._now = now or (lambda: datetime.now(UTC))
+        self._auto_reconcile_unresolved = auto_reconcile_unresolved
 
     async def record_and_settle(
         self,
@@ -310,6 +314,22 @@ class SettlementService:
         # settled: mark_settled is idempotent and repairs an
         # admission a crash left behind the outcome row.
         await self._journal.mark_settled(record)
+        if self._auto_reconcile_unresolved is not None:
+            # Issue #285: a settled admission may leave a dead
+            # spend-unresolved flag behind (its own, or an older
+            # dead admission's). Reconcile best-effort: a failure
+            # here never unsettles this record -- the flag stays
+            # standing and the operator path remains available.
+            try:
+                await self._auto_reconcile_unresolved()
+            except Exception as exc:
+                _LOG.warning(
+                    "unresolved auto-reconcile failed after settling "
+                    "%s: %s: %s",
+                    record.admission_id,
+                    type(exc).__name__,
+                    exc,
+                )
         return SettlementResult(
             admission_id=record.admission_id,
             settled=True,

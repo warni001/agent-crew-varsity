@@ -32,7 +32,7 @@ def item(meter: str, price: str) -> CatalogItem:
 
 
 def registry() -> InMemoryRegistryStore:
-    """Minimal storage registry: one known role model, one known judge."""
+    """Minimal storage registry: one known role model, one known second model."""
     entry = {
         "format": "KnownFmt",
         "model": "known-a",
@@ -78,8 +78,7 @@ def env(role: str, capacity: str = "20") -> dict[str, str]:
     return {
         "VARSITY_ROLE_MODEL": role,
         "VARSITY_ROLE_CAPACITY": capacity,
-        "VARSITY_JUDGE_MODEL": "known-judge",
-        "VARSITY_JUDGE_CAPACITY": "10",
+        "VARSITY_AUDITOR_MODEL": "known-judge",
     }
 
 

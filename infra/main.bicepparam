@@ -13,14 +13,20 @@ param baseName = readEnvironmentVariable('BASE_NAME', 'varsity')
 // the template cannot disagree.
 param location = readEnvironmentVariable('VARSITY_LOCATION', 'westus3')
 
-// OWNER NUMBER: images. Public placeholder until Phase 2 ships
-// the real public GHCR image; a re-run with these unset restores
-// the placeholder, so export VARSITY_IMAGE once a real image
-// exists. VARSITY_SANDBOX_IMAGE must be digest-pinned
-// (<image>@sha256:<64 hex>, from the images workflow summary);
-// deploy.sh refuses the tag form.
-param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
-param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
+// OWNER NUMBER: images. Both must be digest-pinned
+// (<image>@sha256:<64 hex>, from the images workflow summary).
+// The reads carry empty-string defaults so this file compiles
+// without the env vars set; deploy.sh resolves and exports the
+// real digests before compiling and refuses the tag form. An
+// empty image cannot deploy, so compiling without deploy.sh's
+// exports is a compile check only, never a deployable artifact.
+param containerImage = readEnvironmentVariable('VARSITY_IMAGE', '')
+param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', '')
+// Rust sandbox image: deploy.sh passes it as a --parameters
+// override when the Rust sandbox is selected (the only case the
+// value is used); the empty fallback exists only so this file
+// compiles when Rust is not selected.
+param rustSandboxImage = readEnvironmentVariable('RUST_SANDBOX_IMAGE', '')
 
 // OWNER NUMBERS: container sizing and scale (issue #246).
 // Defaults preserve the live sizes exactly (runtime 0.5/1Gi,
@@ -53,10 +59,9 @@ param plannerModel = readEnvironmentVariable('VARSITY_PLANNER_MODEL', '')
 param builderModel = readEnvironmentVariable('VARSITY_BUILDER_MODEL', '')
 param reviewerModel = readEnvironmentVariable('VARSITY_REVIEWER_MODEL', '')
 param auditorModel = readEnvironmentVariable('VARSITY_AUDITOR_MODEL', '')
-param judgeModel = readEnvironmentVariable('VARSITY_JUDGE_MODEL', '')
 
 // Provider selection (issue #261): foundry default preserves
-// current behavior; nvidia-nim per role/judge runs that model
+// current behavior; nvidia-nim per role runs that model
 // ID over NIM chat with no Foundry deployment for it. The NIM
 // key itself never goes through this file: bicep wires the Key
 // Vault secret nvidia-nim-api-key by reference to task
@@ -66,11 +71,10 @@ param plannerProvider = readEnvironmentVariable('VARSITY_PLANNER_PROVIDER', '')
 param builderProvider = readEnvironmentVariable('VARSITY_BUILDER_PROVIDER', '')
 param reviewerProvider = readEnvironmentVariable('VARSITY_REVIEWER_PROVIDER', '')
 param auditorProvider = readEnvironmentVariable('VARSITY_AUDITOR_PROVIDER', '')
-param judgeProvider = readEnvironmentVariable('VARSITY_JUDGE_PROVIDER', 'foundry')
 param nimBaseUrl = readEnvironmentVariable('VARSITY_NIM_BASE_URL', 'https://integrate.api.nvidia.com/v1')
 
 // Desired reasoning effort is deploy config (issue #221):
-// role default max, judge default medium, per-role overrides
+// role default max, per-role overrides
 // empty = role value. Runtime clamps desired to each
 // deployment's discovered supported efforts.
 param roleReasoningEffort = readEnvironmentVariable('VARSITY_ROLE_REASONING_EFFORT', 'max')
@@ -78,13 +82,6 @@ param plannerReasoningEffort = readEnvironmentVariable('VARSITY_PLANNER_REASONIN
 param builderReasoningEffort = readEnvironmentVariable('VARSITY_BUILDER_REASONING_EFFORT', '')
 param reviewerReasoningEffort = readEnvironmentVariable('VARSITY_REVIEWER_REASONING_EFFORT', '')
 param auditorReasoningEffort = readEnvironmentVariable('VARSITY_AUDITOR_REASONING_EFFORT', '')
-param judge = readEnvironmentVariable('VARSITY_JUDGE', 'off')
-param judgeReasoningEffort = readEnvironmentVariable('VARSITY_JUDGE_REASONING_EFFORT', 'medium')
-// Judge trigger tuning (issue #240); defaults preserve today
-// (0.20 / 20000 / 1). Runtime validates positive, fails loud.
-param judgeSpendThresholdUsd = readEnvironmentVariable('VARSITY_JUDGE_SPEND_THRESHOLD_USD', '0.20')
-param judgeWindowTokens = readEnvironmentVariable('VARSITY_JUDGE_WINDOW_TOKENS', '20000')
-param judgeEvery = readEnvironmentVariable('VARSITY_JUDGE_EVERY', '1')
 
 // Harness tuning (issue #244): defaults preserve the live
 // builder/role values exactly; override in .env to tune.

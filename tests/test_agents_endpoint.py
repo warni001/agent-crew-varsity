@@ -85,8 +85,6 @@ def test_role_agents_request_reasoning_summaries() -> None:
             "VARSITY_BUILDER_REASONING_EFFORT": "high",
             "VARSITY_REVIEWER_REASONING_EFFORT": "medium",
             "VARSITY_AUDITOR_REASONING_EFFORT": "max",
-            "VARSITY_JUDGE": "on",
-            "VARSITY_JUDGE_REASONING_EFFORT": "minimal",
         }
     )
     gate = SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3"))
@@ -100,7 +98,6 @@ def test_role_agents_request_reasoning_summaries() -> None:
         (agents.planner, Role.PLANNER),
         (agents.builder, Role.BUILDER),
         (agents.reviewer, Role.REVIEWER),
-        (agents.fault_router, Role.REVIEWER),
         (agents.auditor, Role.AUDITOR),
     ):
         settings: Any = agent.model_settings
@@ -111,17 +108,11 @@ def test_role_agents_request_reasoning_summaries() -> None:
             == config.for_role(role).reasoning_effort
         )
 
+    # Issue #280: no trajectory-judge capability on the builder.
     builder_root: Any = agents.builder.root_capability
-    judge = next(
-        capability
+    assert not any(
+        type(capability).__name__ == "_ChargedTrajectoryJudge"
         for capability in builder_root.capabilities
-        if type(capability).__name__ == "_ChargedTrajectoryJudge"
-    )
-    judge_settings: Any = judge._judge.model_settings
-    assert judge_settings["thinking_summary"] is True
-    assert (
-        judge_settings["openai_reasoning_effort"]
-        == config.judge.reasoning_effort
     )
 
 

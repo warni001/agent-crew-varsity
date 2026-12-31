@@ -39,8 +39,9 @@ from typing import Protocol
 
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
-from varsity.agents import NO_USAGE_LIMITS, RoleAgents
+from varsity.agents import NO_USAGE_LIMITS, RoleAgents, run_role_streamed
 from varsity.canary_issue import format_marker, is_canonical_issue
+from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
@@ -877,6 +878,11 @@ class _State:
     # (issue #274 part 2): pushes to its branch are gated. A PR
     # this run creates is not adopted and needs no gate.
     pr_adopted: bool = False
+    # Issue #284: the adopted PR's stored plan was made against a
+    # different issue body than the current one; resume must
+    # discard the stale plan and re-plan instead of verifying
+    # against the old scope.
+    plan_stale: bool = False
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
@@ -970,6 +976,8 @@ class Pipeline:
             )
             state.pr = open_prs[0] if open_prs else None
             state.pr_adopted = state.pr is not None
+            if state.pr is not None:
+                state.plan_stale = await self._plan_is_stale(state)
             self._stage(state, "admission", "checks passed")
             self._stage(state, "workspace", "start")
             workspace = await self.workspace_factory(admission)
@@ -1004,11 +1012,55 @@ class Pipeline:
             if workspace is not None:
                 await workspace.close()
 
+    async def _plan_is_stale(self, state: _State) -> bool:
+        """Issue #284: True when the adopted PR's plan was posted
+        against a different issue body than the current one.
+
+        The plan comment carries the digest of the issue title +
+        body it was planned from (see _post_plan). No stored hash
+        (plans posted before this feature) resumes exactly as
+        before: there is nothing to compare, so nothing is
+        discarded on suspicion.
+        """
+        assert state.issue is not None
+        comments = await self.github.list_issue_comments(
+            state.admission.repo, state.issue.number
+        )
+        stored: str | None = None
+        for comment in comments:
+            # Only the crew's own plan comments count (issue #289):
+            # anyone else quoting a hash line can neither suppress
+            # a needed replan nor trigger an unnecessary one.
+            if comment.user is None or comment.user.login != _AUTHOR_NAME:
+                continue
+            if not comment.body.startswith("## Crew plan"):
+                continue
+            for match in re.finditer(
+                r"Plan body hash: ([0-9a-f]{64})", comment.body
+            ):
+                stored = match.group(1)
+        if stored is None:
+            return False
+        current = generation_digest(state.issue.title, state.issue.body)
+        if stored != current:
+            _LOG.info(
+                "plan stale admission=%s stored_hash=%s current_hash=%s; "
+                "discarding adopted plan and re-planning",
+                state.admission.admission_id,
+                stored,
+                current,
+            )
+            return True
+        return False
+
     async def _run_cycles(
         self, state: _State, workspace: GitWorkspace
     ) -> TaskOutcome:
         admission = state.admission
-        verify_only = state.pr is not None
+        # A stale plan (issue body changed since it was posted)
+        # is discarded: the run plans and builds from the current
+        # body instead of verify-only against the old scope.
+        verify_only = state.pr is not None and not state.plan_stale
         build_needed = not verify_only
         plan_needed = not verify_only
         findings: list[str] = []
@@ -1204,8 +1256,10 @@ class Pipeline:
             prompt += "\n\n" + formatted
         if findings:
             prompt += "\n\nRepair findings to address:\n" + "\n".join(findings)
-        result = await self.agents.planner.run(
+        result = await run_role_streamed(
+            self.agents.planner,
             prompt,
+            role=Role.PLANNER,
             deps=AdmissionDeps(
                 admission_id=state.admission.admission_id, role=Role.PLANNER
             ),
@@ -1241,8 +1295,10 @@ class Pipeline:
             if findings:
                 prompt += "\n\nRepair findings:\n" + "\n".join(findings)
             try:
-                result = await self.agents.builder.run(
+                result = await run_role_streamed(
+                    self.agents.builder,
                     prompt,
+                    role=Role.BUILDER,
                     deps=AdmissionDeps(
                         admission_id=state.admission.admission_id,
                         role=Role.BUILDER,
@@ -1328,7 +1384,9 @@ class Pipeline:
         await self.github.create_issue_comment(
             state.admission.repo,
             state.issue.number,
-            f"## Crew plan — cycle {cycle}\n\n{plan_text}\n",
+            f"## Crew plan — cycle {cycle}\n\n{plan_text}\n\n"
+            f"Plan body hash: "
+            f"{generation_digest(state.issue.title, state.issue.body)}\n",
         )
 
     async def _post_verdict(
@@ -1547,8 +1605,10 @@ class Pipeline:
             + f"\n\nDiff:\n{diff}\n\n"
             "Review the diff as instructed; end with the Verdict line."
         )
-        result = await self.agents.reviewer.run(
+        result = await run_role_streamed(
+            self.agents.reviewer,
             prompt,
+            role=Role.REVIEWER,
             deps=AdmissionDeps(
                 admission_id=state.admission.admission_id, role=Role.REVIEWER
             ),
@@ -1559,35 +1619,14 @@ class Pipeline:
         approved = parse_verdict_prose(prose)
         if approved:
             return Verdict(approved=True, findings=[prose])
-        fault_target = FaultTarget.BUILD
-        route_note: str | None = None
-        try:
-            route = await self.agents.fault_router.run(
-                prose,
-                deps=AdmissionDeps(
-                    admission_id=state.admission.admission_id,
-                    role=Role.REVIEWER,
-                ),
-                timeout=self._remaining(state),
-                usage_limits=NO_USAGE_LIMITS,
-            )
-            # Ambiguous transcription (quote not in the prose)
-            # defaults to build; the quote must be verbatim.
-            if route.output.quote and route.output.quote in prose:
-                fault_target = route.output.fault_target
-        except Exception as exc:
-            # Extraction failure defaults to build; never mask the
-            # rejection, never guess a replan. Recorded as a
-            # finding so the default is inspectable, not log-only.
-            _LOG.warning("fault-route extraction failed; defaulting build")
-            route_note = (
-                "fault-route extraction failed, defaulted to build: "
-                f"{type(exc).__name__}: {exc}"
-            )
+        # Issue #282: routing is the deterministic default --
+        # a rejected review faults the build. The billed
+        # fault-router transcription call is deleted; nothing
+        # re-plans on a model's say-so.
         return Verdict(
             approved=False,
-            findings=[prose, *([route_note] if route_note else [])],
-            fault_target=fault_target,
+            findings=[prose],
+            fault_target=FaultTarget.BUILD,
         )
 
     async def _read_pr(self, state: _State) -> PullRequest:
@@ -2133,8 +2172,10 @@ class Pipeline:
                     else "(none)"
                 )
             )
-            result = await self.agents.auditor.run(
+            result = await run_role_streamed(
+                self.agents.auditor,
                 prompt,
+                role=Role.AUDITOR,
                 deps=AdmissionDeps(
                     admission_id=state.admission.admission_id, role=Role.AUDITOR
                 ),

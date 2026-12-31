@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
 )
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
@@ -36,6 +37,7 @@ from varsity.agents import (
     load_ponytail_review_text,
     load_ponytail_text,
 )
+from varsity.control import generation_digest
 from varsity.fence import (
     AdmissionRefusedError,
     InMemoryFenceStore,
@@ -46,7 +48,7 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, FaultRoute, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
@@ -106,8 +108,22 @@ def fake_agent(output_type: Any, outputs: list[Any], calls: list[str], role: str
             model_name="gpt-6.2-sol",
         )
 
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
+        # Issue #281: pipeline role runs are streamed, so the fake
+        # needs the streaming shape too (canary's _scripted_model
+        # pattern): replay the queued response as deltas -- text
+        # in chunks, tool calls as DeltaToolCall parts the
+        # framework assembles before executing.
+        response = await fake(messages, info)
+        for part in response.parts:
+            if isinstance(part, TextPart):
+                yield part.content
+            elif isinstance(part, ToolCallPart):
+                args = part.args if isinstance(part.args, str) else json.dumps(part.args)
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=args)}
+
     return Agent(
-        FunctionModel(fake, model_name="gpt-6.2-sol"),
+        FunctionModel(fake, stream_function=stream, model_name="gpt-6.2-sol"),
         deps_type=AdmissionDeps,
         output_type=output_type,
         capabilities=[gate.capability()],
@@ -410,7 +426,6 @@ def make_pipeline(
     *,
     plans: list[Any] | None = None,
     verdicts: list[Any] | None = None,
-    routes: list[Any] | None = None,
     tests: list[SuiteResult] | None = None,
     existing_pr: bool = False,
     gate: SpendGate | None = None,
@@ -442,13 +457,6 @@ def make_pipeline(
             prompts,
         ),
         reviewer=fake_agent(str, verdicts or [APPROVE], calls, "reviewer", gate),
-        fault_router=fake_agent(
-            FaultRoute,
-            routes or [{"fault_target": "build", "quote": "Bug"}] * 4,
-            calls,
-            "fault_router",
-            gate,
-        ),
         auditor=fake_agent(
             Prescription | None,
             audits
@@ -562,17 +570,21 @@ async def test_planner_sees_issue_comments_builder_does_not(
     assert "Auditor prescription" not in builder_prompt
 
 
-async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
+async def test_rejected_review_routes_build_deterministically(
+    tmp_path: Path,
+) -> None:
+    # Issue #282: no fault-router call. A rejected review faults
+    # the build by deterministic default -- even when the finding
+    # reads like a plan defect, the planner is not re-run and no
+    # extra model call is billed for routing.
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
-        plans=[PLAN, PLAN],
         verdicts=[REJECT, APPROVE],
-        routes=[{"fault_target": "plan", "quote": "Bug"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "fault_router", "planner", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
 
 
 async def test_verdict_findings_logged_and_posted_to_pr(
@@ -590,29 +602,29 @@ async def test_verdict_findings_logged_and_posted_to_pr(
             f"What this change does: x.\n{long_finding}\nVerdict: fix 1 first.",
             APPROVE,
         ],
-        routes=[{"fault_target": "plan", "quote": "wrong scope"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     with caplog.at_level(logging.INFO):
         outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     github = _fake_github(pipeline)
-    # Plan on issue #1 each cycle, verdict on PR #7 each cycle.
-    assert [number for number, _ in github.posted_comments] == [1, 7, 1, 7]
-    plan1, rejected, _, approved = (
+    # Plan on issue #1 in cycle 1 only (a build-fault repair does
+    # not re-plan), verdict on PR #7 each cycle.
+    assert [number for number, _ in github.posted_comments] == [1, 7, 7]
+    plan1, rejected, approved = (
         body for _, body in github.posted_comments
     )
     assert "Crew plan — cycle 1" in plan1
     assert "modify: varsity/x.py" in plan1
     assert "Given g" in plan1 and "x works" in plan1
     assert "cycle 1" in rejected and "approved: false" in rejected
-    assert "fault_target: plan" in rejected
+    assert "fault_target: build" in rejected
     assert "varsity/pipeline.py:L1042-1048" in rejected
     assert f"head: `{github.posted_comment_heads[1]}`" in rejected
     assert "detail " * 200 in rejected  # full finding, not truncated
     assert "cycle 2" in approved and "approved: true" in approved
     assert f"head: `{outcome.head_sha}`" in approved
-    assert f"head: `{github.posted_comment_heads[3]}`" in approved
+    assert f"head: `{github.posted_comment_heads[2]}`" in approved
     assert "Verdict: Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text
@@ -632,7 +644,7 @@ async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "fault_router", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
 
 
 async def test_second_stall_stops_and_audits(tmp_path: Path) -> None:
@@ -895,21 +907,6 @@ def test_parse_verdict_prose() -> None:
     ]:
         with pytest.raises(PipelineStall):
             parse_verdict_prose(bad)
-
-
-async def test_fault_route_extraction_failure_defaults_build(
-    tmp_path: Path,
-) -> None:
-    pipeline, _, calls, _ = make_pipeline(
-        tmp_path,
-        verdicts=[REJECT, APPROVE],
-        routes=[{"fault_target": "plan", "quote": "not in the prose"}],
-        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
-    )
-    outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.MERGED
-    assert "fault_router" in calls
-    assert calls.count("planner") == 1  # defaulted build, no replan
 
 
 def test_protected_paths_at_any_depth() -> None:
@@ -1807,8 +1804,6 @@ def _stub_model_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
                 "prescribed_change": "fix it",
             },
         ),
-        ("fault_router", Role.REVIEWER, {"fault_target": "build", "quote": "Bug"}),
-        ("judge", Role.JUDGE, {}),
     ],
 )
 async def test_connection_errors_retry_for_each_role(
@@ -1833,53 +1828,37 @@ async def test_connection_errors_retry_for_each_role(
     )
     agents = build_role_agents(
         gate,
-        AgentConfig(foundry_endpoint="https://example.invalid", judge_enabled=True),
+        AgentConfig(foundry_endpoint="https://example.invalid"),
         models=models,
     )
 
-    if agent_name == "judge":
-        root: Any = agents.builder.root_capability
-        judge: Any = next(
+    role_agent: Any = getattr(agents, agent_name)
+    deps = AdmissionDeps(admission_id="retry-adm", role=role)
+    if agent_name == "builder":
+        builder_root: Any = agents.builder.root_capability
+        retry_capability = next(
             capability
-            for capability in root.capabilities
-            if type(capability).__name__ == "_ChargedTrajectoryJudge"
+            for capability in builder_root.capabilities
+            if isinstance(capability, RetryOnModelErrors)
         )
-        context: Any = SimpleNamespace(
-            conversation_id="retry-conversation",
-            deps=AdmissionDeps(admission_id="retry-adm", role=Role.BUILDER),
+        role_agent = Agent(
+            models[Role.BUILDER],
+            deps_type=AdmissionDeps,
+            output_type=BuildReport,
+            capabilities=[gate.capability(), retry_capability],
         )
-        await gate.preflight_charge()
-        result, _ = await judge._judge_verdict(context, "retry", None)
-        assert type(result).__name__ == "AllGood"
-        charged_role = Role.JUDGE
+    result = await role_agent.run("retry", deps=deps)
+    if role is Role.PLANNER:
+        assert result.output.approach == "smallest change"
+    elif role is Role.BUILDER:
+        assert result.output.summary == "done"
+    elif role is Role.REVIEWER and agent_name == "reviewer":
+        assert result.output == APPROVE
+    elif role is Role.REVIEWER:
+        assert result.output.quote == "Bug"
     else:
-        role_agent: Any = getattr(agents, agent_name)
-        deps = AdmissionDeps(admission_id="retry-adm", role=role)
-        if agent_name == "builder":
-            builder_root: Any = agents.builder.root_capability
-            retry_capability = next(
-                capability
-                for capability in builder_root.capabilities
-                if isinstance(capability, RetryOnModelErrors)
-            )
-            role_agent = Agent(
-                models[Role.BUILDER],
-                deps_type=AdmissionDeps,
-                output_type=BuildReport,
-                capabilities=[gate.capability(), retry_capability],
-            )
-        result = await role_agent.run("retry", deps=deps)
-        if role is Role.PLANNER:
-            assert result.output.approach == "smallest change"
-        elif role is Role.BUILDER:
-            assert result.output.summary == "done"
-        elif role is Role.REVIEWER and agent_name == "reviewer":
-            assert result.output == APPROVE
-        elif role is Role.REVIEWER:
-            assert result.output.quote == "Bug"
-        else:
-            assert result.output.prescribed_change == "fix it"
-        charged_role = role
+        assert result.output.prescribed_change == "fix it"
+    charged_role = role
 
     assert calls == [1, 2]
     assert len(delays) == 1
@@ -2091,3 +2070,238 @@ async def test_non_connection_error_does_not_retry(
     assert delays == []
     assert await unresolved.current() is not None
     assert unresolved.audit_rows == []
+
+
+# --- Issue #283: attempt-level retry observability -----------------------
+
+
+def _attempt_records(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "model request attempt" in record.getMessage()
+    ]
+
+
+async def test_connection_retry_attempts_are_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Two connection failures then success: three attempt
+    # records at the retry boundary, role= and attempt= pinned.
+    _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [
+            ModelConnectionError("gpt-6.2-sol", "connection dropped"),
+            ModelConnectionError("gpt-6.2-sol", "connection dropped"),
+        ],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        result = await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(admission_id="retry-adm", role=Role.PLANNER),
+        )
+    assert result.output.approach == "smallest change"
+    records = _attempt_records(caplog)
+    assert len(records) == 3
+    assert "role=planner" in records[0]
+    assert "attempt=1/3" in records[0] and "outcome=error" in records[0]
+    assert "attempt=2/3" in records[1] and "outcome=error" in records[1]
+    assert "attempt=3/3" in records[2] and "outcome=success" in records[2]
+
+
+async def test_connection_retry_exhaustion_logs_final_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelConnectionError("gpt-6.2-sol", "connection dropped")] * 3,
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        with pytest.raises(ModelConnectionError):
+            await agents.planner.run(
+                "retry",
+                deps=AdmissionDeps(
+                    admission_id="retry-adm", role=Role.PLANNER
+                ),
+            )
+    records = _attempt_records(caplog)
+    assert len(records) == 3
+    assert "attempt=3/3" in records[2]
+    assert "outcome=error-final" in records[2]
+    assert "error=ModelConnectionError" in records[2]
+
+
+async def test_single_attempt_success_logs_one_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[int] = []
+    models = _retry_test_models([], PLAN, calls)
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        await agents.planner.run(
+            "once",
+            deps=AdmissionDeps(admission_id="retry-adm", role=Role.PLANNER),
+        )
+    records = _attempt_records(caplog)
+    assert len(records) == 1
+    assert "attempt=1/3" in records[0] and "outcome=success" in records[0]
+
+
+# --- Issue #284: scope change on resume -----------------------------------
+
+
+def _plan_comment(body_hash: str) -> Comment:
+    return Comment.model_validate(
+        {
+            "body": (
+                "## Crew plan — cycle 1\n\nApproach: x\n\n"
+                f"Plan body hash: {body_hash}\n"
+            ),
+            "user": {"login": "agent-crew-varsity[bot]"},
+            "created_at": "2026-12-15T08:00:00Z",
+        }
+    )
+
+
+async def test_resume_with_changed_body_discards_plan_and_replans(
+    tmp_path: Path,
+) -> None:
+    # The adopted PR's plan was posted against an older issue
+    # body: resume re-plans (and rebuilds) from the current body
+    # instead of verify-only against the stale scope.
+    stale = generation_digest("Fix x", "the old body")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(stale)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer"]
+
+
+async def test_resume_with_unchanged_body_resumes_verify_only(
+    tmp_path: Path,
+) -> None:
+    # Stored hash matches the current body (FakeGitHub's issue is
+    # title "Fix x", body "Make x work"): resume is exactly the
+    # pre-#284 verify-only path.
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(current)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]
+
+
+async def test_resume_without_stored_hash_resumes_verify_only(
+    tmp_path: Path,
+) -> None:
+    # Plans posted before #284 carry no hash: nothing to compare,
+    # resume exactly as before.
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[
+            Comment.model_validate(
+                {
+                    "body": "## Crew plan — cycle 1\n\nApproach: x\n",
+                    "user": {"login": "agent-crew-varsity[bot]"},
+                    "created_at": "2026-12-15T08:00:00Z",
+                }
+            )
+        ],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]
+
+
+def _human_hash_comment(body_hash: str) -> Comment:
+    return Comment.model_validate(
+        {
+            "body": f"Quoting the plan:\n\nPlan body hash: {body_hash}\n",
+            "user": {"login": "some-human"},
+            "created_at": "2026-12-15T09:00:00Z",
+        }
+    )
+
+
+async def test_human_hash_comment_does_not_suppress_replan(
+    tmp_path: Path,
+) -> None:
+    # Issue #289: the crew plan hash is stale, and a human comment
+    # quoting the current hash must not suppress the replan -- only
+    # crew plan comments count.
+    stale = generation_digest("Fix x", "the old body")
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(stale), _human_hash_comment(current)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer"]
+
+
+async def test_human_hash_comment_does_not_trigger_replan(
+    tmp_path: Path,
+) -> None:
+    # Issue #289: the crew plan hash matches the current body, and
+    # a human comment quoting a different hash must not trigger a
+    # replan either.
+    stale = generation_digest("Fix x", "the old body")
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(current), _human_hash_comment(stale)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]

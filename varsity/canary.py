@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -249,6 +250,23 @@ def _output_model(
     return _scripted_model(respond, model_name=model_name)
 
 
+def _expect_met(content: str, expect: str) -> bool:
+    """True only when ``expect`` is present and no shell exit failed.
+
+    Tool returns carry the shell exit as text (``Exit code: N``);
+    output alone is not proof -- a failing pytest run still prints
+    "passed" for the tests that passed (issue #272). A return with
+    no exit-code marker (the file tools) is judged on ``expect``
+    alone.
+    """
+    if expect not in content:
+        return False
+    return all(
+        int(code) == 0
+        for code in re.findall(r"exit code: (-?\d+)", content, flags=re.IGNORECASE)
+    )
+
+
 def _builder_model(
     cid: str,
     filename: str,
@@ -361,7 +379,7 @@ def _builder_model(
                 if isinstance(part, ToolReturnPart)
             ]
             last = returns[-1] if returns else ""
-            if expect not in last or "exit code: 2" in last or "Exit code: 2" in last:
+            if not _expect_met(last, expect):
                 raise RuntimeError(
                     f"builder tool {name} failed: expected {expect!r} in "
                     f"{redact(last[-2000:])}"

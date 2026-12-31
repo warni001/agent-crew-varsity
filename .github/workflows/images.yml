@@ -100,6 +100,10 @@ jobs:
         run: |
           # Marker asserted below: exit 0 alone does not prove the
           # in-image script ran to completion (issue #84 class).
+          # No && chains inside either sh -ec smoke script: set -e
+          # does not fail the script on a non-final && command, so
+          # a failed cp/clippy would not fail the step (issue #272).
+          # Every sub-command stands alone instead.
           set -o pipefail
           docker run --rm -v "$PWD:/probe:ro" varsity-sandbox:ci sh -ec '
             for t in python3 uv git gh node npm rg jq curl ssh unzip file find diff; do
@@ -108,16 +112,19 @@ jobs:
             gh --version | head -1
             test "$(id -un)" = varsity
             test "$(stat -c %U /workspace)" = varsity
-            test -w /workspace && cd /workspace && cp -r /probe/. /workspace/ && cd /workspace
+            test -w /workspace
+            cd /workspace
+            cp -r /probe/. /workspace/
             # Use the image-baked venv (/app/.venv, first on PATH):
             # uv sync here would download into a fresh /workspace
             # venv and prove nothing about the shipped env. A dep
             # missing from the image fails import/collection below.
             UV_OFFLINE=1 uv run --no-sync --project /app pytest -q -n auto
             UV_OFFLINE=1 uv run --no-sync --project /app mypy --strict varsity
-            echo smoke >> README.md && git add README.md \
-              && git -c user.name=smoke -c user.email=smoke@example.invalid \
-                   commit -qm smoke
+            echo smoke >> README.md
+            git add README.md
+            git -c user.name=smoke -c user.email=smoke@example.invalid \
+              commit -qm smoke
             echo sandbox-builder-smoke-ok
           ' | tee /tmp/sandbox-smoke.log
           grep -qx sandbox-builder-smoke-ok /tmp/sandbox-smoke.log
@@ -130,9 +137,10 @@ jobs:
               command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
             done
             test "$(id -un)" = varsity
-            cargo new --bin /tmp/probe && cd /tmp/probe \
-              && cargo clippy --all-targets -- -D warnings \
-              && cargo test
+            cargo new --bin /tmp/probe
+            cd /tmp/probe
+            cargo clippy --all-targets -- -D warnings
+            cargo test
             echo rust-sandbox-smoke-ok
           ' | tee /tmp/rust-smoke.log
           grep -qx rust-sandbox-smoke-ok /tmp/rust-smoke.log

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import varsity.canary as canary
-from varsity.canary import run_canary
+from varsity.canary import _expect_met, run_canary
 from varsity.github import PullRequest
 
 HEAD = "a" * 40
@@ -95,6 +95,18 @@ class FakeSession:
 
     async def close(self) -> None:
         self.closed = True
+
+
+def test_expect_met_requires_shell_exit_success() -> None:
+    # A failing suite still prints "passed" for the tests that
+    # passed: output alone must not satisfy the check (issue #272).
+    assert not _expect_met("1 failed, 412 passed\nExit code: 1", "passed")
+    assert not _expect_met("412 passed\nexit code: 2", "passed")
+    assert not _expect_met("error: boom\nExit code: 137", "boom")
+    # Clean exit-0 run, and the no-marker file-tool returns.
+    assert _expect_met("412 passed\nExit code: 0", "passed")
+    assert _expect_met("file contents with ponytail", "ponytail")
+    assert not _expect_met("412 passed\nExit code: 0", "Success")
 
 
 async def test_canary_proves_and_cleans_up(monkeypatch: Any) -> None:

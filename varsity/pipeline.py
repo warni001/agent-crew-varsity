@@ -7,8 +7,7 @@ head -> bounded fault routing -> ship. Ship marks the PR ready,
 then either hands off for collaborator approval/manual merge
 (arming off, the deliberate default) or, with arming on, verifies
 a write collaborator's approval at the exact head, watches CI to
-green, arms through the kill fence (direct-merge fallback when
-GitHub already considers the PR eligible), and watches to a
+green, arms through the kill fence, and watches to a
 verified merged/closed/armed-pending outcome (issue #10). The
 reviewer LLM's verdict is never the collaborator approval.
 Builder claims are never evidence: git decides changed paths, the
@@ -1773,9 +1772,9 @@ class Pipeline:
         is a human/collaborator merge handoff (READY). With
         arming on, delivery is verified fenced shipping: mark
         ready -> verify collaborator approval at head -> watch
-        CI green -> fence-arm -> watch to merged, with a
-        direct-merge fallback when GitHub rejects the arm
-        because the PR is already eligible. Pending approval/CI
+        CI green -> fence-arm -> watch to merged. An arm failure
+        decides from PR state reads only and never falls back to
+        a direct merge. Pending approval/CI
         is READY, pending merge is ARMED; both are journaled
         outcomes with the issue left open for revisit, and
         `Closes #...` in the PR body is never the verification.
@@ -1997,46 +1996,9 @@ class Pipeline:
         except Exception as exc:
             # Arm refused or response lost. The fence record is
             # ARMING with the PR recorded, so ship intent is
-            # durable either way; state reads decide. Already
-            # eligible (CI green + approval, the old crew's
-            # AutoMergeAlreadyEligible) falls back to a direct
-            # merge pinned to the head, after re-verification.
-            pr = await self._read_pr(state)
-            if pr.is_merged:
-                return await self._outcome(state, TaskStatus.MERGED)
-            if pr.auto_merge_armed:
-                return await self._watch_armed(state, head)
-            blocker, _ = await self._approval_blocker(state, pr, head)
-            runs = await self.github.list_check_runs(
-                state.admission.repo, head
-            )
-            blockers, waiting = self._check_state(pr, runs)
-            if blockers:
-                return blockers
-            if blocker is not None or waiting or pr.draft or pr.head_sha != head:
-                return await self._stall(
-                    state,
-                    f"arm auto-merge failed: {exc}; direct merge "
-                    "refused, approval/CI/PR state no longer "
-                    "verified green at the reviewed head",
-                )
-            self._check_deadline(state)
-            await self._check_not_cancelled(state)
-            try:
-                await self.github.merge_pull_request(
-                    state.admission.repo, pr.number, head_sha=head
-                )
-            except Exception as merge_exc:
-                pr = await self._read_pr(state)
-                if pr.is_merged:
-                    return await self._outcome(state, TaskStatus.MERGED)
-                if pr.auto_merge_armed:
-                    return await self._watch_armed(state, head)
-                return await self._stall(
-                    state,
-                    f"arm auto-merge failed: {exc}; direct merge "
-                    f"failed: {merge_exc}",
-                )
+            # durable either way; state reads decide. No direct
+            # merge outside the fence: a merged read is MERGED,
+            # an armed read watches, anything else stalls.
             pr = await self._read_pr(state)
             if pr.is_merged:
                 return await self._outcome(state, TaskStatus.MERGED)
@@ -2044,7 +2006,8 @@ class Pipeline:
                 return await self._watch_armed(state, head)
             return await self._stall(
                 state,
-                "direct merge was not verified merged on re-read",
+                f"arm auto-merge failed: {exc}; no direct merge "
+                "was attempted",
             )
         return await self._watch_armed(state, head)
 

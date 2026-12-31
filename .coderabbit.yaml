@@ -14,6 +14,14 @@ reviews:
   request_changes_workflow: false
   auto_review:
     enabled: true
+  path_instructions:
+    - path: "**"
+      instructions: >
+        Review against ponytail-review.md in the repository root.
+        Flag code that builds for later, adds a layer or dependency
+        a lower rung already covers, or restates a mechanism that
+        already exists. Do not flag validation, data-loss handling,
+        security, or accessibility as over-engineering.
 chat:
   auto_reply: false
   art: false

@@ -80,24 +80,27 @@ class PipelineStall(RuntimeError):
     """Deterministic stall; settlement receives it as an outcome."""
 
 
-_VERDICT_LINE = re.compile(
-    r"^Verdict:\s*(Ship\.|fix\b.*\bfirst\.)\s*$", re.MULTILINE
-)
+_VERDICT_LINE = re.compile(r"Verdict:\s*(Ship\.|fix\b.*\bfirst\.)\s*")
 
 
 def parse_verdict_prose(prose: str) -> bool:
-    """Approved iff the prose review's Verdict line says Ship.
+    """Approved iff the prose review's final line is a Ship verdict.
 
-    Deterministic transcription: no model rewrites the verdict.
-    Missing or malformed line fails loud -- never guess approval.
+    The reviewer is instructed to end with the Verdict line, so only
+    the final nonblank line counts, full-match: a quoted or example
+    Verdict earlier in the prose is not a verdict, and a verdict
+    followed by more prose is not final. Deterministic
+    transcription: no model rewrites the verdict. Missing or
+    malformed final line fails loud -- never guess approval.
     """
-    matches = _VERDICT_LINE.findall(prose)
-    if len(matches) != 1:
+    lines = [line for line in prose.splitlines() if line.strip()]
+    match = _VERDICT_LINE.fullmatch(lines[-1].strip()) if lines else None
+    if match is None:
         raise PipelineStall(
-            f"reviewer prose has {len(matches)} verdict lines; "
+            "reviewer prose does not end with a Verdict line; "
             "refusing to guess approval"
         )
-    return bool(matches[0] == "Ship.")
+    return bool(match.group(1) == "Ship.")
 
 
 class SyncConflict(PipelineStall):

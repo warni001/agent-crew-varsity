@@ -232,9 +232,16 @@ class FakeGitHub:
         self.armed = False
         self.merged = False
         self.closed = False
+        self.convert_error: Exception | None = None
+        self.pr_head_ref = "crew/task-1"
+        self.pr_base_ref = "main"
         self.pr = self._make_pr() if existing_pr else None
         self.merge_on_arm = True
         self.arm_error: Exception | None = None
+        self.merge_calls: list[tuple[str, int, str]] = []
+        # Side effects that landed before an arm response was lost.
+        self.armed_on_arm_error = False
+        self.merged_on_arm_error = False
         # Collaborator approval knobs.
         self.approver = "muse-code-agent"
         self.approver_permission = "write"
@@ -263,8 +270,8 @@ class FakeGitHub:
                 "node_id": "PR_7",
                 "html_url": "https://github.com/o/r/pull/7",
                 "user": {"login": "agent-crew-varsity[bot]", "type": "Bot"},
-                "head": {"ref": "crew/task-1", "sha": self.workspace.head},
-                "base": {"ref": "main", "sha": "base"},
+                "head": {"ref": self.pr_head_ref, "sha": self.workspace.head},
+                "base": {"ref": self.pr_base_ref, "sha": "base"},
                 "mergeable": True,
                 "mergeable_state": "clean",
                 "auto_merge": {"merge_method": "MERGE"} if self.armed else None,
@@ -331,6 +338,8 @@ class FakeGitHub:
         self, repo: str, number: int
     ) -> PullRequest:
         self.events.append("convert-draft")
+        if self.convert_error is not None:
+            raise self.convert_error
         self.draft = True
         return await self.read_pull_request(repo, number)
 
@@ -364,6 +373,7 @@ class FakeGitHub:
         self, repo: str, number: int, *, head_sha: str
     ) -> MergeResult:
         self.events.append("direct-merge")
+        self.merge_calls.append((repo, number, head_sha))
         assert head_sha == self.workspace.head
         self.merged = True
         return MergeResult(sha="merge-sha", merged=True)
@@ -379,6 +389,10 @@ class FakeGitHub:
     async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None:
         self.events.append("arm")
         if self.arm_error is not None:
+            if self.armed_on_arm_error:
+                self.armed = True
+            if self.merged_on_arm_error:
+                self.merged = True
             raise self.arm_error
         self.armed = True
         if self.merge_on_arm:
@@ -693,6 +707,81 @@ async def test_verify_only_skips_planner_and_builder(tmp_path: Path) -> None:
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["reviewer"]
+
+
+async def test_adopted_ready_pr_converted_and_verified_draft_before_push(
+    tmp_path: Path,
+) -> None:
+    # FakeGitHub defaults to a ready (non-draft) PR; the adopted-PR
+    # push gate (#274 part 2) must convert it and verify draft
+    # (its re-read feeds _ensure_pr / review) before the push.
+    pipeline, events, calls, _ = make_pipeline(tmp_path, existing_pr=True)
+    assert _fake_github(pipeline).draft is False
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]
+    assert events.index("convert-draft") < events.index("push")
+
+
+async def test_adopted_armed_pr_stalls_with_no_push(tmp_path: Path) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path, existing_pr=True)
+    _fake_github(pipeline).armed = True
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "auto-merge armed" in outcome.stall_reason
+    # FakeWorkspace.push records "push" in events; the gate
+    # stalled before it, so the only push is stall evidence.
+    assert "push" not in events
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+async def test_adopted_merged_or_closed_pr_stalls_with_no_push(
+    tmp_path: Path, state: str
+) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path, existing_pr=True)
+    github = _fake_github(pipeline)
+    if state == "merged":
+        github.merged = True
+    else:
+        github.closed = True
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert state in outcome.stall_reason
+    assert "push" not in events
+
+
+async def test_adopted_pr_convert_failure_stalls_with_no_push(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path, existing_pr=True)
+    _fake_github(pipeline).convert_error = RuntimeError("convert refused")
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "could not be converted to draft" in outcome.stall_reason
+    assert "push" not in events
+
+
+async def test_adopted_pr_wrong_head_branch_stalls_with_no_push(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, _, _ = make_pipeline(tmp_path, existing_pr=True)
+    _fake_github(pipeline).pr_head_ref = "crew/other"
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert "push" not in events
+
+
+async def test_fresh_pr_path_has_no_adopted_gate(tmp_path: Path) -> None:
+    # No PR at admission: nothing adopted, so no gate convert/read
+    # precedes the push; the run creates its draft PR as before.
+    pipeline, events, _, _ = make_pipeline(tmp_path)
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert "convert-draft" not in events
+    assert events.index("push") < events.index("create-pr-draft")
 
 
 async def test_protected_plan_refused_before_builder(tmp_path: Path) -> None:
@@ -1273,18 +1362,65 @@ async def test_ci_failure_repairs_then_ships(tmp_path: Path) -> None:
     assert events.count("create-pr-draft") == 1
 
 
-async def test_direct_merge_fallback_when_already_eligible(
+async def test_arm_failure_stalls_without_direct_merge(
     tmp_path: Path,
 ) -> None:
-    # Approval + CI green: GitHub rejects the arm as already
-    # eligible (old crew's AutoMergeAlreadyEligible); ship falls
-    # back to a head-pinned direct merge and verifies it.
+    # Part 1 of issue #274: an arm failure outside the fence
+    # never falls back to a direct merge. The PR reads neither
+    # merged nor armed, so ship stalls naming the arm failure
+    # and that no direct merge was attempted.
     pipeline, events, _, _ = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     github.arm_error = RuntimeError("Pull request is in clean status")
     outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "arm auto-merge failed" in outcome.stall_reason
+    assert "Pull request is in clean status" in outcome.stall_reason
+    assert "no direct merge was attempted" in outcome.stall_reason
+    assert "arm" in events
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
+
+
+async def test_arm_failure_merged_on_read_returns_merged(
+    tmp_path: Path,
+) -> None:
+    # The arm response was lost but the merge landed: the PR
+    # reads merged, so ship returns MERGED without merging.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.arm_error = RuntimeError("arm response lost")
+    github.merged_on_arm_error = True
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.MERGED
-    assert events.index("arm") < events.index("direct-merge")
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
+
+
+async def test_arm_failure_armed_on_read_watches_armed(
+    tmp_path: Path,
+) -> None:
+    # The arm response was lost but the arm landed: the PR
+    # reads armed, so ship watches it (bound spent -> ARMED)
+    # without merging.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.arm_error = RuntimeError("arm response lost")
+    github.armed_on_arm_error = True
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.ARMED
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
 
 
 def _ship_state(

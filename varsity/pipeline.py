@@ -7,8 +7,7 @@ head -> bounded fault routing -> ship. Ship marks the PR ready,
 then either hands off for collaborator approval/manual merge
 (arming off, the deliberate default) or, with arming on, verifies
 a write collaborator's approval at the exact head, watches CI to
-green, arms through the kill fence (direct-merge fallback when
-GitHub already considers the PR eligible), and watches to a
+green, arms through the kill fence, and watches to a
 verified merged/closed/armed-pending outcome (issue #10). The
 reviewer LLM's verdict is never the collaborator approval.
 Builder claims are never evidence: git decides changed paths, the
@@ -874,6 +873,10 @@ class _State:
     issue: Issue | None = None
     plan: Plan | None = None
     pr: PullRequest | None = None
+    # True only for a PR that already existed at admission
+    # (issue #274 part 2): pushes to its branch are gated. A PR
+    # this run creates is not adopted and needs no gate.
+    pr_adopted: bool = False
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
@@ -966,6 +969,7 @@ class Pipeline:
                 admission.repo, admission.branch
             )
             state.pr = open_prs[0] if open_prs else None
+            state.pr_adopted = state.pr is not None
             self._stage(state, "admission", "checks passed")
             self._stage(state, "workspace", "start")
             workspace = await self.workspace_factory(admission)
@@ -1106,6 +1110,7 @@ class Pipeline:
             state.tested_fingerprint = test.tested_fingerprint
 
             await self._check_not_cancelled(state)
+            await self._gate_adopted_pr_push(state)
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
@@ -1350,6 +1355,60 @@ class Pipeline:
         await self.github.create_issue_comment(
             state.admission.repo, state.pr.number, body
         )
+
+    async def _gate_adopted_pr_push(self, state: _State) -> None:
+        """Gate a head-changing push on an adopted PR (#274 part 2).
+
+        Unlike _ensure_draft (best-effort, for the repair loop),
+        this gate is authoritative and fail-closed: the PR is
+        re-read, and the push proceeds only if it is open (not
+        merged, not closed), on the expected head branch and base
+        (_read_pr verifies shape), not auto-merge armed, and
+        verified draft. A ready PR is converted to draft and
+        re-read to verify draft, like the canary draft proof in
+        _ship. Any other state, or a convert that fails or cannot
+        be verified, stalls before the push -- never push first
+        and check later. A PR created by this run is not adopted
+        and is not gated.
+        """
+        if not state.pr_adopted:
+            return
+        assert state.pr is not None
+        pr = await self._read_pr(state)
+        if pr.is_merged or pr.is_closed:
+            raise PipelineStall(
+                f"adopted PR #{pr.number} is "
+                f"{'merged' if pr.is_merged else 'closed'}; "
+                "refusing to push to its branch"
+            )
+        if pr.auto_merge_armed:
+            raise PipelineStall(
+                f"adopted PR #{pr.number} is auto-merge armed; "
+                "refusing to push to its branch"
+            )
+        if not pr.draft:
+            await self._check_not_cancelled(state)
+            try:
+                await self.github.convert_pull_request_to_draft(
+                    state.admission.repo, pr.number
+                )
+            except Exception as exc:
+                raise PipelineStall(
+                    f"adopted PR #{pr.number} could not be "
+                    f"converted to draft before push: {exc}"
+                ) from exc
+            pr = await self._read_pr(state)
+            if (
+                pr.is_merged
+                or pr.is_closed
+                or pr.auto_merge_armed
+                or not pr.draft
+            ):
+                raise PipelineStall(
+                    f"adopted PR #{pr.number} could not be verified "
+                    "open, unarmed, and draft before push; "
+                    "refusing to push to its branch"
+                )
 
     async def _ensure_pr(self, state: _State) -> None:
         """Open/update the draft PR. Called only after tests pass."""
@@ -1773,9 +1832,9 @@ class Pipeline:
         is a human/collaborator merge handoff (READY). With
         arming on, delivery is verified fenced shipping: mark
         ready -> verify collaborator approval at head -> watch
-        CI green -> fence-arm -> watch to merged, with a
-        direct-merge fallback when GitHub rejects the arm
-        because the PR is already eligible. Pending approval/CI
+        CI green -> fence-arm -> watch to merged. An arm failure
+        decides from PR state reads only and never falls back to
+        a direct merge. Pending approval/CI
         is READY, pending merge is ARMED; both are journaled
         outcomes with the issue left open for revisit, and
         `Closes #...` in the PR body is never the verification.
@@ -2000,46 +2059,9 @@ class Pipeline:
         except Exception as exc:
             # Arm refused or response lost. The fence record is
             # ARMING with the PR recorded, so ship intent is
-            # durable either way; state reads decide. Already
-            # eligible (CI green + approval, the old crew's
-            # AutoMergeAlreadyEligible) falls back to a direct
-            # merge pinned to the head, after re-verification.
-            pr = await self._read_pr(state)
-            if pr.is_merged:
-                return await self._outcome(state, TaskStatus.MERGED)
-            if pr.auto_merge_armed:
-                return await self._watch_armed(state, head)
-            blocker, _ = await self._approval_blocker(state, pr, head)
-            runs = await self.github.list_check_runs(
-                state.admission.repo, head
-            )
-            blockers, waiting = self._check_state(pr, runs)
-            if blockers:
-                return blockers
-            if blocker is not None or waiting or pr.draft or pr.head_sha != head:
-                return await self._stall(
-                    state,
-                    f"arm auto-merge failed: {exc}; direct merge "
-                    "refused, approval/CI/PR state no longer "
-                    "verified green at the reviewed head",
-                )
-            self._check_deadline(state)
-            await self._check_not_cancelled(state)
-            try:
-                await self.github.merge_pull_request(
-                    state.admission.repo, pr.number, head_sha=head
-                )
-            except Exception as merge_exc:
-                pr = await self._read_pr(state)
-                if pr.is_merged:
-                    return await self._outcome(state, TaskStatus.MERGED)
-                if pr.auto_merge_armed:
-                    return await self._watch_armed(state, head)
-                return await self._stall(
-                    state,
-                    f"arm auto-merge failed: {exc}; direct merge "
-                    f"failed: {merge_exc}",
-                )
+            # durable either way; state reads decide. No direct
+            # merge outside the fence: a merged read is MERGED,
+            # an armed read watches, anything else stalls.
             pr = await self._read_pr(state)
             if pr.is_merged:
                 return await self._outcome(state, TaskStatus.MERGED)
@@ -2047,7 +2069,8 @@ class Pipeline:
                 return await self._watch_armed(state, head)
             return await self._stall(
                 state,
-                "direct merge was not verified merged on re-read",
+                f"arm auto-merge failed: {exc}; no direct merge "
+                "was attempted",
             )
         return await self._watch_armed(state, head)
 

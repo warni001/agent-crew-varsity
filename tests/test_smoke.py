@@ -1,5 +1,6 @@
 """Smoke job + operator flag-clear (deploy machine, agent-crew model)."""
 
+import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,10 +68,40 @@ async def test_operator_clear_refuses_without_yes_and_note() -> None:
     assert await AzureTableUnresolvedRequestStore(table).current() is not None
 
 
+async def test_operator_clear_refuses_without_request_id_with_yes() -> None:
+    table = await _flagged_table()
+    assert (
+        await clear_unresolved(table, note="reconciled", confirmed=True) == 2
+    )
+    # Flag still standing, no audit row written.
+    assert await AzureTableUnresolvedRequestStore(table).current() is not None
+    assert not any(
+        str(props.get("RowKey", "")).startswith("clear-")
+        for props, _etag in table.entities.values()
+    )
+
+
+async def test_operator_clear_refuses_on_request_id_mismatch() -> None:
+    table = await _flagged_table()
+    code = await clear_unresolved(
+        table,
+        note="404, no usage billed",
+        confirmed=True,
+        request_id="req-other",
+    )
+    assert code == 2
+    # Nothing cleared, nothing written.
+    assert await AzureTableUnresolvedRequestStore(table).current() is not None
+    assert not any(
+        str(props.get("RowKey", "")).startswith("clear-")
+        for props, _etag in table.entities.values()
+    )
+
+
 async def test_operator_clear_with_yes_and_note_writes_audit() -> None:
     table = await _flagged_table()
     code = await clear_unresolved(
-        table, note="404, no usage billed", confirmed=True
+        table, note="404, no usage billed", confirmed=True, request_id="req-1"
     )
     assert code == 0
     assert await AzureTableUnresolvedRequestStore(table).current() is None
@@ -91,6 +122,27 @@ def test_operator_main_requires_table_url() -> None:
     assert operator_main(["clear-unresolved"], environ={}) == 2
 
 
+def test_operator_main_passes_request_id_through() -> None:
+    # Sync test: operator_main calls asyncio.run itself.
+    table = asyncio.run(_flagged_table())
+    code = operator_main(
+        [
+            "clear-unresolved",
+            "--table-url",
+            "https://example.table.core.windows.net/VarsitySpend",
+            "--note",
+            "404, no usage billed",
+            "--request-id",
+            "req-1",
+            "--yes",
+        ],
+        environ={},
+        _table_client_factory=lambda _url: table,
+    )
+    assert code == 0
+    assert asyncio.run(AzureTableUnresolvedRequestStore(table).current()) is None
+
+
 def test_bicep_smoke_job_shape() -> None:
     bicep = (Path(__file__).resolve().parent.parent / "infra" / "main.bicep").read_text()
     block = bicep.split("resource smokeJob", 1)[1].split(
@@ -109,7 +161,7 @@ async def test_operator_clear_audit_atomic_on_table_failure() -> None:
     table = await _flagged_table()
     table.fail_next.append((False, RuntimeError("table unavailable")))
     code = await clear_unresolved(
-        table, note="404, no usage billed", confirmed=True
+        table, note="404, no usage billed", confirmed=True, request_id="req-1"
     )
     assert code == 1
     # Neither half applied: flag still standing, no audit row.
@@ -120,7 +172,7 @@ async def test_operator_clear_audit_atomic_on_table_failure() -> None:
     )
     # Rerun succeeds atomically.
     code = await clear_unresolved(
-        table, note="404, no usage billed", confirmed=True
+        table, note="404, no usage billed", confirmed=True, request_id="req-1"
     )
     assert code == 0
     assert await AzureTableUnresolvedRequestStore(table).current() is None

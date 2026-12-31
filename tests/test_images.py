@@ -124,6 +124,19 @@ def test_runtime_image_copies_runtime_loaded_repo_files() -> None:
         assert any(path.name in line for line in copy_lines), path.name
 
 
+def test_smoke_scripts_have_no_and_chains() -> None:
+    images = (ROOT / ".github" / "workflows" / "images.yml").read_text()
+    # sh -e does not fail on a non-final && command, so a failed
+    # cp or clippy inside an && chain would leave the marker to
+    # print and the step green (issue #272). Every sub-command in
+    # the sandbox/rust smoke scripts stands alone under sh -ec.
+    for marker in ("varsity-sandbox:ci", "varsity-sandbox-rust:ci"):
+        script = images.split(f"{marker} sh -ec '", 1)[1].split("' | tee", 1)[0]
+        assert "&&" not in script, marker
+    assert "cp -r /probe/. /workspace/" in images
+    assert "cargo clippy --all-targets -- -D warnings" in images
+
+
 def test_sandbox_smoke_uses_baked_venv_no_download() -> None:
     images = (ROOT / ".github" / "workflows" / "images.yml").read_text()
     smoke = images.split("Sandbox image builder smoke", 1)[1].split(

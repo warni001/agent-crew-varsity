@@ -1,0 +1,19 @@
+# CodeRabbit configuration -- trial on this repo (owner, Dec 30, 2026).
+# Hired for material catches the crew reviewer and local gates miss,
+# not for nit coverage: mypy strict, the test suite, and the crew
+# reviewer already work that layer. Judge after ~10 PRs on material
+# catches vs comment volume; uninstall if it is not catching real
+# things.
+language: "en-US"
+reviews:
+  profile: "chill"
+  poem: false
+  collapse_walkthrough: true
+  # It comments; it never posts a blocking verdict next to the
+  # crew reviewer's.
+  request_changes_workflow: false
+  auto_review:
+    enabled: true
+chat:
+  auto_reply: false
+  art: false

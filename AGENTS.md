@@ -20,7 +20,9 @@ label alone, never its "substance" paraphrased.
 - No number that can spend, delete, kill, or shut anything down goes
   live without the owner's explicit word on that number. Owner
   numbers: region westus3, model capacity Sol/Astra 500, Luna
-  2000, App Insights / Log Analytics cap 0.1 GB/day, $190
+  2000, App Insights / Log Analytics workspace uncapped since
+  #288 (Dec 31, 2026); ingestion bills pay-as-you-go at $2.30/GB
+  past the 5 GB/month per-account free allowance, $190
   stop line, $3 admission cap (deploy config
   VARSITY_TASK_CAP_USD, required, no code default). Cutoff is deploy config
   (VARSITY_CUTOFF_AT, tied to credit expiry), no code default.

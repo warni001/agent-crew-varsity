@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # CodeRabbit configuration -- trial on this repo (owner, Dec 30, 2026).
 # Hired for material catches the crew reviewer and local gates miss,
 # not for nit coverage: mypy strict, the test suite, and the crew
@@ -5,6 +6,11 @@
 # catches vs comment volume; uninstall if it is not catching real
 # things.
 language: "en-US"
+tone_instructions: >
+  Be direct and dry. Show the exact fix, not just the problem.
+  No praise, no hedging, no restating the diff. Prioritize
+  correctness, then security, then simplicity. Skip formatting;
+  the linters handle it.
 reviews:
   profile: "chill"
   poem: false
@@ -14,6 +20,22 @@ reviews:
   request_changes_workflow: false
   auto_review:
     enabled: true
+    # Crew PRs live as drafts through build cycles; review once,
+    # when a PR is marked ready -- the human gate in this pipeline.
+    drafts: false
+  path_filters:
+    # Lockfile diffs are regenerated noise, never review signal.
+    - "!uv.lock"
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      # ponytail-review.md is not one of CodeRabbit's auto-detected
+      # guideline filenames (AGENTS.md, REVIEW.md, CLAUDE.md, ...),
+      # so name it explicitly and apply it repo-wide. Per CodeRabbit
+      # docs, a path instruction that mentions a file does NOT load
+      # it -- filePatterns is the loading mechanism.
+      - files: "ponytail-review.md"
+        applyTo: "**"
 chat:
   auto_reply: false
   art: false

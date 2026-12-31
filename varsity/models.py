@@ -22,6 +22,9 @@ class Role(StrEnum):
     BUILDER = "builder"
     REVIEWER = "reviewer"
     AUDITOR = "auditor"
+    # Legacy ledger role only: the trajectory judge was removed
+    # (issue #280); old spend rows still carry this role and must
+    # keep parsing, so the member stays. No run uses it.
     JUDGE = "judge"
     DIAGNOSIS = "diagnosis"
 

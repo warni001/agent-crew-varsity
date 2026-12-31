@@ -163,11 +163,7 @@ param logLevelSdk string = 'WARNING'
 param deployModels bool = true
 
 
-@description('Trajectory judge switch wired to VARSITY_JUDGE; off by default (owner D3, Dec 27, 2026), on only for A/B re-earn.')
-@allowed(['on', 'off'])
-param judge string = 'off'
-
-@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Empty = the default role model (roleDeployment below, parity-pinned to ROLE_DEFAULT_MODEL in varsity/agents.py, issue #241); set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026). Judge stays independent.')
+@description('Foundry deployment for all pipeline roles (planner/builder/reviewer/auditor), wired to VARSITY_<ROLE>_MODEL. Empty = the default role model (roleDeployment below, parity-pinned to ROLE_DEFAULT_MODEL in varsity/agents.py, issue #241); set VARSITY_ROLE_MODEL=deepseek-v4.1-flash-1017 for the Flash crew test (owner, Dec 28, 2026).')
 param roleModel string = ''
 
 @description('Per-role deployment overrides (VARSITY_<ROLE>_MODEL in .env); empty = roleDeployment.')
@@ -176,7 +172,7 @@ param builderModel string = ''
 param reviewerModel string = ''
 param auditorModel string = ''
 
-@description('Provider for all pipeline roles (issue #261), wired to VARSITY_<ROLE>_PROVIDER. foundry (default) preserves current behavior exactly; nvidia-nim runs the selected model ID as-is over NIM chat completions with no Foundry deployment for it, the API key wired from the Key Vault secret nvidia-nim-api-key to task workloads only. Judge provider is independent.')
+@description('Provider for all pipeline roles (issue #261), wired to VARSITY_<ROLE>_PROVIDER. foundry (default) preserves current behavior exactly; nvidia-nim runs the selected model ID as-is over NIM chat completions with no Foundry deployment for it, the API key wired from the Key Vault secret nvidia-nim-api-key to task workloads only.')
 @allowed(['foundry', 'nvidia-nim'])
 param roleProvider string = 'foundry'
 
@@ -208,7 +204,7 @@ var builderProviderName = builderProvider != '' ? builderProvider : roleProvider
 var reviewerProviderName = reviewerProvider != '' ? reviewerProvider : roleProvider
 var auditorProviderName = auditorProvider != '' ? auditorProvider : roleProvider
 
-@description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221). Judge stays independent.')
+@description('Desired reasoning effort for all pipeline roles, wired to VARSITY_<ROLE>_REASONING_EFFORT. Default max; set VARSITY_ROLE_REASONING_EFFORT in .env. Desired, not sent blindly: runtime clamps it to the deployment supported efforts discovery recorded in the storage registry (issue #221).')
 @allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 param roleReasoningEffort string = 'max'
 
@@ -223,21 +219,6 @@ var builderEffort = builderReasoningEffort != '' ? builderReasoningEffort : role
 var reviewerEffort = reviewerReasoningEffort != '' ? reviewerReasoningEffort : roleReasoningEffort
 var auditorEffort = auditorReasoningEffort != '' ? auditorReasoningEffort : roleReasoningEffort
 
-@description('Foundry deployment for the trajectory judge, independent of the reviewer; wired to VARSITY_JUDGE_MODEL on the task app and rollback task job. Empty = the default judge model (judgeDeployment below, parity-pinned to JUDGE_DEFAULT_DEPLOYMENT in varsity/agents.py, issue #241).')
-param judgeModel string = ''
-
-// Structural copy of the default judge model name, same
-// parity pin as roleDeployment above.
-var judgeDeployment = judgeModel != '' ? judgeModel : 'gpt-6.3-astra'
-
-@description('Desired reasoning effort for the trajectory judge; wired to VARSITY_JUDGE_REASONING_EFFORT on the task app and rollback task job. Clamped to the judge deployment supported efforts like the roles.')
-@allowed(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-param judgeReasoningEffort string = 'medium'
-
-@description('Provider for the trajectory judge (issue #261), wired to VARSITY_JUDGE_PROVIDER; independent of the role provider like the judge model.')
-@allowed(['foundry', 'nvidia-nim'])
-param judgeProvider string = 'foundry'
-
 // The NIM secret reference and grant exist only when a
 // selection actually names NIM, so a Foundry-only deploy never
 // requires the nvidia-nim-api-key secret to exist.
@@ -246,7 +227,6 @@ var nimSelected = contains([
   builderProviderName
   reviewerProviderName
   auditorProviderName
-  judgeProvider
 ], 'nvidia-nim')
 
 @description('Builder/role harness tuning (issue #244), wired to the VARSITY_BUILDER_* / VARSITY_ROLE_*_RETRIES / VARSITY_CONNECTION_RETRY_* task env vars. Defaults are exactly the values live before they became config; a changed value is a tuning decision from live-run evidence, validated fail-loud at agent build. None is a spend limit: tooling never enforces spending, the dollar gate alone does.')
@@ -269,13 +249,6 @@ param roleOutputRetries string = '1'
 param connectionRetryMaxAttempts string = '3'
 param connectionRetryInitialDelaySeconds string = '0.1'
 param connectionRetryMaxDelaySeconds string = '0.1'
-@description('Trajectory judge trigger: builder spend (USD) since last verdict before evaluating; wired to VARSITY_JUDGE_SPEND_THRESHOLD_USD. Default preserves the owner Dec 24, 2026 $0.20; runtime validates positive and fails loud (issue #240).')
-param judgeSpendThresholdUsd string = '0.20'
-@description('Trajectory judge trajectory window in tokens; wired to VARSITY_JUDGE_WINDOW_TOKENS. Default preserves 20000; runtime validates positive and fails loud (issue #240).')
-param judgeWindowTokens string = '20000'
-@description('Trajectory judge cadence: evaluate every N threshold-qualified responses; wired to VARSITY_JUDGE_EVERY. Default preserves 1; runtime validates positive and fails loud (issue #240).')
-param judgeEvery string = '1'
-
 @description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
 param modelDeployments array = []
 
@@ -687,10 +660,6 @@ var sharedEnvBase = [
   { name: 'VARSITY_BUILDER_REASONING_EFFORT', value: builderEffort }
   { name: 'VARSITY_REVIEWER_REASONING_EFFORT', value: reviewerEffort }
   { name: 'VARSITY_AUDITOR_REASONING_EFFORT', value: auditorEffort }
-  { name: 'VARSITY_JUDGE', value: judge }
-  { name: 'VARSITY_JUDGE_MODEL', value: judgeDeployment }
-  { name: 'VARSITY_JUDGE_PROVIDER', value: judgeProvider }
-  { name: 'VARSITY_JUDGE_REASONING_EFFORT', value: judgeReasoningEffort }
   { name: 'VARSITY_BUILDER_COMPACTION_TOKENS', value: builderCompactionTokens }
   { name: 'VARSITY_BUILDER_LOOP_WINDOW', value: builderLoopWindow }
   { name: 'VARSITY_BUILDER_LOOP_REPEATED_CALL_THRESHOLD', value: builderLoopRepeatedCallThreshold }
@@ -707,9 +676,6 @@ var sharedEnvBase = [
   { name: 'VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS', value: connectionRetryMaxAttempts }
   { name: 'VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS', value: connectionRetryInitialDelaySeconds }
   { name: 'VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS', value: connectionRetryMaxDelaySeconds }
-  { name: 'VARSITY_JUDGE_SPEND_THRESHOLD_USD', value: judgeSpendThresholdUsd }
-  { name: 'VARSITY_JUDGE_WINDOW_TOKENS', value: judgeWindowTokens }
-  { name: 'VARSITY_JUDGE_EVERY', value: judgeEvery }
   { name: 'VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', value: estimateOutputBaseTokens }
   { name: 'VARSITY_ESTIMATE_INPUT_MULTIPLIER', value: estimateInputMultiplier }
   { name: 'VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', value: estimateInputSlackTokens }

@@ -1808,7 +1808,6 @@ def _stub_model_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
             },
         ),
         ("fault_router", Role.REVIEWER, {"fault_target": "build", "quote": "Bug"}),
-        ("judge", Role.JUDGE, {}),
     ],
 )
 async def test_connection_errors_retry_for_each_role(
@@ -1833,53 +1832,37 @@ async def test_connection_errors_retry_for_each_role(
     )
     agents = build_role_agents(
         gate,
-        AgentConfig(foundry_endpoint="https://example.invalid", judge_enabled=True),
+        AgentConfig(foundry_endpoint="https://example.invalid"),
         models=models,
     )
 
-    if agent_name == "judge":
-        root: Any = agents.builder.root_capability
-        judge: Any = next(
+    role_agent: Any = getattr(agents, agent_name)
+    deps = AdmissionDeps(admission_id="retry-adm", role=role)
+    if agent_name == "builder":
+        builder_root: Any = agents.builder.root_capability
+        retry_capability = next(
             capability
-            for capability in root.capabilities
-            if type(capability).__name__ == "_ChargedTrajectoryJudge"
+            for capability in builder_root.capabilities
+            if isinstance(capability, RetryOnModelErrors)
         )
-        context: Any = SimpleNamespace(
-            conversation_id="retry-conversation",
-            deps=AdmissionDeps(admission_id="retry-adm", role=Role.BUILDER),
+        role_agent = Agent(
+            models[Role.BUILDER],
+            deps_type=AdmissionDeps,
+            output_type=BuildReport,
+            capabilities=[gate.capability(), retry_capability],
         )
-        await gate.preflight_charge()
-        result, _ = await judge._judge_verdict(context, "retry", None)
-        assert type(result).__name__ == "AllGood"
-        charged_role = Role.JUDGE
+    result = await role_agent.run("retry", deps=deps)
+    if role is Role.PLANNER:
+        assert result.output.approach == "smallest change"
+    elif role is Role.BUILDER:
+        assert result.output.summary == "done"
+    elif role is Role.REVIEWER and agent_name == "reviewer":
+        assert result.output == APPROVE
+    elif role is Role.REVIEWER:
+        assert result.output.quote == "Bug"
     else:
-        role_agent: Any = getattr(agents, agent_name)
-        deps = AdmissionDeps(admission_id="retry-adm", role=role)
-        if agent_name == "builder":
-            builder_root: Any = agents.builder.root_capability
-            retry_capability = next(
-                capability
-                for capability in builder_root.capabilities
-                if isinstance(capability, RetryOnModelErrors)
-            )
-            role_agent = Agent(
-                models[Role.BUILDER],
-                deps_type=AdmissionDeps,
-                output_type=BuildReport,
-                capabilities=[gate.capability(), retry_capability],
-            )
-        result = await role_agent.run("retry", deps=deps)
-        if role is Role.PLANNER:
-            assert result.output.approach == "smallest change"
-        elif role is Role.BUILDER:
-            assert result.output.summary == "done"
-        elif role is Role.REVIEWER and agent_name == "reviewer":
-            assert result.output == APPROVE
-        elif role is Role.REVIEWER:
-            assert result.output.quote == "Bug"
-        else:
-            assert result.output.prescribed_change == "fix it"
-        charged_role = role
+        assert result.output.prescribed_change == "fix it"
+    charged_role = role
 
     assert calls == [1, 2]
     assert len(delays) == 1

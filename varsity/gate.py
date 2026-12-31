@@ -103,9 +103,8 @@ class _PricingBounds:
     The SpendLimits price callable sees only the response, so
     wrap_model_request -- which has the request messages and the
     role -- publishes the bounds here for the accrual it encloses.
-    A ContextVar, not instance state: judge evaluations and any
-    concurrent request run in their own tasks and must not read
-    another request's bounds.
+    A ContextVar, not instance state: concurrent requests run
+    in their own tasks and must not read another request's bounds.
     """
 
     input_bound: int
@@ -128,7 +127,9 @@ _PRICING_BOUNDS: ContextVar[_PricingBounds | None] = ContextVar(
 # the former per-role bounds exactly (planner/reviewer 16,384,
 # auditor 24,576, builder 32,768), and judge/diagnosis -- absent
 # from the old dict, silently falling back to its max -- are now
-# explicit at that same 32,768. Every Role is listed, so a new
+# explicit at that same 32,768. Judge/diagnosis are legacy ledger
+# roles only (no judge runs since issue #280); their ratios size
+# estimates for historical attribution, never a live request. Every Role is listed, so a new
 # role fails loud (KeyError, and the completeness test) instead
 # of silently inheriting a bound.
 _ROLE_OUTPUT_RATIO: dict[Role, Fraction] = {

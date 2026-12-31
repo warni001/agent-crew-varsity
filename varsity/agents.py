@@ -14,12 +14,8 @@ import json
 import logging
 import math
 import os
-import hashlib
-import secrets
-from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -44,7 +40,7 @@ from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.exceptions import ModelConnectionError
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
@@ -55,11 +51,10 @@ from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.trajectory_judge import AllGood, Steer, TrajectoryJudge
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
-from varsity.gate import AdmissionsBlockedError, SpendGate
+from varsity.gate import SpendGate
 from varsity.models import (
     AdmissionDeps,
     BuildReport,
@@ -78,25 +73,15 @@ from varsity.prices import (
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 _EFFORTS: frozenset[str] = frozenset(REASONING_EFFORTS)
-# Model name defaults have one home (issue #241): these two
-# constants. .env selection (VARSITY_ROLE_MODEL /
-# VARSITY_JUDGE_MODEL) overrides them; deploy.sh derives its
-# unset fallback from here instead of re-typing the names;
-# bicepparam and .env.example carry no default copy (empty /
+# Model name default has one home (issue #241): this constant.
+# .env selection (VARSITY_ROLE_MODEL) overrides it; deploy.sh
+# derives its unset fallback from here instead of re-typing the
+# name; bicepparam and .env.example carry no default copy (empty /
 # unset falls through). The one structural copy left is the
 # bicep var fallback in infra/main.bicep (a template applied
 # without deploy.sh still needs a literal); a parity test pins
-# it to these constants so drift fails the suite.
+# it to this constant so drift fails the suite.
 ROLE_DEFAULT_MODEL = "gpt-6-luna"
-JUDGE_DEFAULT_DEPLOYMENT = "gpt-6.3-astra"
-JUDGE_DEFAULT_EFFORT: ReasoningEffort = "medium"
-# Judge trigger defaults only when deploy config is absent
-# (issue #240): spend threshold owner Dec 24, 2026. Tuning is
-# VARSITY_JUDGE_SPEND_THRESHOLD_USD / _WINDOW_TOKENS / _EVERY
-# in .env, wired through deploy.sh/bicep like VARSITY_JUDGE.
-JUDGE_DEFAULT_SPEND_THRESHOLD_USD = Decimal("0.20")
-JUDGE_DEFAULT_WINDOW_TOKENS = 20_000
-JUDGE_DEFAULT_EVERY = 1
 
 PONYTAIL_PATH = Path(__file__).resolve().parents[1] / "ponytail.md"
 PONYTAIL_REVIEW_PATH = (
@@ -125,8 +110,7 @@ class HarnessConfig:
     agents. Structural choices stay in code: capability
     composition, dedupe instance sharing, no working_dir,
     sub_agents off, unrestricted_filesystem off, strict off,
-    max_image_side None (no cap), loop action nudge, judge
-    retries 0. None of these values is a spend limit: tooling
+    max_image_side None (no cap), loop action nudge. None of these values is a spend limit: tooling
     never enforces spending, the dollar gate alone does.
     """
 
@@ -344,16 +328,14 @@ def _connection_retry(
 # desired on a model whose ceiling is xhigh sends xhigh.
 # Max desired every pipeline role: the dollar gate bounds the
 # cost of thinking harder, and a weaker plan or prescription
-# wastes builder spend downstream of it. The trajectory judge
-# has its own effort.
+# wastes builder spend downstream of it.
 ROLE_DEFAULT_EFFORT: dict[Role, ReasoningEffort] = {
     Role.BUILDER: "max",
     Role.PLANNER: "max",
     Role.REVIEWER: "max",
     Role.AUDITOR: "max",
 }
-# All pipeline roles default to ROLE_DEFAULT_MODEL; the
-# trajectory judge has its own JUDGE_DEFAULT_DEPLOYMENT.
+# All pipeline roles default to ROLE_DEFAULT_MODEL.
 ROLE_DEFAULT_DEPLOYMENT: dict[Role, str] = {
     Role.BUILDER: ROLE_DEFAULT_MODEL,
     Role.PLANNER: ROLE_DEFAULT_MODEL,
@@ -471,7 +453,7 @@ class RoleModelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
-    # Empty only when no selected role/judge runs on Foundry
+    # Empty only when no selected role runs on Foundry
     # (issue #261 NIM-only selection); from_env enforces that.
     foundry_endpoint: str = ""
     nim_base_url: str = NIM_DEFAULT_BASE_URL
@@ -488,17 +470,7 @@ class AgentConfig:
     builder: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
     reviewer: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
     auditor: RoleModelConfig = RoleModelConfig(deployment=ROLE_DEFAULT_MODEL)
-    judge: RoleModelConfig = RoleModelConfig(
-        deployment=JUDGE_DEFAULT_DEPLOYMENT,
-        reasoning_effort=JUDGE_DEFAULT_EFFORT,
-    )
-    # Owner decision D3 (Dec 27, 2026): trajectory judge off by
-    # default; it re-earns its place via A/B (VARSITY_JUDGE=on).
-    judge_enabled: bool = False
     harness: HarnessConfig = field(default_factory=HarnessConfig)
-    judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD
-    judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS
-    judge_every: int = JUDGE_DEFAULT_EVERY
 
     @classmethod
     def from_env(
@@ -551,23 +523,6 @@ class AgentConfig:
                 reasoning_effort=cast(ReasoningEffort, effort),
             )
 
-        judge_deployment = values.get(
-            "VARSITY_JUDGE_MODEL", JUDGE_DEFAULT_DEPLOYMENT
-        ).strip()
-        if not judge_deployment:
-            raise ValueError("VARSITY_JUDGE_MODEL must not be blank")
-        judge_effort = values.get(
-            "VARSITY_JUDGE_REASONING_EFFORT", JUDGE_DEFAULT_EFFORT
-        ).strip().lower()
-        if judge_effort not in _EFFORTS:
-            raise ValueError(
-                "VARSITY_JUDGE_REASONING_EFFORT must be one of "
-                f"{sorted(_EFFORTS)}"
-            )
-        judge_switch = values.get("VARSITY_JUDGE", "off").strip().lower()
-        if judge_switch not in ("on", "off"):
-            raise ValueError("VARSITY_JUDGE must be on or off")
-        judge_provider = provider("VARSITY_JUDGE_PROVIDER")
         nim_base_url = values.get(
             "VARSITY_NIM_BASE_URL", NIM_DEFAULT_BASE_URL
         ).strip().rstrip("/")
@@ -581,55 +536,19 @@ class AgentConfig:
             )
         nim_api_key = values.get("VARSITY_NVIDIA_NIM_API_KEY", "").strip()
 
-        def judge_decimal(var: str, default: Decimal) -> Decimal:
-            raw = values.get(var)
-            if raw is None:
-                return default
-            try:
-                amount = Decimal(raw.strip())
-            except InvalidOperation:
-                raise ValueError(
-                    f"{var} must be a positive dollar amount, got {raw!r}"
-                ) from None
-            # Decimal() accepts NaN/Infinity; neither is a threshold.
-            if not amount.is_finite() or amount <= 0:
-                raise ValueError(
-                    f"{var} must be a positive dollar amount, got {raw!r}"
-                )
-            return amount
-
-        def judge_positive_int(var: str, default: int) -> int:
-            raw = values.get(var)
-            if raw is None:
-                return default
-            try:
-                amount = int(raw.strip())
-            except ValueError:
-                raise ValueError(
-                    f"{var} must be a positive integer, got {raw!r}"
-                ) from None
-            if amount <= 0:
-                raise ValueError(
-                    f"{var} must be a positive integer, got {raw!r}"
-                )
-            return amount
-
         roles = {
             role: role_config(role)
             for role in (
                 Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR
             )
         }
-        judge_enabled = judge_switch == "on"
         selected_providers = [c.provider for c in roles.values()]
-        if judge_enabled:
-            selected_providers.append(judge_provider)
         if "foundry" in selected_providers and not endpoint:
             raise ValueError("FOUNDRY_ENDPOINT is required for role agents")
         if "nvidia-nim" in selected_providers and not nim_api_key:
             raise ValueError(
                 "VARSITY_NVIDIA_NIM_API_KEY is required when a role "
-                "or the judge selects provider nvidia-nim (Key Vault "
+                "selects provider nvidia-nim (Key Vault "
                 "secret nvidia-nim-api-key, wired by bicep secretRef)"
             )
         return cls(
@@ -643,23 +562,7 @@ class AgentConfig:
             builder=roles[Role.BUILDER],
             reviewer=roles[Role.REVIEWER],
             auditor=roles[Role.AUDITOR],
-            judge=RoleModelConfig(
-                deployment=judge_deployment,
-                provider=judge_provider,
-                reasoning_effort=cast(ReasoningEffort, judge_effort),
-            ),
-            judge_enabled=judge_enabled,
             harness=HarnessConfig.from_env(values),
-            judge_spend_threshold_usd=judge_decimal(
-                "VARSITY_JUDGE_SPEND_THRESHOLD_USD",
-                JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
-            ),
-            judge_window_tokens=judge_positive_int(
-                "VARSITY_JUDGE_WINDOW_TOKENS", JUDGE_DEFAULT_WINDOW_TOKENS
-            ),
-            judge_every=judge_positive_int(
-                "VARSITY_JUDGE_EVERY", JUDGE_DEFAULT_EVERY
-            ),
         )
 
     def for_role(self, role: Role) -> RoleModelConfig:
@@ -668,7 +571,6 @@ class AgentConfig:
             Role.BUILDER: self.builder,
             Role.REVIEWER: self.reviewer,
             Role.AUDITOR: self.auditor,
-            Role.JUDGE: self.judge,
         }[role]
 
 
@@ -817,228 +719,13 @@ def _deployment_model(
     return OpenAIResponsesModel(deployment, provider=provider)
 
 
-# No output cap (owner, Dec 21): reasoning tokens count against
-# max_tokens; a 1,024 cap killed a builder run. The judge defaults to
-# Astra at medium effort; actual usage is charged at its deployment's
-# rates. Trigger numbers are deploy config (issue #240); the
-# JUDGE_DEFAULT_* values above apply only when config is absent.
-JUDGE_INSTRUCTIONS = """You are a trajectory judge reviewing a coding agent's run in progress.
-You are shown the most recent slice of its trajectory as JSON entries.
-Deliver exactly one verdict: all-good when the run is on track, or
-steer with a short, specific, actionable correction. Steering
-interrupts the running agent, so steer only when worth it.
-Review focus: rereading files that have not changed; context
-ballooning through large-file reads instead of grep or range reads;
-work drifting off the plan; claiming verification without running it."""
-
-
-# Harness shell housekeeping while a background command runs:
-# status/output/log_clears polling is not builder trajectory and
-# must not advance spend or trigger an evaluation (owner, Dec 23, 2026:
-# judge is useful, AllGood on polling is waste).
-_POLLING_MARKERS = (
-    ".pydantic-ai-harness/shell/",
-    "status.json",
-    "output.log",
-    "log_clears",
-)
-
-
-def _is_polling(text: str) -> bool:
-    return any(marker in text for marker in _POLLING_MARKERS)
-
-
-def _judge_worthy_digest(prompt: str) -> str:
-    """Digest of the trajectory with polling lines removed.
-
-    Equal digests across spend triggers mean nothing judge-worthy
-    happened since the last evaluation; skip the billed call.
-    """
-    kept = [line for line in prompt.splitlines() if not _is_polling(line)]
-    return hashlib.sha256("\n".join(kept).encode()).hexdigest()
-
-
-@dataclass(kw_only=True)
-class _ChargedTrajectoryJudge(TrajectoryJudge[AdmissionDeps]):
-    """TrajectoryJudge charged to the gate at actual usage.
-
-    Judge runs concurrently with builder; unresolved-flag request
-    path would collide, so: preflight cutoff/stop before, charge
-    actual provider usage after via SpendGate.charge_actual.
-    Failures log and skip, never kill the builder run.
-    """
-
-    gate: SpendGate
-    deployment: str
-    spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD
-    # The Harness hook is invoked only on threshold-qualified responses.
-    every: int = JUDGE_DEFAULT_EVERY
-    _last_evaluated: str | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _builder_spend_since_verdict: Decimal = field(
-        default=Decimal("0"), init=False, repr=False, compare=False
-    )
-    _pending_builder_spend: Decimal | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _queued_response: tuple[Any, Any, Any] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-
-    async def after_model_request(
-        self, ctx: Any, *, request_context: Any, response: Any
-    ) -> Any:
-        # Polling-only responses are not builder work and do not advance
-        # spend, even if their reported usage is large.
-        calls = [
-            part for part in response.parts if isinstance(part, ToolCallPart)
-        ]
-        if calls and all(_is_polling(str(part.args)) for part in calls):
-            return response
-
-        # Reuse the gate's request-pricing callback without charging twice.
-        price = self.gate.capability().price
-        if price is None:
-            raise RuntimeError("spend gate has no request price function")
-        request_spend = price(response)
-        if request_spend is None:
-            raise RuntimeError("spend gate did not price builder response")
-        self._builder_spend_since_verdict += request_spend
-        if self._builder_spend_since_verdict < self.spend_threshold_usd:
-            return response
-        if self._work is not None and self._work.state == "running":
-            # Preserve the latest trigger while an evaluation is in
-            # flight; a final builder response may be the last chance to
-            # judge the additional builder spend.
-            self._queued_response = (ctx, request_context, response)
-            return response
-
-        # Delegate only threshold-qualified responses to Harness. Its
-        # one-request cadence then supplies the existing window,
-        # digest, and in-flight evaluation behavior without adding a
-        # second trigger.
-        builder_spend = self._builder_spend_since_verdict
-        self._pending_builder_spend = builder_spend
-        try:
-            return await super().after_model_request(
-                ctx, request_context=request_context, response=response
-            )
-        finally:
-            if self._pending_builder_spend == builder_spend:
-                self._pending_builder_spend = None
-
-    async def _evaluate(
-        self,
-        ctx: RunContext[AdmissionDeps],
-        prompt: str,
-        usage_limits: UsageLimits | None,
-    ) -> None:
-        builder_spend = self._pending_builder_spend
-        self._pending_builder_spend = None
-        process_queued = True
-        try:
-            digest = _judge_worthy_digest(prompt)
-            if digest == self._last_evaluated:
-                _LOG.info(
-                    "trajectory judge evaluation skipped: "
-                    "nothing judge-worthy since last verdict"
-                )
-                if builder_spend is not None:
-                    ctx.usage.requests -= 1
-                return
-            self._last_evaluated = digest
-            try:
-                await self.gate.preflight_charge()
-            except AdmissionsBlockedError as exc:
-                _LOG.info("trajectory judge evaluation refused: %s", exc)
-                if builder_spend is not None:
-                    ctx.usage.requests -= 1
-                return
-            try:
-                await TrajectoryJudge._evaluate(self, ctx, prompt, usage_limits)
-            except Exception as exc:
-                _LOG.warning("trajectory judge evaluation failed: %s", exc)
-                return
-            if builder_spend is not None:
-                # Retain spend billed while this verdict ran for the next one.
-                self._builder_spend_since_verdict -= builder_spend
-        except CancelledError:
-            process_queued = False
-            raise
-        finally:
-            if process_queued:
-                await self._process_queued_response()
-
-    async def _process_queued_response(self) -> None:
-        queued = self._queued_response
-        self._queued_response = None
-        if queued is None:
-            return
-        if self._builder_spend_since_verdict < self.spend_threshold_usd:
-            return
-        ctx, request_context, response = queued
-
-        # The current evaluation is done, so let Harness schedule the saved
-        # response as the next evaluation instead of discarding it as busy.
-        self._work = None
-        builder_spend = self._builder_spend_since_verdict
-        self._pending_builder_spend = builder_spend
-        try:
-            await super().after_model_request(
-                ctx, request_context=request_context, response=response
-            )
-        except Exception as exc:
-            _LOG.warning("queued trajectory judge evaluation could not start: %s", exc)
-        finally:
-            if self._pending_builder_spend == builder_spend:
-                self._pending_builder_spend = None
-
-    async def _judge_verdict(
-        self,
-        ctx: RunContext[AdmissionDeps],
-        prompt: str,
-        usage_limits: UsageLimits | None,
-    ) -> tuple[Any, str]:
-        # Fresh usage so judge tokens are exact, uncontaminated by
-        # concurrent builder requests on ctx.usage.
-        usage = RunUsage()
-        try:
-            result: Any = await self._judge.run(
-                prompt,
-                output_type=[AllGood, Steer],
-                conversation_id=ctx.conversation_id,
-                usage=usage,
-                usage_limits=None,
-            )
-        finally:
-            if usage.input_tokens or usage.output_tokens:
-                await self.gate.charge_actual(
-                    ctx.deps, self.deployment, usage, role=Role.JUDGE
-                )
-        return result.output, secrets.token_hex(8)
-
-
-def _log_judge_verdict(verdict: Any) -> None:
-    _LOG.info("trajectory judge verdict %s", verdict)
-
-
 def build_builder_agent(
     model: Model,
     *,
     gate: SpendGate | None = None,
     settings: OpenAIResponsesModelSettings | OpenAIChatModelSettings | None = None,
-    judge_model: Model | None = None,
-    judge_deployment: str = JUDGE_DEFAULT_DEPLOYMENT,
-    judge_reasoning_effort: ReasoningEffort = JUDGE_DEFAULT_EFFORT,
-    judge_settings: (
-        OpenAIResponsesModelSettings | OpenAIChatModelSettings | None
-    ) = None,
     output_type: Any = BuildReport,
     harness: HarnessConfig | None = None,
-    judge_spend_threshold_usd: Decimal = JUDGE_DEFAULT_SPEND_THRESHOLD_USD,
-    judge_window_tokens: int = JUDGE_DEFAULT_WINDOW_TOKENS,
-    judge_every: int = JUDGE_DEFAULT_EVERY,
 ) -> Agent[AdmissionDeps, BuildReport]:
     """The builder exactly as the pipeline runs it; canary swaps only the model.
 
@@ -1058,34 +745,6 @@ def build_builder_agent(
         capabilities.append(gate_capability)
         # No budget reporting: gate enforces silently, no role
         # thinks about money (owner, Dec 25, 2026).
-        if judge_model is not None:
-            # Judge only with a gate: a billable judge must never
-            # pair with the gate=None scripted canary.
-            capabilities.append(
-                _ChargedTrajectoryJudge(
-                    gate=gate,
-                    deployment=judge_deployment,
-                    spend_threshold_usd=judge_spend_threshold_usd,
-                    every=judge_every,
-                    agent=Agent(
-                        judge_model,
-                        instructions=JUDGE_INSTRUCTIONS,
-                        model_settings=judge_settings
-                        if judge_settings is not None
-                        else OpenAIResponsesModelSettings(
-                            openai_reasoning_effort=judge_reasoning_effort,
-                            thinking_summary=True,
-                        ),
-                        retries=0,
-                        capabilities=[
-                            _connection_retry(tuning),
-                            _LogNarration(Role.JUDGE),
-                        ],
-                    ),
-                    window=judge_window_tokens,
-                    on_verdict=_log_judge_verdict,
-                )
-            )
     # Same instance in both places: CompactionThreshold asks that
     # exact capability object to compact, and the run only honors
     # requests for capabilities it actually holds. A dedupe instance
@@ -1355,21 +1014,6 @@ def build_role_agents(
             return NativeOutput(default, strict=True)
         return default
 
-    judge_model: Model | None = None
-    judge_settings: (
-        OpenAIResponsesModelSettings | OpenAIChatModelSettings | None
-    ) = None
-    if gate is not None and config.judge_enabled:
-        reviewer_model = resolved[Role.REVIEWER]
-        if isinstance(reviewer_model, (OpenAIResponsesModel, OpenAIChatModel)):
-            # Judge provider by its own selection; reviewer host
-            # may differ (chat vs responses, Foundry vs NIM).
-            judge_model = _provider_model(config, config.judge)
-            judge_settings = settings_for(Role.JUDGE, judge_model)
-        else:
-            # Explicit test models have no provider routing.
-            judge_model = reviewer_model
-
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
     return RoleAgents(
         planner=Agent(
@@ -1393,15 +1037,8 @@ def build_role_agents(
             resolved[Role.BUILDER],
             gate=gate,
             settings=settings(Role.BUILDER),
-            judge_model=judge_model,
-            judge_deployment=config.judge.deployment,
-            judge_reasoning_effort=config.judge.reasoning_effort,
-            judge_settings=judge_settings,
             output_type=output_for(Role.BUILDER, BuildReport),
             harness=config.harness,
-            judge_spend_threshold_usd=config.judge_spend_threshold_usd,
-            judge_window_tokens=config.judge_window_tokens,
-            judge_every=config.judge_every,
         ),
         reviewer=Agent(
             resolved[Role.REVIEWER],

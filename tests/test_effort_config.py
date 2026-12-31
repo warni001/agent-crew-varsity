@@ -93,8 +93,7 @@ def test_no_supported_at_or_below_desired_fails_loud() -> None:
 
 def test_agent_build_clamps_real_model_settings() -> None:
     # Real model construction (no network): desired max on an
-    # xhigh-ceiling deployment reaches settings as xhigh; the
-    # judge's desired max clamps the same way.
+    # xhigh-ceiling deployment reaches settings as xhigh.
     mini = RoleModelConfig(deployment="mini-like", reasoning_effort="max")
     config = AgentConfig(
         foundry_endpoint="https://foundry.example.cognitiveservices.azure.com/",
@@ -102,7 +101,6 @@ def test_agent_build_clamps_real_model_settings() -> None:
             "mini-like", ["none", "low", "medium", "high", "xhigh"]
         ),
         planner=mini, builder=mini, reviewer=mini, auditor=mini,
-        judge=mini, judge_enabled=True,
     )
     gate = SpendGate(
         InMemorySpendStore(), config.registry, task_cap_usd=Decimal("3")
@@ -112,12 +110,6 @@ def test_agent_build_clamps_real_model_settings() -> None:
                   agents.auditor):
         settings: Any = agent.model_settings
         assert settings["openai_reasoning_effort"] == "xhigh"
-    builder_root: Any = agents.builder.root_capability
-    judge = next(
-        c for c in builder_root.capabilities
-        if type(c).__name__ == "_ChargedTrajectoryJudge"
-    )
-    assert judge._judge.model_settings["openai_reasoning_effort"] == "xhigh"
 
 
 def test_agent_build_unknown_capability_fails_loud() -> None:
@@ -146,9 +138,6 @@ def test_role_effort_config_fallback_chain() -> None:
     )
     for config in (role.planner, role.builder, role.reviewer, role.auditor):
         assert config.reasoning_effort == "high"
-    # Judge effort stays independent of the role setting.
-    assert role.judge.reasoning_effort == "medium"
-
     override = AgentConfig.from_env(
         {
             **_ENV,
@@ -178,7 +167,6 @@ def test_invalid_role_effort_names_the_variable() -> None:
 def test_effort_wiring_deploy_surfaces() -> None:
     example = (_ROOT / ".env.example").read_text()
     assert "VARSITY_ROLE_REASONING_EFFORT=max" in example.splitlines()
-    assert "VARSITY_JUDGE_REASONING_EFFORT=medium" in example.splitlines()
     deploy = (_ROOT / "infra" / "deploy.sh").read_text()
     for var in (
         "VARSITY_ROLE_REASONING_EFFORT",
@@ -186,8 +174,6 @@ def test_effort_wiring_deploy_surfaces() -> None:
         "VARSITY_BUILDER_REASONING_EFFORT",
         "VARSITY_REVIEWER_REASONING_EFFORT",
         "VARSITY_AUDITOR_REASONING_EFFORT",
-        "VARSITY_JUDGE",
-        "VARSITY_JUDGE_REASONING_EFFORT",
     ):
         # Allowlisted for .env parsing and blank-unset before
         # bicepparam defaults apply.
@@ -199,12 +185,8 @@ def test_effort_wiring_deploy_surfaces() -> None:
         "readEnvironmentVariable('VARSITY_ROLE_REASONING_EFFORT', 'max')"
         in param
     )
-    assert (
-        "param judgeReasoningEffort = "
-        "readEnvironmentVariable('VARSITY_JUDGE_REASONING_EFFORT', 'medium')"
-        in param
-    )
-    assert "param judge = readEnvironmentVariable('VARSITY_JUDGE', 'off')" in param
+    # Issue #280: the judge params are gone from the template.
+    assert "VARSITY_JUDGE" not in param
 
 
 # --- discovery derivation ---
@@ -230,7 +212,7 @@ def test_discovery_derives_supported_efforts_from_profile() -> None:
 
 
 def test_discovery_unknown_model_derivation() -> None:
-    # Newer than the pinned profile (judge deployment shape):
+    # Newer than the pinned profile (second deployment shape):
     # responses derives low..xhigh, chat the full range.
     assert _supported_efforts(_model("gpt-9.9-astra"), "responses") == [
         "low", "medium", "high", "xhigh",
@@ -313,8 +295,8 @@ def test_resolve_backfills_missing_capability_only() -> None:
         {
             "VARSITY_ROLE_MODEL": "known-a",
             "VARSITY_ROLE_CAPACITY": "20",
-            "VARSITY_JUDGE_MODEL": "known-judge",
-            "VARSITY_JUDGE_CAPACITY": "10",
+            "VARSITY_AUDITOR_MODEL": "known-judge",
+            "VARSITY_AUDITOR_CAPACITY": "10",
         },
         location="testloc",
         foundry=foundry,

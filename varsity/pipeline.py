@@ -41,6 +41,7 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
 from varsity.agents import NO_USAGE_LIMITS, RoleAgents, run_role_streamed
 from varsity.canary_issue import format_marker, is_canonical_issue
+from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
@@ -877,6 +878,11 @@ class _State:
     # (issue #274 part 2): pushes to its branch are gated. A PR
     # this run creates is not adopted and needs no gate.
     pr_adopted: bool = False
+    # Issue #284: the adopted PR's stored plan was made against a
+    # different issue body than the current one; resume must
+    # discard the stale plan and re-plan instead of verifying
+    # against the old scope.
+    plan_stale: bool = False
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
@@ -970,6 +976,8 @@ class Pipeline:
             )
             state.pr = open_prs[0] if open_prs else None
             state.pr_adopted = state.pr is not None
+            if state.pr is not None:
+                state.plan_stale = await self._plan_is_stale(state)
             self._stage(state, "admission", "checks passed")
             self._stage(state, "workspace", "start")
             workspace = await self.workspace_factory(admission)
@@ -1004,11 +1012,48 @@ class Pipeline:
             if workspace is not None:
                 await workspace.close()
 
+    async def _plan_is_stale(self, state: _State) -> bool:
+        """Issue #284: True when the adopted PR's plan was posted
+        against a different issue body than the current one.
+
+        The plan comment carries the digest of the issue title +
+        body it was planned from (see _post_plan). No stored hash
+        (plans posted before this feature) resumes exactly as
+        before: there is nothing to compare, so nothing is
+        discarded on suspicion.
+        """
+        assert state.issue is not None
+        comments = await self.github.list_issue_comments(
+            state.admission.repo, state.issue.number
+        )
+        stored: str | None = None
+        for comment in comments:
+            for match in re.finditer(
+                r"Plan body hash: ([0-9a-f]{64})", comment.body
+            ):
+                stored = match.group(1)
+        if stored is None:
+            return False
+        current = generation_digest(state.issue.title, state.issue.body)
+        if stored != current:
+            _LOG.info(
+                "plan stale admission=%s stored_hash=%s current_hash=%s; "
+                "discarding adopted plan and re-planning",
+                state.admission.admission_id,
+                stored,
+                current,
+            )
+            return True
+        return False
+
     async def _run_cycles(
         self, state: _State, workspace: GitWorkspace
     ) -> TaskOutcome:
         admission = state.admission
-        verify_only = state.pr is not None
+        # A stale plan (issue body changed since it was posted)
+        # is discarded: the run plans and builds from the current
+        # body instead of verify-only against the old scope.
+        verify_only = state.pr is not None and not state.plan_stale
         build_needed = not verify_only
         plan_needed = not verify_only
         findings: list[str] = []
@@ -1332,7 +1377,9 @@ class Pipeline:
         await self.github.create_issue_comment(
             state.admission.repo,
             state.issue.number,
-            f"## Crew plan — cycle {cycle}\n\n{plan_text}\n",
+            f"## Crew plan — cycle {cycle}\n\n{plan_text}\n\n"
+            f"Plan body hash: "
+            f"{generation_digest(state.issue.title, state.issue.body)}\n",
         )
 
     async def _post_verdict(

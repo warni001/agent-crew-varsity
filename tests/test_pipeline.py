@@ -37,6 +37,7 @@ from varsity.agents import (
     load_ponytail_review_text,
     load_ponytail_text,
 )
+from varsity.control import generation_digest
 from varsity.fence import (
     AdmissionRefusedError,
     InMemoryFenceStore,
@@ -2185,3 +2186,76 @@ async def test_single_attempt_success_logs_one_record(
     records = _attempt_records(caplog)
     assert len(records) == 1
     assert "attempt=1/3" in records[0] and "outcome=success" in records[0]
+
+
+# --- Issue #284: scope change on resume -----------------------------------
+
+
+def _plan_comment(body_hash: str) -> Comment:
+    return Comment.model_validate(
+        {
+            "body": (
+                "## Crew plan — cycle 1\n\nApproach: x\n\n"
+                f"Plan body hash: {body_hash}\n"
+            ),
+            "user": {"login": "agent-crew-varsity[bot]"},
+            "created_at": "2026-12-15T08:00:00Z",
+        }
+    )
+
+
+async def test_resume_with_changed_body_discards_plan_and_replans(
+    tmp_path: Path,
+) -> None:
+    # The adopted PR's plan was posted against an older issue
+    # body: resume re-plans (and rebuilds) from the current body
+    # instead of verify-only against the stale scope.
+    stale = generation_digest("Fix x", "the old body")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(stale)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer"]
+
+
+async def test_resume_with_unchanged_body_resumes_verify_only(
+    tmp_path: Path,
+) -> None:
+    # Stored hash matches the current body (FakeGitHub's issue is
+    # title "Fix x", body "Make x work"): resume is exactly the
+    # pre-#284 verify-only path.
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(current)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]
+
+
+async def test_resume_without_stored_hash_resumes_verify_only(
+    tmp_path: Path,
+) -> None:
+    # Plans posted before #284 carry no hash: nothing to compare,
+    # resume exactly as before.
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[
+            Comment.model_validate(
+                {
+                    "body": "## Crew plan — cycle 1\n\nApproach: x\n",
+                    "user": {"login": "agent-crew-varsity[bot]"},
+                    "created_at": "2026-12-15T08:00:00Z",
+                }
+            )
+        ],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]

@@ -1028,6 +1028,13 @@ class Pipeline:
         )
         stored: str | None = None
         for comment in comments:
+            # Only the crew's own plan comments count (issue #289):
+            # anyone else quoting a hash line can neither suppress
+            # a needed replan nor trigger an unnecessary one.
+            if comment.user is None or comment.user.login != _AUTHOR_NAME:
+                continue
+            if not comment.body.startswith("## Crew plan"):
+                continue
             for match in re.finditer(
                 r"Plan body hash: ([0-9a-f]{64})", comment.body
             ):

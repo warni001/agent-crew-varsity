@@ -2259,3 +2259,49 @@ async def test_resume_without_stored_hash_resumes_verify_only(
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["reviewer"]
+
+
+def _human_hash_comment(body_hash: str) -> Comment:
+    return Comment.model_validate(
+        {
+            "body": f"Quoting the plan:\n\nPlan body hash: {body_hash}\n",
+            "user": {"login": "some-human"},
+            "created_at": "2026-12-15T09:00:00Z",
+        }
+    )
+
+
+async def test_human_hash_comment_does_not_suppress_replan(
+    tmp_path: Path,
+) -> None:
+    # Issue #289: the crew plan hash is stale, and a human comment
+    # quoting the current hash must not suppress the replan -- only
+    # crew plan comments count.
+    stale = generation_digest("Fix x", "the old body")
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(stale), _human_hash_comment(current)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["planner", "builder", "reviewer"]
+
+
+async def test_human_hash_comment_does_not_trigger_replan(
+    tmp_path: Path,
+) -> None:
+    # Issue #289: the crew plan hash matches the current body, and
+    # a human comment quoting a different hash must not trigger a
+    # replan either.
+    stale = generation_digest("Fix x", "the old body")
+    current = generation_digest("Fix x", "Make x work")
+    pipeline, _, calls, _ = make_pipeline(
+        tmp_path,
+        existing_pr=True,
+        comments=[_plan_comment(current), _human_hash_comment(stale)],
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert calls == ["reviewer"]

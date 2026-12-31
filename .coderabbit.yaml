@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # CodeRabbit configuration -- trial on this repo (owner, Dec 30, 2026).
 # Hired for material catches the crew reviewer and local gates miss,
 # not for nit coverage: mypy strict, the test suite, and the crew
@@ -33,8 +34,7 @@ knowledge_base:
       # so name it explicitly and apply it repo-wide. Per CodeRabbit
       # docs, a path instruction that mentions a file does NOT load
       # it -- filePatterns is the loading mechanism.
-      - files:
-          - "ponytail-review.md"
+      - files: "ponytail-review.md"
         applyTo: "**"
 chat:
   auto_reply: false

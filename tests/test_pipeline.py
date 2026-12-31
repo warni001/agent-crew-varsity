@@ -788,7 +788,22 @@ def test_ponytail_vendored_and_in_role_instructions() -> None:
 def test_parse_verdict_prose() -> None:
     assert parse_verdict_prose("Looks good. Ship.\nVerdict: Ship.") is True
     assert parse_verdict_prose("1. Bug\nVerdict: fix 1 and 3 first.") is False
-    for bad in ["no verdict here", "Verdict: maybe.", "Verdict: Ship.\nVerdict: fix 1 first."]:
+    # Only the final nonblank line counts: an earlier Verdict line,
+    # quoted or superseded, is not the verdict.
+    assert parse_verdict_prose(
+        "Verdict: fix 1 first.\nOn reflection, the fix is in.\nVerdict: Ship."
+    ) is True
+    assert parse_verdict_prose(
+        "Verdict: Ship.\nVerdict: fix 1 first."
+    ) is False
+    for bad in [
+        "no verdict here",
+        "Verdict: maybe.",
+        "",
+        # A verdict followed by more prose is not final.
+        "Verdict: Ship.\nWait, one more thing.",
+        "Verdict: Ship.\nShip.",
+    ]:
         with pytest.raises(PipelineStall):
             parse_verdict_prose(bad)
 

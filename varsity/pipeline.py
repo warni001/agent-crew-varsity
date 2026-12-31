@@ -873,6 +873,10 @@ class _State:
     issue: Issue | None = None
     plan: Plan | None = None
     pr: PullRequest | None = None
+    # True only for a PR that already existed at admission
+    # (issue #274 part 2): pushes to its branch are gated. A PR
+    # this run creates is not adopted and needs no gate.
+    pr_adopted: bool = False
     head_sha: str | None = None
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
@@ -965,6 +969,7 @@ class Pipeline:
                 admission.repo, admission.branch
             )
             state.pr = open_prs[0] if open_prs else None
+            state.pr_adopted = state.pr is not None
             self._stage(state, "admission", "checks passed")
             self._stage(state, "workspace", "start")
             workspace = await self.workspace_factory(admission)
@@ -1105,6 +1110,7 @@ class Pipeline:
             state.tested_fingerprint = test.tested_fingerprint
 
             await self._check_not_cancelled(state)
+            await self._gate_adopted_pr_push(state)
             await workspace.push(admission.branch)
             await self._ensure_pr(state)
 
@@ -1349,6 +1355,60 @@ class Pipeline:
         await self.github.create_issue_comment(
             state.admission.repo, state.pr.number, body
         )
+
+    async def _gate_adopted_pr_push(self, state: _State) -> None:
+        """Gate a head-changing push on an adopted PR (#274 part 2).
+
+        Unlike _ensure_draft (best-effort, for the repair loop),
+        this gate is authoritative and fail-closed: the PR is
+        re-read, and the push proceeds only if it is open (not
+        merged, not closed), on the expected head branch and base
+        (_read_pr verifies shape), not auto-merge armed, and
+        verified draft. A ready PR is converted to draft and
+        re-read to verify draft, like the canary draft proof in
+        _ship. Any other state, or a convert that fails or cannot
+        be verified, stalls before the push -- never push first
+        and check later. A PR created by this run is not adopted
+        and is not gated.
+        """
+        if not state.pr_adopted:
+            return
+        assert state.pr is not None
+        pr = await self._read_pr(state)
+        if pr.is_merged or pr.is_closed:
+            raise PipelineStall(
+                f"adopted PR #{pr.number} is "
+                f"{'merged' if pr.is_merged else 'closed'}; "
+                "refusing to push to its branch"
+            )
+        if pr.auto_merge_armed:
+            raise PipelineStall(
+                f"adopted PR #{pr.number} is auto-merge armed; "
+                "refusing to push to its branch"
+            )
+        if not pr.draft:
+            await self._check_not_cancelled(state)
+            try:
+                await self.github.convert_pull_request_to_draft(
+                    state.admission.repo, pr.number
+                )
+            except Exception as exc:
+                raise PipelineStall(
+                    f"adopted PR #{pr.number} could not be "
+                    f"converted to draft before push: {exc}"
+                ) from exc
+            pr = await self._read_pr(state)
+            if (
+                pr.is_merged
+                or pr.is_closed
+                or pr.auto_merge_armed
+                or not pr.draft
+            ):
+                raise PipelineStall(
+                    f"adopted PR #{pr.number} could not be verified "
+                    "open, unarmed, and draft before push; "
+                    "refusing to push to its branch"
+                )
 
     async def _ensure_pr(self, state: _State) -> None:
         """Open/update the draft PR. Called only after tests pass."""

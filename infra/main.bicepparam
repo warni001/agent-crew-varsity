@@ -26,8 +26,8 @@ param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1
 // before compiling this file and refuses the tag form, so an
 // unset variable fails the compile loud rather than deploying
 // a placeholder image.
-param containerImage = readEnvironmentVariable('VARSITY_IMAGE')
-param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE')
+param containerImage = readEnvironmentVariable('VARSITY_IMAGE', '')
+param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', '')
 // Rust sandbox image: deploy.sh passes it as a --parameters
 // override when the Rust sandbox is selected (the only case the
 // value is used); the empty fallback exists only so this file

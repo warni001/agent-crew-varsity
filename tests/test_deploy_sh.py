@@ -9,6 +9,7 @@ argument, and the store must use --file with -o none.
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 _DEPLOY_SH = Path(__file__).parents[1] / "infra" / "deploy.sh"
@@ -792,6 +793,9 @@ def _lease_stub(tmp_path: Path, stub_bin: Path) -> Path:
     stub.write_text(
         "#!/usr/bin/env bash\n"
         'echo "$1" >> "$LEASE_LOG"\n'
+        'if [ "$1" = renew ] && [ "${LEASE_RENEW_STATE:-ok}" = fail ]; then\n'
+        "  exit 1\n"
+        "fi\n"
         'if [ "$1" = acquire ]; then\n'
         '  case "${LEASE_STATE:-free}" in\n'
         "    live-foreign)\n"
@@ -820,6 +824,8 @@ def _lease_harness(source: str, tmp_path: Path, *, fail_az: bool) -> Path:
         "LEASE_BIN=\"$LEASE_STUB\"\n"
         "LEASE_OWNER=deploy-test-1\n"
         "LEASE_ACQUIRED=false\n"
+        "LEASE_RENEWER_PID=\n"
+        + _extract_function(source, "stop_lease_renewer")
         + _extract_function(source, "release_deployment_lease")
         + _extract_function(source, "acquire_deployment_lease")
         + "trap release_deployment_lease EXIT\n"
@@ -918,6 +924,110 @@ def test_deploy_sh_takes_over_expired_lease(tmp_path: Path) -> None:
     assert "ci-deploy-roll" in result.stderr
     assert "group create" in az_calls
     assert calls == ["acquire", "release"]
+
+
+def _run_renewer_case(
+    tmp_path: Path, *, renew_state: str,
+) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+    # Renewer harness: real lease functions extracted from
+    # deploy.sh, LEASE_BIN stubbed, and `sleep` stubbed to a
+    # fraction of a second so the renewer fires inside the test
+    # (the interval value itself is irrelevant to the loop).
+    source = _DEPLOY_SH.read_text()
+    stub_bin = tmp_path / f"renewer-bin-{renew_state}"
+    stub_bin.mkdir()
+    az = stub_bin / "az"
+    az.write_text("#!/usr/bin/env bash\nexit 0\n")
+    az.chmod(0o755)
+    _lease_stub(tmp_path, stub_bin)
+    harness = tmp_path / f"renewer-harness-{renew_state}.sh"
+    harness.write_text(
+        "set -eu\n"
+        'export PATH="$STUB_BIN:$PATH"\n'
+        "RESOURCE_GROUP=rg-test\n"
+        "LEASE_BIN=\"$LEASE_STUB\"\n"
+        "LEASE_OWNER=deploy-test-1\n"
+        "LEASE_ACQUIRED=false\n"
+        "LEASE_RENEWER_PID=\n"
+        "LEASE_RENEW_INTERVAL_SECS=300\n"
+        "sleep() { command sleep 0.05; }\n"
+        + _extract_function(source, "stop_lease_renewer")
+        + _extract_function(source, "release_deployment_lease")
+        + _extract_function(source, "acquire_deployment_lease")
+        + _extract_function(source, "renew_deployment_lease_loop")
+        + _extract_function(source, "start_lease_renewer")
+        + "trap release_deployment_lease EXIT\n"
+        + "acquire_deployment_lease || exit 1\n"
+        + "start_lease_renewer\n"
+        + "command sleep 0.3\n"
+        + "az group create --name rg-test --location westus3 -o none\n"
+    )
+    lease_log = tmp_path / f"renewer-lease-{renew_state}.log"
+    env = dict(os.environ)
+    env.update(
+        STUB_BIN=str(stub_bin),
+        LEASE_LOG=str(lease_log),
+        LEASE_STATE="free",
+        LEASE_RENEW_STATE=renew_state,
+        LEASE_STUB=str(stub_bin / "lease-stub.sh"),
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], env=env, capture_output=True,
+        text=True, check=False,
+    )
+    calls = lease_log.read_text().split() if lease_log.exists() else []
+    return result, calls, lease_log
+
+
+def test_deploy_sh_renewer_starts_after_acquire_stops_before_release(
+    tmp_path: Path,
+) -> None:
+    # Issue #234 renewal: after acquire the renewer renews while
+    # the deploy runs; the EXIT trap kills it before release, so
+    # no renew lands after release (the log stays stable once
+    # the harness has exited -- an orphaned renewer would keep
+    # appending).
+    result, calls, lease_log = _run_renewer_case(
+        tmp_path, renew_state="ok",
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == "acquire"
+    assert "renew" in calls
+    assert calls[-1] == "release"
+    last_renew = max(i for i, call in enumerate(calls) if call == "renew")
+    assert last_renew < len(calls) - 1
+    settled = lease_log.read_text()
+    time.sleep(0.3)
+    assert lease_log.read_text() == settled
+
+
+def test_deploy_sh_renew_failure_warns_without_failing_deploy(
+    tmp_path: Path,
+) -> None:
+    result, calls, _ = _run_renewer_case(tmp_path, renew_state="fail")
+    assert result.returncode == 0, result.stderr
+    assert "renew" in calls
+    assert "warning: deployment lease renew failed" in result.stderr
+    assert calls[-1] == "release"
+
+
+def test_deploy_sh_renewer_wiring_static() -> None:
+    source = _DEPLOY_SH.read_text()
+    release = _extract_function(source, "release_deployment_lease")
+    # The trap stops the renewer before it releases.
+    assert release.index("stop_lease_renewer") < release.index(
+        "release --resource-group"
+    )
+    # The renewer starts only after a successful acquire, and the
+    # interval derives from the reconciler's LEASE_DURATION.
+    assert source.index("acquire_deployment_lease || exit 1") < source.index(
+        "\n  start_lease_renewer\n"
+    )
+    assert "LEASE_DURATION" in source
+    assert "total_seconds() // 3" in source
+    loop = _extract_function(source, "renew_deployment_lease_loop")
+    assert "renew --resource-group" in loop
+    assert "warning: deployment lease renew failed" in loop
 
 
 def test_deploy_sh_lease_wiring_static() -> None:

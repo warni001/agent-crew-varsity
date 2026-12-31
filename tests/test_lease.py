@@ -1,11 +1,12 @@
-"""lease.py: acquire/release the deployment-ownership lease (#234).
+"""lease.py: acquire/renew/release the deployment-ownership lease (#234).
 
 deploy.sh honours the reconciler's manifest-row lease via
 scripts/lease.py. These tests exercise the CLI helpers against a
 fake az runner (no Azure): defer without mutation on a live
 foreign lease, acquire a free lease for the reconciler's
 15-minute duration, take over an expired lease preserving every
-other manifest field, and release only the holder's lease.
+other manifest field, renew only the holder's lease, and release
+only the holder's lease.
 """
 
 import importlib.util
@@ -62,6 +63,11 @@ def _release(state: dict[str, Any], owner: str = "deploy-test") -> int:
     return code
 
 
+def _renew(state: dict[str, Any], owner: str = "deploy-test") -> int:
+    code: int = lease.renew(_runner(state), "rg", owner, lambda: NOW)
+    return code
+
+
 def test_free_lease_acquired_for_the_reconciler_duration() -> None:
     state = _state()
     assert _acquire(state) == 0
@@ -115,6 +121,39 @@ def test_own_live_lease_is_renewed_not_deferred() -> None:
     }
     assert _acquire(state) == 0
     assert state["manifest"]["lock_owner"] == "deploy-test"
+
+
+def test_renew_extends_expiry_for_the_holder() -> None:
+    state = _state()
+    state["manifest"] = {
+        "lock_owner": "deploy-test",
+        "lock_expires": (NOW + timedelta(minutes=2)).isoformat(),
+        "desired": {"runtime": "img"},
+    }
+    assert _renew(state) == 0
+    manifest = state["manifest"]
+    assert manifest["lock_owner"] == "deploy-test"
+    # Extended by the reconciler's own duration, not a new literal.
+    assert manifest["lock_expires"] == (
+        NOW + lease._reconcile.LEASE_DURATION
+    ).isoformat()
+    # Every field deploy.sh does not own survives byte-identical.
+    assert json.dumps(manifest["desired"], sort_keys=True) == '{"runtime": "img"}'
+
+
+def test_renew_refuses_for_a_non_holder_without_writing() -> None:
+    state = _state()
+    state["manifest"] = {
+        "lock_owner": "ci-deploy-roll",
+        "lock_expires": (NOW + timedelta(minutes=10)).isoformat(),
+        "desired": {"runtime": "img"},
+    }
+    before = json.dumps(state["manifest"], sort_keys=True)
+    assert _renew(state) != 0
+    # Nothing written: the manifest is untouched and no az
+    # mutation was invoked.
+    assert json.dumps(state["manifest"], sort_keys=True) == before
+    assert not any("insert" in " ".join(cmd) for cmd in state["calls"])
 
 
 def test_release_clears_only_the_holders_lease() -> None:

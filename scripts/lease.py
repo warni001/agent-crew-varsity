@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Acquire/release the deployment-ownership lease for deploy.sh (#234).
+"""Acquire/renew/release the deployment-ownership lease for deploy.sh (#234).
 
 deploy.sh honours the same manifest-row lease (lock_owner/
 lock_expires) the reconciler uses: acquire before any Azure
 mutation, defer (exit nonzero) while a live foreign lease stands,
-take over an expired lease, release on exit. The manifest
-read/write and the defer/takeover/release semantics live in
-reconcile_apps.py -- nothing restated here, and the 15-minute
-duration is reconcile_apps.LEASE_DURATION, the reconciler's own.
+take over an expired lease, renew while this run still holds it,
+release on exit. The manifest read/write and the
+defer/takeover/release semantics live in reconcile_apps.py --
+nothing restated here, and the 15-minute duration is
+reconcile_apps.LEASE_DURATION, the reconciler's own.
 
-Exit codes: 0 acquired / released / nothing to release, 1 deferred
-or failed. Fail closed: an unreadable manifest defers, never
-assumes free.
+Exit codes: 0 acquired / renewed / released / nothing to
+release, 1 deferred or failed. Fail closed: an unreadable
+manifest defers, never assumes free.
 
 shortcut: lease is advisory, no CAS; upgrade to ETag CAS when a
 second manual deployer exists.
@@ -79,6 +80,32 @@ def acquire(runner: Runner, rg: str, owner: str, now: Now) -> int:
     return 0
 
 
+def renew(runner: Runner, rg: str, owner: str, now: Now) -> int:
+    # Only the current holder renews: a takeover after expiry
+    # belongs to the new holder, and a non-holder writes nothing.
+    try:
+        manifest = _reconcile.manifest_read(runner, rg)
+    except Exception as exc:
+        print(f"error: cannot read release manifest ({exc}); "
+              "fail closed -- lease not renewed.", file=sys.stderr)
+        return 1
+    if manifest.get("lock_owner") != owner:
+        print(f"error: lease not held by {owner}; not renewed.",
+              file=sys.stderr)
+        return 1
+    record = {**manifest,
+              "lock_expires": (now() + _reconcile.LEASE_DURATION).isoformat()}
+    try:
+        _reconcile.manifest_write(runner, rg, record, now)
+    except Exception as exc:
+        print(f"error: cannot write release manifest ({exc}); "
+              "lease not renewed.", file=sys.stderr)
+        return 1
+    print(f"deployment lease renewed: {owner} until "
+          f"{record['lock_expires']}")
+    return 0
+
+
 def release(runner: Runner, rg: str, owner: str, now: Now) -> int:
     # Only this owner clears the lease: a takeover after expiry
     # belongs to the new holder.
@@ -101,7 +128,7 @@ def release(runner: Runner, rg: str, owner: str, now: Now) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("acquire", "release"):
+    for name in ("acquire", "renew", "release"):
         subparser = sub.add_parser(name)
         subparser.add_argument(
             "--resource-group", default=_reconcile.DEFAULT_RESOURCE_GROUP)
@@ -115,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "acquire":
             return acquire(runner, args.resource_group, args.owner, now)
+        if args.command == "renew":
+            return renew(runner, args.resource_group, args.owner, now)
         return release(runner, args.resource_group, args.owner, now)
     except Exception as exc:
         print(f"error: lease {args.command} failed: {exc}", file=sys.stderr)

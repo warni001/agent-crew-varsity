@@ -567,6 +567,11 @@ LEASE_BIN="${LEASE_BIN:-python3 $REPO_ROOT/scripts/lease.py}"
 LEASE_OWNER="deploy-$(date -u +%s)-$$"
 LEASE_ACQUIRED=false
 LEASE_RENEWER_PID=""
+# Grace between stopping the renewer and releasing: a renew call
+# already in flight when the trap kills the loop can still land
+# for a few seconds; release after it, so it cannot resurrect
+# the lease behind the release's back.
+LEASE_RELEASE_GRACE_SECS=5
 stop_lease_renewer() {
   if [ -n "${LEASE_RENEWER_PID:-}" ]; then
     kill "$LEASE_RENEWER_PID" 2>/dev/null || true
@@ -576,7 +581,10 @@ stop_lease_renewer() {
 }
 release_deployment_lease() {
   local _status=$?
-  stop_lease_renewer
+  if [ -n "${LEASE_RENEWER_PID:-}" ]; then
+    stop_lease_renewer
+    sleep "$LEASE_RELEASE_GRACE_SECS"
+  fi
   if [ "$LEASE_ACQUIRED" = true ]; then
     $LEASE_BIN release --resource-group "$RESOURCE_GROUP" \
       --owner "$LEASE_OWNER" \

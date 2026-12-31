@@ -950,6 +950,7 @@ def _run_renewer_case(
         "LEASE_ACQUIRED=false\n"
         "LEASE_RENEWER_PID=\n"
         "LEASE_RENEW_INTERVAL_SECS=300\n"
+        "LEASE_RELEASE_GRACE_SECS=5\n"
         "sleep() { command sleep 0.05; }\n"
         + _extract_function(source, "stop_lease_renewer")
         + _extract_function(source, "release_deployment_lease")
@@ -1014,10 +1015,14 @@ def test_deploy_sh_renew_failure_warns_without_failing_deploy(
 def test_deploy_sh_renewer_wiring_static() -> None:
     source = _DEPLOY_SH.read_text()
     release = _extract_function(source, "release_deployment_lease")
-    # The trap stops the renewer before it releases.
+    # The trap stops the renewer before it releases, with the
+    # in-flight grace between stop and release.
     assert release.index("stop_lease_renewer") < release.index(
         "release --resource-group"
     )
+    assert release.index("stop_lease_renewer") < release.index(
+        'sleep "$LEASE_RELEASE_GRACE_SECS"'
+    ) < release.index("release --resource-group")
     # The renewer starts only after a successful acquire, and the
     # interval derives from the reconciler's LEASE_DURATION.
     assert source.index("acquire_deployment_lease || exit 1") < source.index(
@@ -1037,9 +1042,12 @@ def test_deploy_sh_lease_wiring_static() -> None:
     source = _DEPLOY_SH.read_text()
     acquire = _extract_function(source, "acquire_deployment_lease")
     release = _extract_function(source, "release_deployment_lease")
-    for body in (acquire, release):
+    # Acquire never waits; release's only sleep is the in-flight
+    # renew grace, not a defer/retry wait.
+    for body in (acquire,):
         assert "sleep" not in body and "while" not in body \
             and "until" not in body and "for " not in body
+    assert release.count("sleep") == 1
     assert acquire.count("acquire --resource-group") == 1
     assert "trap release_deployment_lease EXIT" in source
     assert source.index("acquire_deployment_lease || exit 1") < source.index(

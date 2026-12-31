@@ -235,6 +235,10 @@ class FakeGitHub:
         self.pr = self._make_pr() if existing_pr else None
         self.merge_on_arm = True
         self.arm_error: Exception | None = None
+        self.merge_calls: list[tuple[str, int, str]] = []
+        # Side effects that landed before an arm response was lost.
+        self.armed_on_arm_error = False
+        self.merged_on_arm_error = False
         # Collaborator approval knobs.
         self.approver = "muse-code-agent"
         self.approver_permission = "write"
@@ -364,6 +368,7 @@ class FakeGitHub:
         self, repo: str, number: int, *, head_sha: str
     ) -> MergeResult:
         self.events.append("direct-merge")
+        self.merge_calls.append((repo, number, head_sha))
         assert head_sha == self.workspace.head
         self.merged = True
         return MergeResult(sha="merge-sha", merged=True)
@@ -379,6 +384,10 @@ class FakeGitHub:
     async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None:
         self.events.append("arm")
         if self.arm_error is not None:
+            if self.armed_on_arm_error:
+                self.armed = True
+            if self.merged_on_arm_error:
+                self.merged = True
             raise self.arm_error
         self.armed = True
         if self.merge_on_arm:
@@ -1242,18 +1251,65 @@ async def test_ci_failure_repairs_then_ships(tmp_path: Path) -> None:
     assert events.count("create-pr-draft") == 1
 
 
-async def test_direct_merge_fallback_when_already_eligible(
+async def test_arm_failure_stalls_without_direct_merge(
     tmp_path: Path,
 ) -> None:
-    # Approval + CI green: GitHub rejects the arm as already
-    # eligible (old crew's AutoMergeAlreadyEligible); ship falls
-    # back to a head-pinned direct merge and verifies it.
+    # Part 1 of issue #274: an arm failure outside the fence
+    # never falls back to a direct merge. The PR reads neither
+    # merged nor armed, so ship stalls naming the arm failure
+    # and that no direct merge was attempted.
     pipeline, events, _, _ = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     github.arm_error = RuntimeError("Pull request is in clean status")
     outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "arm auto-merge failed" in outcome.stall_reason
+    assert "Pull request is in clean status" in outcome.stall_reason
+    assert "no direct merge was attempted" in outcome.stall_reason
+    assert "arm" in events
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
+
+
+async def test_arm_failure_merged_on_read_returns_merged(
+    tmp_path: Path,
+) -> None:
+    # The arm response was lost but the merge landed: the PR
+    # reads merged, so ship returns MERGED without merging.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.arm_error = RuntimeError("arm response lost")
+    github.merged_on_arm_error = True
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.MERGED
-    assert events.index("arm") < events.index("direct-merge")
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
+
+
+async def test_arm_failure_armed_on_read_watches_armed(
+    tmp_path: Path,
+) -> None:
+    # The arm response was lost but the arm landed: the PR
+    # reads armed, so ship watches it (bound spent -> ARMED)
+    # without merging.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.arm_error = RuntimeError("arm response lost")
+    github.armed_on_arm_error = True
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.ARMED
+    assert "direct-merge" not in events
+    assert github.merge_calls == []
 
 
 def _ship_state(

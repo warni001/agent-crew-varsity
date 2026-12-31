@@ -86,6 +86,12 @@ _RATE_LIMIT_AUDIT_NOTE = (
     "no usage billed."
 )
 
+_AUTO_RECONCILE_NOTE = (
+    "Auto-reconciled at settlement (issue #285): the flagged "
+    "request's admission is already settled, so the flag is a "
+    "dead record, not live uncertainty."
+)
+
 # Per-admission cap: required deploy config, no code default
 # (issue #207). The owner's number lives in .env
 # (VARSITY_TASK_CAP_USD), wired through bicep sharedEnv.
@@ -826,6 +832,42 @@ class SpendGate:
     async def cost_report(self, admission_id: str | None = None) -> CostReport:
         """Queryable totals: overall, or one admission's rollup."""
         return await self.ledger.report(admission_id)
+
+    async def reconcile_unresolved_for_settled(
+        self, is_settled: Callable[[str], Awaitable[bool]]
+    ) -> bool:
+        """Clear the standing unresolved flag iff its admission settled.
+
+        Issue #285: a flag whose admission is already settled is
+        a dead record -- that admission's cost is final in its
+        settled outcome, and the flag only blocks later cost
+        reporting as unknown. Clearing goes through the store's
+        etag-guarded clear_with_audit (never a raw delete) with
+        an audit row naming the request and the auto-reconcile
+        reason. A flag for a live or unsettled admission is live
+        uncertainty and stays standing. Returns True iff a flag
+        was cleared.
+        """
+        current = await self._unresolved.current()
+        if current is None:
+            return False
+        if not await is_settled(current.admission_id):
+            return False
+        audit = unresolved_clear_audit_row(
+            current,
+            f"{_AUTO_RECONCILE_NOTE} request_id={current.request_id} "
+            f"admission_id={current.admission_id}.",
+        )
+        cleared = await self._unresolved.clear_with_audit(
+            current.request_id, audit
+        )
+        if cleared:
+            _LOG.info(
+                "auto-reconciled unresolved flag request=%s admission=%s",
+                current.request_id,
+                current.admission_id,
+            )
+        return cleared
 
     async def unresolved_for(
         self, admission_id: str

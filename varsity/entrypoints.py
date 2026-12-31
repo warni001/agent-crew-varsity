@@ -407,7 +407,6 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         resource_group=env["VARSITY_AZURE_RESOURCE_GROUP"],
         task_job_name=env["VARSITY_TASK_JOB_NAME"],
     )
-    settlement = SettlementService(journal, github)
     gate_config = _validate_gate_env(env)
     queue_mode = _task_start_mode(env) == "queue"
     queue = (
@@ -428,6 +427,23 @@ def _build_services(env: Mapping[str, str]) -> _Services:
         total_stop_usd=gate_config.total_stop_usd,
         deadline=gate_config.deadline,
         estimate=gate_config.estimate,
+    )
+    async def _auto_reconcile_unresolved() -> None:
+        # Issue #285: settled-check against the journal; the gate
+        # owns the flag store and the audited clear.
+        async def _is_settled(admission_id: str) -> bool:
+            admission = await journal.get_admission(admission_id)
+            return (
+                admission is not None
+                and admission.status is AdmissionStatus.SETTLED
+            )
+
+        await gate.reconcile_unresolved_for_settled(_is_settled)
+
+    settlement = SettlementService(
+        journal,
+        github,
+        auto_reconcile_unresolved=_auto_reconcile_unresolved,
     )
     receiver = ReceiverService(
         journal,

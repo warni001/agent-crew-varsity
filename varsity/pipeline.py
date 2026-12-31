@@ -1559,35 +1559,14 @@ class Pipeline:
         approved = parse_verdict_prose(prose)
         if approved:
             return Verdict(approved=True, findings=[prose])
-        fault_target = FaultTarget.BUILD
-        route_note: str | None = None
-        try:
-            route = await self.agents.fault_router.run(
-                prose,
-                deps=AdmissionDeps(
-                    admission_id=state.admission.admission_id,
-                    role=Role.REVIEWER,
-                ),
-                timeout=self._remaining(state),
-                usage_limits=NO_USAGE_LIMITS,
-            )
-            # Ambiguous transcription (quote not in the prose)
-            # defaults to build; the quote must be verbatim.
-            if route.output.quote and route.output.quote in prose:
-                fault_target = route.output.fault_target
-        except Exception as exc:
-            # Extraction failure defaults to build; never mask the
-            # rejection, never guess a replan. Recorded as a
-            # finding so the default is inspectable, not log-only.
-            _LOG.warning("fault-route extraction failed; defaulting build")
-            route_note = (
-                "fault-route extraction failed, defaulted to build: "
-                f"{type(exc).__name__}: {exc}"
-            )
+        # Issue #282: routing is the deterministic default --
+        # a rejected review faults the build. The billed
+        # fault-router transcription call is deleted; nothing
+        # re-plans on a model's say-so.
         return Verdict(
             approved=False,
-            findings=[prose, *([route_note] if route_note else [])],
-            fault_target=fault_target,
+            findings=[prose],
+            fault_target=FaultTarget.BUILD,
         )
 
     async def _read_pr(self, state: _State) -> PullRequest:

@@ -416,14 +416,12 @@ def test_resolve_provider_mismatch_and_dual_selection_fail() -> None:
     env["VARSITY_ROLE_PROVIDER"] = "foundry"
     env["VARSITY_AUDITOR_PROVIDER"] = "foundry"
     env["VARSITY_ROLE_CAPACITY"] = "20"
-    env["VARSITY_AUDITOR_CAPACITY"] = "10"
     with pytest.raises(CatalogError, match="silent provider switch"):
         resolve_deployments(
             store, env, location="testloc", nim_model_ids={_NIM_MODEL}
         )
     dual = _nim_env()
     dual["VARSITY_AUDITOR_PROVIDER"] = "foundry"
-    dual["VARSITY_AUDITOR_CAPACITY"] = "10"
     with pytest.raises(CatalogError, match="selected under both"):
         resolve_deployments(
             InMemoryRegistryStore(), dual, location="testloc",
@@ -613,14 +611,14 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert events[0].cache_read_tokens == 5
 
 
-async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
-    # The other tool-free structured shapes through the same
-    # output_for path: fault-router single type, auditor union
-    # (wrapped in the generated result envelope). Builder is
-    # the exception, pinned separately below.
+async def test_nim_auditor_strict_json_schema() -> None:
+    # The tool-free structured shape through the output_for
+    # path: auditor union (wrapped in the generated result
+    # envelope). Builder is the exception, pinned separately
+    # below. (Issue #282 deleted the fault router, the other
+    # single-type structured agent.)
     seen: list[dict[str, Any]] = []
     payloads = {
-        "FaultRoute": {"fault_target": "build", "quote": "must fix"},
         "final_result": {
             "result": {"kind": "None", "data": {"response": None}}
         },
@@ -649,19 +647,14 @@ async def test_nim_fault_router_and_auditor_strict_json_schema() -> None:
 
     agents, _gate = _nim_agents(handler)
     with override_allow_model_requests(True):
-        route = await agents.fault_router.run(
-            "route it",
-            deps=AdmissionDeps(admission_id="issue-261", role=Role.REVIEWER),
-        )
         prescription = await agents.auditor.run(
             "audit it",
             deps=AdmissionDeps(admission_id="issue-261", role=Role.AUDITOR),
         )
-    assert route.output.fault_target.value == "build"
     assert prescription.output is None
     assert [
         body["response_format"]["json_schema"]["name"] for body in seen
-    ] == ["FaultRoute", "final_result"]
+    ] == ["final_result"]
     for body in seen:
         assert body["response_format"]["type"] == "json_schema"
         assert body["response_format"]["json_schema"]["strict"] is True

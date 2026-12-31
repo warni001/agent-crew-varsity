@@ -98,7 +98,6 @@ def test_role_agents_request_reasoning_summaries() -> None:
         (agents.planner, Role.PLANNER),
         (agents.builder, Role.BUILDER),
         (agents.reviewer, Role.REVIEWER),
-        (agents.fault_router, Role.REVIEWER),
         (agents.auditor, Role.AUDITOR),
     ):
         settings: Any = agent.model_settings

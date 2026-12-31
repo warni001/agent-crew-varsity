@@ -1344,9 +1344,11 @@ def resolve_deployments(
     for role, (name, selected_provider) in selections.items():
         if selected_provider != "foundry":
             continue  # NIM: no Azure capacity claim to make
-        raw = env.get(f"VARSITY_{role.upper()}_CAPACITY") or env.get(
-            "VARSITY_ROLE_CAPACITY"
-        )
+        # Issue #282: one capacity claim per model -- the
+        # per-role VARSITY_<ROLE>_CAPACITY overrides duplicated
+        # VARSITY_ROLE_CAPACITY (deployments are per model, and
+        # roles sharing a model already took the max).
+        raw = env.get("VARSITY_ROLE_CAPACITY")
         var = "VARSITY_ROLE_CAPACITY"
         if not raw:
             raise CatalogError(

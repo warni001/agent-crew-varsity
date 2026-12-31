@@ -59,7 +59,6 @@ from varsity.models import (
     AdmissionDeps,
     BuildReport,
     Plan,
-    FaultRoute,
     Prescription,
     Role,
 )
@@ -418,12 +417,6 @@ be fixed (including the nothing-found case), otherwise
 omit it. The pipeline parses that line deterministically; no other
 structure is wanted."""
 
-_FAULT_ROUTER = """You transcribe one routing judgment from a prose
-code review. Do not rewrite, soften, or re-judge the review. Answer
-only whether its must-fix findings are defects in scope/approach/files
-(fault_target=plan) or defects in implementation/tests
-(fault_target=build), and quote the finding text that justifies the
-route, word for word."""
 
 _AUDITOR = """You are the auditor. Given deterministic evidence about a stall,
 decide whether the test, the plan, or the implementation should change.
@@ -579,7 +572,6 @@ class RoleAgents:
     planner: Agent[AdmissionDeps, Plan]
     builder: Agent[AdmissionDeps, BuildReport]
     reviewer: Agent[AdmissionDeps, str]
-    fault_router: Agent[AdmissionDeps, FaultRoute]
     auditor: Agent[AdmissionDeps, Prescription | None]
 
 
@@ -1045,23 +1037,6 @@ def build_role_agents(
             deps_type=AdmissionDeps,
             output_type=str,
             instructions=_REVIEWER.format(ponytail_review=ponytail_review),
-            model_settings=settings(Role.REVIEWER),
-            retries={
-                'tools': config.harness.role_tool_retries,
-                'output': config.harness.role_output_retries,
-            },
-            end_strategy='early',
-            capabilities=[
-                *capabilities,
-                _connection_retry(config.harness),
-                _LogNarration(Role.REVIEWER),
-            ],
-        ),
-        fault_router=Agent(
-            resolved[Role.REVIEWER],
-            deps_type=AdmissionDeps,
-            output_type=output_for(Role.REVIEWER, FaultRoute),
-            instructions=_FAULT_ROUTER,
             model_settings=settings(Role.REVIEWER),
             retries={
                 'tools': config.harness.role_tool_retries,

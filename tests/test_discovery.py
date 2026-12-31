@@ -79,7 +79,6 @@ def env(role: str, capacity: str = "20") -> dict[str, str]:
         "VARSITY_ROLE_MODEL": role,
         "VARSITY_ROLE_CAPACITY": capacity,
         "VARSITY_AUDITOR_MODEL": "known-judge",
-        "VARSITY_AUDITOR_CAPACITY": "10",
     }
 
 

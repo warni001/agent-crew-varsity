@@ -46,7 +46,7 @@ from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
-from varsity.models import Admission, AdmissionDeps, BuildReport, FaultRoute, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
+from varsity.models import Admission, AdmissionDeps, BuildReport, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
     Pipeline,
@@ -410,7 +410,6 @@ def make_pipeline(
     *,
     plans: list[Any] | None = None,
     verdicts: list[Any] | None = None,
-    routes: list[Any] | None = None,
     tests: list[SuiteResult] | None = None,
     existing_pr: bool = False,
     gate: SpendGate | None = None,
@@ -442,13 +441,6 @@ def make_pipeline(
             prompts,
         ),
         reviewer=fake_agent(str, verdicts or [APPROVE], calls, "reviewer", gate),
-        fault_router=fake_agent(
-            FaultRoute,
-            routes or [{"fault_target": "build", "quote": "Bug"}] * 4,
-            calls,
-            "fault_router",
-            gate,
-        ),
         auditor=fake_agent(
             Prescription | None,
             audits
@@ -562,17 +554,21 @@ async def test_planner_sees_issue_comments_builder_does_not(
     assert "Auditor prescription" not in builder_prompt
 
 
-async def test_plan_fault_reroutes_to_planner(tmp_path: Path) -> None:
+async def test_rejected_review_routes_build_deterministically(
+    tmp_path: Path,
+) -> None:
+    # Issue #282: no fault-router call. A rejected review faults
+    # the build by deterministic default -- even when the finding
+    # reads like a plan defect, the planner is not re-run and no
+    # extra model call is billed for routing.
     pipeline, _, calls, _ = make_pipeline(
         tmp_path,
-        plans=[PLAN, PLAN],
         verdicts=[REJECT, APPROVE],
-        routes=[{"fault_target": "plan", "quote": "Bug"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "fault_router", "planner", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
 
 
 async def test_verdict_findings_logged_and_posted_to_pr(
@@ -590,29 +586,29 @@ async def test_verdict_findings_logged_and_posted_to_pr(
             f"What this change does: x.\n{long_finding}\nVerdict: fix 1 first.",
             APPROVE,
         ],
-        routes=[{"fault_target": "plan", "quote": "wrong scope"}],
         tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
     )
     with caplog.at_level(logging.INFO):
         outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     github = _fake_github(pipeline)
-    # Plan on issue #1 each cycle, verdict on PR #7 each cycle.
-    assert [number for number, _ in github.posted_comments] == [1, 7, 1, 7]
-    plan1, rejected, _, approved = (
+    # Plan on issue #1 in cycle 1 only (a build-fault repair does
+    # not re-plan), verdict on PR #7 each cycle.
+    assert [number for number, _ in github.posted_comments] == [1, 7, 7]
+    plan1, rejected, approved = (
         body for _, body in github.posted_comments
     )
     assert "Crew plan — cycle 1" in plan1
     assert "modify: varsity/x.py" in plan1
     assert "Given g" in plan1 and "x works" in plan1
     assert "cycle 1" in rejected and "approved: false" in rejected
-    assert "fault_target: plan" in rejected
+    assert "fault_target: build" in rejected
     assert "varsity/pipeline.py:L1042-1048" in rejected
     assert f"head: `{github.posted_comment_heads[1]}`" in rejected
     assert "detail " * 200 in rejected  # full finding, not truncated
     assert "cycle 2" in approved and "approved: true" in approved
     assert f"head: `{outcome.head_sha}`" in approved
-    assert f"head: `{github.posted_comment_heads[3]}`" in approved
+    assert f"head: `{github.posted_comment_heads[2]}`" in approved
     assert "Verdict: Ship." in approved
     for text in (caplog.text, rejected):
         assert "sekrit" not in text
@@ -632,7 +628,7 @@ async def test_build_fault_reroutes_to_builder_only(tmp_path: Path) -> None:
     )
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
-    assert calls == ["planner", "builder", "reviewer", "fault_router", "builder", "reviewer"]
+    assert calls == ["planner", "builder", "reviewer", "builder", "reviewer"]
 
 
 async def test_second_stall_stops_and_audits(tmp_path: Path) -> None:
@@ -895,21 +891,6 @@ def test_parse_verdict_prose() -> None:
     ]:
         with pytest.raises(PipelineStall):
             parse_verdict_prose(bad)
-
-
-async def test_fault_route_extraction_failure_defaults_build(
-    tmp_path: Path,
-) -> None:
-    pipeline, _, calls, _ = make_pipeline(
-        tmp_path,
-        verdicts=[REJECT, APPROVE],
-        routes=[{"fault_target": "plan", "quote": "not in the prose"}],
-        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
-    )
-    outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.MERGED
-    assert "fault_router" in calls
-    assert calls.count("planner") == 1  # defaulted build, no replan
 
 
 def test_protected_paths_at_any_depth() -> None:
@@ -1807,7 +1788,6 @@ def _stub_model_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
                 "prescribed_change": "fix it",
             },
         ),
-        ("fault_router", Role.REVIEWER, {"fault_target": "build", "quote": "Bug"}),
     ],
 )
 async def test_connection_errors_retry_for_each_role(

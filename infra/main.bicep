@@ -67,18 +67,18 @@ param location string = resourceGroup().location
 @description('Log Analytics workspace daily ingestion cap in GB/day, as a string because bicep has no float type (converted with json()). OWNER NUMBER: this is the telemetry spend knob — when the cap trips, ingestion stops until the daily reset, including the traces stall debugging needs. Default 0.1 is deliberately conservative; -1 means unlimited.')
 param dailyIngestionCapGb string = '0.1'
 
-@description('Container image for the receiver app and task job. Placeholder until Phase 2 ships a real (public GHCR) image. OWNER NUMBER.')
-param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Container image for the receiver app and task job (public GHCR, digest-pinned). Required: deploy.sh always supplies the resolved digest (issue #282 removed the placeholder default -- a template applied without it fails loud instead of deploying a hello-world image). OWNER NUMBER.')
+param containerImage string
 
-@description('Container image for the builder sandbox job, digest-pinned (<image>@sha256:<64 hex>) once real; placeholder until then. Kept separate so the sandbox image can diverge from the crew image. OWNER NUMBER.')
-param sandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Container image for the builder sandbox job, digest-pinned (<image>@sha256:<64 hex>). Kept separate so the sandbox image can diverge from the crew image. Required: deploy.sh always supplies the resolved digest (issue #282). OWNER NUMBER.')
+param sandboxImage string
 
 @description('Language sandboxes to deploy, selected in .env VARSITY_SANDBOXES (comma list, e.g. python,rust); deploy.sh maps to these. At least one required: builder execution happens in a sandbox.')
 param deployPythonSandbox bool = true
 param deployRustSandbox bool = false
 
-@description('Container image for the Rust sandbox app, digest-pinned once real; placeholder until then. OWNER NUMBER.')
-param rustSandboxImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Container image for the Rust sandbox app, digest-pinned. Required: deploy.sh always supplies the resolved digest (issue #282). OWNER NUMBER.')
+param rustSandboxImage string
 
 @description('Runtime container size for receiver, task job/app, reconcile, and smoke (issue #246). CPU is a string because bicep has no float type (converted with json(), like dailyIngestionCapGb). OWNER NUMBERS: defaults preserve the live 0.5 vCPU / 1Gi exactly; set VARSITY_RUNTIME_CPU / VARSITY_RUNTIME_MEMORY in .env, and any new size needs the owner word on that number. ACA ties memory to CPU (2Gi per vCPU); Azure rejects invalid pairs at deploy.')
 param runtimeCpu string = '0.5'

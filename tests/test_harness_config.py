@@ -72,7 +72,6 @@ def test_no_role_output_cap() -> None:
         agents.planner,
         agents.builder,
         agents.reviewer,
-        agents.fault_router,
         agents.auditor,
     ):
         settings = agent.model_settings
@@ -285,7 +284,7 @@ def test_harness_overrides_reach_capabilities() -> None:
     )
     for role_agent in (
         agents.planner, agents.builder, agents.reviewer,
-        agents.fault_router, agents.auditor,
+        agents.auditor,
     ):
         assert role_agent._max_tool_retries == 2
         assert role_agent._max_output_retries == 3

@@ -20,14 +20,19 @@ param location = readEnvironmentVariable('VARSITY_LOCATION', 'westus3')
 // included). -1 = unlimited.
 param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1')
 
-// OWNER NUMBER: images. Public placeholder until Phase 2 ships
-// the real public GHCR image; a re-run with these unset restores
-// the placeholder, so export VARSITY_IMAGE once a real image
-// exists. VARSITY_SANDBOX_IMAGE must be digest-pinned
-// (<image>@sha256:<64 hex>, from the images workflow summary);
-// deploy.sh refuses the tag form.
-param containerImage = readEnvironmentVariable('VARSITY_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
-param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
+// OWNER NUMBER: images. No placeholder defaults (issue #282):
+// both must be digest-pinned (<image>@sha256:<64 hex>, from the
+// images workflow summary); deploy.sh resolves and exports them
+// before compiling this file and refuses the tag form, so an
+// unset variable fails the compile loud rather than deploying
+// a placeholder image.
+param containerImage = readEnvironmentVariable('VARSITY_IMAGE')
+param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE')
+// Rust sandbox image: deploy.sh passes it as a --parameters
+// override when the Rust sandbox is selected (the only case the
+// value is used); the empty fallback exists only so this file
+// compiles when Rust is not selected.
+param rustSandboxImage = readEnvironmentVariable('RUST_SANDBOX_IMAGE', '')
 
 // OWNER NUMBERS: container sizing and scale (issue #246).
 // Defaults preserve the live sizes exactly (runtime 0.5/1Gi,

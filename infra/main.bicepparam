@@ -20,12 +20,13 @@ param location = readEnvironmentVariable('VARSITY_LOCATION', 'westus3')
 // included). -1 = unlimited.
 param dailyIngestionCapGb = readEnvironmentVariable('VARSITY_DAILY_CAP_GB', '0.1')
 
-// OWNER NUMBER: images. No placeholder defaults (issue #282):
-// both must be digest-pinned (<image>@sha256:<64 hex>, from the
-// images workflow summary); deploy.sh resolves and exports them
-// before compiling this file and refuses the tag form, so an
-// unset variable fails the compile loud rather than deploying
-// a placeholder image.
+// OWNER NUMBER: images. Both must be digest-pinned
+// (<image>@sha256:<64 hex>, from the images workflow summary).
+// The reads carry empty-string defaults so this file compiles
+// without the env vars set; deploy.sh resolves and exports the
+// real digests before compiling and refuses the tag form. An
+// empty image cannot deploy, so compiling without deploy.sh's
+// exports is a compile check only, never a deployable artifact.
 param containerImage = readEnvironmentVariable('VARSITY_IMAGE', '')
 param sandboxImage = readEnvironmentVariable('VARSITY_SANDBOX_IMAGE', '')
 // Rust sandbox image: deploy.sh passes it as a --parameters

@@ -32,7 +32,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from typing import cast
 
-from varsity.agents import run_role_streamed
+from varsity.agents import HarnessConfig, _connection_retry, run_role_streamed
 from varsity.gate import SpendGate
 from varsity.models import AdmissionDeps, Role
 from price_fixture import price_table
@@ -188,6 +188,44 @@ async def test_mid_stream_connection_error_keeps_stall_semantics() -> None:
     assert gate.blocked_reason is None
     assert await gate.ledger.events() == []
     assert await gate.unresolved_for("stream-adm") is not None
+
+
+async def test_mid_stream_connection_error_retries_with_installed_capability() -> None:
+    # Issue #290: with the _connection_retry capability installed,
+    # a ModelConnectionError raised after the first streamed delta
+    # is retried under that policy and the run completes -- parity
+    # with the non-streamed path.
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield "partial"
+            raise ModelConnectionError("gpt-6.2-sol", "connection dropped")
+        yield "recovered"
+
+    async def unused(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError("streamed run must use stream_function")
+
+    model = FunctionModel(unused, stream_function=stream, model_name="gpt-6.2-sol")
+    harness = HarnessConfig(
+        connection_retry_max_attempts=3,
+        connection_retry_initial_delay_seconds=0,
+        connection_retry_max_delay_seconds=0,
+    )
+    agent: Agent[AdmissionDeps, str] = Agent(
+        model,
+        deps_type=AdmissionDeps,
+        output_type=str,
+        capabilities=[_connection_retry(harness)],
+    )
+    with override_allow_model_requests(True):
+        result = await run_role_streamed(
+            agent, "go", role=Role.PLANNER, deps=_DEPS
+        )
+    assert result.output == "recovered"
+    assert calls == 2
 
 
 async def test_streamed_text_response_usage_from_function_model() -> None:

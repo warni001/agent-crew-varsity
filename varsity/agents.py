@@ -10,6 +10,7 @@ the reviewer judges the diff and criteria in its prompt.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -936,6 +937,33 @@ class _LogNarration(AbstractCapability[Any]):
 _OutputT = TypeVar("_OutputT")
 
 
+def _installed_connection_retry(
+    capability: Any,
+) -> RetryOnModelErrors[Any] | None:
+    """The _connection_retry capability installed on an agent, if any.
+
+    Walks the combined capability tree; the policy values live on
+    that one instance, so the streamed path below reuses them
+    instead of carrying a second copy of the retry config.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = [capability]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, RetryOnModelErrors):
+            return current
+        children = getattr(current, "capabilities", None)
+        if children:
+            stack.extend(children)
+        child = getattr(current, "capability", None)
+        if child is not None:
+            stack.append(child)
+    return None
+
+
 async def run_role_streamed(
     agent: Agent[Any, _OutputT],
     prompt: str,
@@ -953,22 +981,55 @@ async def run_role_streamed(
     include_usage (OpenAI chat completions send
     stream_options.include_usage), so the gate's ledger records
     the streamed usage chunk's tokens exactly as on the
-    non-streamed path. A stream failure raises the same
-    ModelConnectionError the retry capability and the pipeline's
-    stall handling already see from run(). Narration/thinking
-    logging stays with _LogNarration, which fires on the
-    assembled response exactly as before.
+    non-streamed path. Narration/thinking logging stays with
+    _LogNarration, which fires on the assembled response exactly
+    as before.
+
+    Retry (issue #290): the installed _connection_retry capability
+    retries a ModelConnectionError raised before streamed output
+    begins, but the framework cannot recover one raised after
+    output has begun -- the capability's error hook never gets to
+    answer for a stream already handed to the consumer. So a
+    ModelConnectionError escaping a streamed run is retried here
+    as a fresh run, under that same installed capability's policy
+    (max_attempts, initial/max delay from _connection_retry's
+    config; the delay doubles per attempt, capped at max_delay).
+    No retry capability installed means no retry, exactly as on
+    the non-streamed path. A fresh run can re-execute tool calls
+    the aborted run already completed; the gate prices a
+    usage-less aborted response $0 without blocking (issue #281),
+    so no extra spend machinery lives here.
     """
-    result: AgentRunResult[_OutputT] | None = None
-    async with agent.run_stream_events(prompt, **kwargs) as events:
-        async for event in events:
-            if isinstance(event, AgentRunResultEvent):
-                result = event.result
-    if result is None:
-        raise RuntimeError(
-            f"streamed {role.value} run ended without a result event"
-        )
-    return result
+    retry = _installed_connection_retry(agent.root_capability)
+    max_attempts = retry.max_attempts if retry is not None else 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            result: AgentRunResult[_OutputT] | None = None
+            async with agent.run_stream_events(prompt, **kwargs) as events:
+                async for event in events:
+                    if isinstance(event, AgentRunResultEvent):
+                        result = event.result
+            if result is None:
+                raise RuntimeError(
+                    f"streamed {role.value} run ended without a result event"
+                )
+            return result
+        except ModelConnectionError:
+            if retry is None or attempt >= max_attempts:
+                raise
+            delay = min(
+                retry.initial_delay * 2 ** (attempt - 1), retry.max_delay
+            )
+            _LOG.info(
+                "streamed run retry role=%s attempt=%d/%d "
+                "error=ModelConnectionError delay=%.3fs",
+                role.value,
+                attempt,
+                max_attempts,
+                delay,
+            )
+            await asyncio.sleep(delay)
+    raise AssertionError("unreachable: retry loop always returns or raises")
 
 
 def build_role_agents(

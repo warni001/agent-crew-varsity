@@ -126,7 +126,11 @@ async def test_scripted_planner_reviewer_auditor_outputs() -> None:
     plan = (await agents.planner.run("issue", deps=deps)).output
     assert [c.path for c in plan.files_touched] == [QUEUE_CANARY_PATH]
     verdict = (await agents.reviewer.run("diff", deps=deps)).output
-    assert verdict.endswith("Verdict: Ship.")
+    assert verdict.approved is True
+    assert verdict.review == (
+        "What this change does: canary file.\nLooks good. Ship."
+    )
+    assert verdict.findings == []
     assert (await agents.auditor.run("stall", deps=deps)).output is None
 
 

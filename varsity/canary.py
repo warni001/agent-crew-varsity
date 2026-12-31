@@ -211,8 +211,8 @@ def _scripted_model(
         response = await respond(messages, info)
         part = response.parts[0]
         if isinstance(part, TextPart):
-            # Plain-text output (the prose reviewer): stream the
-            # text itself (issue #281 -- role runs are streamed).
+            # Plain-text output: stream the text itself
+            # (issue #281 -- role runs are streamed).
             yield part.content
             return
         assert isinstance(part, ToolCallPart)
@@ -230,7 +230,7 @@ def _output_model(
     args: dict[str, Any] | str | None, *, model_name: str
 ) -> FunctionModel:
     """One fixed output; ``None`` selects the None output tool, a
-    string is plain-text output (the prose reviewer)."""
+    string is plain-text output."""
 
     async def respond(
         messages: list[ModelMessage], info: AgentInfo
@@ -445,8 +445,15 @@ def scripted_role_models(*, full: bool = False) -> dict[Role, Model]:
         ),
         Role.BUILDER: builder,
         Role.REVIEWER: _output_model(
-            "What this change does: canary file.\n"
-            "Looks good. Ship.\nVerdict: Ship.",
+            {
+                "review": (
+                    "What this change does: canary file.\n"
+                    "Looks good. Ship."
+                ),
+                "approved": True,
+                "findings": [],
+                "fault_target": "none",
+            },
             model_name="queue-canary-scripted",
         ),
         Role.AUDITOR: _output_model(None, model_name="queue-canary-scripted"),

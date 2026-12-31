@@ -1,9 +1,10 @@
 """Typed identities and pipeline contracts.
 
 Only data later code acts on is typed. Judgement stays prose: a
-plan's approach, a builder's
-summary, and review findings are read by humans/models, not parsed
-for control flow.  The exceptions are deliberate and narrow:
+plan's approach and a builder's summary are read by humans/models,
+not parsed for control flow; the reviewer's prose rides in its
+typed verdict, likewise unparsed. The exceptions are deliberate
+and narrow:
 planned paths (staging/protected-path boundary), acceptance
 criteria (reviewer input), verdict approval/fault target (routing),
 and the task outcome settlement consumes.
@@ -198,6 +199,14 @@ class FaultTarget(StrEnum):
 
 
 class Verdict(_Contract):
+    """Reviewer output: prose review plus the fields routing acts on.
+
+    ``review`` is the ponytail-review prose, posted to the PR as
+    the human record and never parsed; approval, findings, and
+    fault routing live only in the validated fields.
+    """
+
+    review: str
     approved: bool
     findings: list[str] = Field(default_factory=list)
     fault_target: FaultTarget = FaultTarget.NONE
@@ -206,8 +215,12 @@ class Verdict(_Contract):
     def _consistent_route(self) -> "Verdict":
         if self.approved and self.fault_target is not FaultTarget.NONE:
             raise ValueError("an approved verdict must have fault_target=none")
+        if self.approved and self.findings:
+            raise ValueError("an approved verdict must have no findings")
         if not self.approved and self.fault_target is FaultTarget.NONE:
             raise ValueError("a rejected verdict must route to plan or build")
+        if not self.approved and not self.findings:
+            raise ValueError("a rejected verdict must carry findings")
         return self
 
 

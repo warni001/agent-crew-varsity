@@ -373,7 +373,7 @@ async def test_scripted_pipeline_draft_pr_zero_cost_known(
         outcome = await pipeline.run_task(
             Admission(admission_id="adm-canary", repo=REPO, issue_number=42)
         )
-    assert outcome.status is TaskStatus.READY
+    assert outcome.status is TaskStatus.VERIFIED_DRAFT
     assert outcome.pr_number == 7
     assert github.draft is True
     assert "create-pr-draft" in events
@@ -730,7 +730,7 @@ if args[:2] == ["issue", "edit"]:
     issue = load(issue_f, {})
     if "--add-label" in args:
         issue["labels"] = [{"name":"crew-task"}]
-        issue["comments"] = [{"body":"Crew task PR is ready at the reviewed head.\n- total: $0"}]
+        issue["comments"] = [{"body":"Crew task PR is a verified draft at the reviewed head.\n- total: $0"}]
         save(pr_f, {"number":7,"state":"OPEN","isDraft":True,
                     "title":"#42: canary","headRefName":"crew/task-42",
                     "url":"https://github.com/warni001/agent-crew-varsity/pull/7"})

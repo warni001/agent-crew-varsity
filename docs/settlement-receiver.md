@@ -76,11 +76,13 @@ crash-resume never duplicates it. The close waits for the comment.
 
 Effects are keyed on the pipeline outcome status
 (`control.desired_effects`). Merged and already-merged settle as
-comment + clear `stalled` + close. Armed **and ready** settle as
-comment + clear `stalled` and the issue stays open -- armed is
-not merged, and ready (PR ready at the reviewed head, pending
-collaborator approval/CI/manual merge) is neither merged nor
-stalled. Closed-unmerged, stalled, and refused settle as summary
+comment + clear `stalled` + close. Armed, ready, **and
+verified-draft** settle as comment + clear `stalled` and the
+issue stays open -- armed is not merged, ready (PR ready at
+the reviewed head, pending collaborator approval/CI/manual
+merge) is neither merged nor stalled, and verified-draft
+(PR verified draft at the reviewed head, never marked ready)
+is neither armed nor merged. Closed-unmerged, stalled, and refused settle as summary
 comment + `stalled` tag, issue left open for body-edit
 re-admission. Cost by role in the comment is unrounded, but it
 is not always exact: a missing-usage response on a priced
@@ -120,8 +122,9 @@ Integration landed: `varsity.agents`, `varsity.pipeline`, and `varsity.models.Ad
 The outcome is `varsity.models.TaskOutcome` -- one definition. Settlement journals its exact JSON payload; there is no
 consumer-side copy and no alias adapter (`success`/`pr`/`cost`
 shapes are rejected loud at the journal boundary). Statuses are
-`ready`, `armed`, `merged`, `already_merged`, `closed_unmerged`,
-`stalled`, `refused`, each settled by its own effect set (above).
+`ready`, `verified_draft`, `armed`, `merged`, `already_merged`,
+`closed_unmerged`, `stalled`, `refused`, each settled by its own
+effect set (above).
 
 The runner claims the admission by CAS transition on the journal
 row: start attempt must match and `claim_id` must still be null,

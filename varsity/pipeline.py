@@ -1838,6 +1838,9 @@ class Pipeline:
         is READY, pending merge is ARMED; both are journaled
         outcomes with the issue left open for revisit, and
         `Closes #...` in the PR body is never the verification.
+        A verified draft that was never marked ready -- the
+        queue canary, or the hard deadline passing before
+        mark-ready -- is VERIFIED_DRAFT, not READY.
         """
         assert state.pr is not None
         head = await workspace.head_sha()
@@ -1903,7 +1906,7 @@ class Pipeline:
                 "head; arming forced off, operator cleanup closes "
                 "the PR and issue",
             ]
-            return await self._outcome(state, TaskStatus.READY)
+            return await self._outcome(state, TaskStatus.VERIFIED_DRAFT)
         if pr.is_merged:
             return await self._outcome(state, TaskStatus.MERGED)
         if pr.is_closed:
@@ -1925,7 +1928,7 @@ class Pipeline:
                     "hard deadline passed; PR left as-is at the "
                     "reviewed head, awaiting manual merge",
                 ]
-                return await self._outcome(state, TaskStatus.READY)
+                return await self._outcome(state, TaskStatus.VERIFIED_DRAFT)
 
         await self._check_not_cancelled(state)
         # Mark ready only now: tests passed and the reviewer

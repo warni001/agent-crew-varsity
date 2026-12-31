@@ -130,7 +130,7 @@ elif cmd == "github-state":
     print(f"pr_state={pr.get('state') or ''}")
     print(f"pr_draft={bool(pr.get('isDraft'))}")
     print("settlement_ready=" + str(any(
-        "Crew task PR is ready" in c and "total: $0" in c for c in comments)))
+        "Crew task PR is a verified draft" in c and "total: $0" in c for c in comments)))
     print("settlement_stalled=" + str(any(
         "Crew task stalled" in c or "Crew task refused" in c
         for c in comments)))

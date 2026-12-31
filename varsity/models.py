@@ -215,8 +215,12 @@ class Verdict(_Contract):
     def _consistent_route(self) -> "Verdict":
         if self.approved and self.fault_target is not FaultTarget.NONE:
             raise ValueError("an approved verdict must have fault_target=none")
+        if self.approved and self.findings:
+            raise ValueError("an approved verdict must have no findings")
         if not self.approved and self.fault_target is FaultTarget.NONE:
             raise ValueError("a rejected verdict must route to plan or build")
+        if not self.approved and not self.findings:
+            raise ValueError("a rejected verdict must carry findings")
         return self
 
 

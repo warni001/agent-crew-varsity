@@ -648,10 +648,18 @@ def test_verdict_validator_rejects_inconsistent_route() -> None:
         Verdict(review="x", approved=False, fault_target=FaultTarget.NONE)
     with pytest.raises(ValidationError):
         Verdict(review="x", approved=False)
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=True, findings=["fix x first"])
+    with pytest.raises(ValidationError):
+        Verdict(review="x", approved=False, fault_target=FaultTarget.BUILD)
     assert Verdict(review="x", approved=True).fault_target is FaultTarget.NONE
     assert (
-        Verdict(review="x", approved=False, fault_target=FaultTarget.PLAN)
-        .fault_target
+        Verdict(
+            review="x",
+            approved=False,
+            findings=["fix x first"],
+            fault_target=FaultTarget.PLAN,
+        ).fault_target
         is FaultTarget.PLAN
     )
 

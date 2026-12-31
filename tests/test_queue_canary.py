@@ -204,6 +204,9 @@ class FakeWorkspace:
     async def sync_base(self, base_branch: str) -> str:
         return self.head
 
+    async def branch_changed_paths(self, base_branch: str) -> list[str]:
+        return []
+
     async def push(self, branch: str) -> None:
         self.events.append("push")
 

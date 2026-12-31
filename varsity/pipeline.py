@@ -1,8 +1,8 @@
 """Deterministic Phase 2 pipeline.
 
-Fixed order, no router: budget/fence admission -> plan -> sandbox
-build -> explicit-stage commit -> sync base -> independent test
-gate in a fresh sandbox -> push + draft PR -> review pinned to
+Fixed order, no router: budget/fence admission -> plan -> sync
+base -> sandbox build -> explicit-stage commit -> independent
+test gate in a fresh sandbox -> push + draft PR -> review pinned to
 head -> bounded fault routing -> ship. Ship marks the PR ready,
 then either hands off for collaborator approval/manual merge
 (arming off, the deliberate default) or, with arming on, verifies
@@ -243,6 +243,8 @@ class GitWorkspace(Protocol):
     async def commit(self, paths: Sequence[str], message: str) -> str | None: ...
 
     async def sync_base(self, base_branch: str) -> str: ...
+
+    async def branch_changed_paths(self, base_branch: str) -> list[str]: ...
 
     async def push(self, branch: str) -> None: ...
 
@@ -587,6 +589,15 @@ class LocalGitWorkspace:
             await self._git("merge", "--abort", check=False)
             raise SyncConflict(_nul_paths(unmerged.stdout))
         return await self.head_sha()
+
+    async def branch_changed_paths(self, base_branch: str) -> list[str]:
+        # Cumulative branch diff against the merge-base with the
+        # base branch (three-dot, as in diff()); the caller has
+        # already synced, so origin/<base> is current.
+        result = await self._git(
+            "diff", "--name-only", "-z", f"origin/{base_branch}...HEAD"
+        )
+        return sorted(_nul_paths(result.stdout))
 
     async def push(self, branch: str) -> None:
         await self._git(
@@ -1058,6 +1069,17 @@ class Pipeline:
                 await self._post_plan(state, cycle, plan_text)
                 plan_needed = False
                 build_needed = True
+            # Issue #297: sync the task branch with the base
+            # branch here, deterministically, before the builder
+            # session is seeded -- never in the session, where a
+            # builder-side merge of origin/main made the export
+            # delta read main's own changed files as builder
+            # changes and tripped the scope gate (#293 resume).
+            # A fresh branch is a no-op; a resumed branch behind
+            # main gets a real merge commit (crew identity, via
+            # _git env) in the branch history; a conflict stalls
+            # via SyncConflict naming the conflicted paths.
+            await workspace.sync_base(admission.base_branch)
             if build_needed:
                 assert state.plan is not None
                 self._stage(state, "build", f"start cycle={cycle}")
@@ -1100,7 +1122,6 @@ class Pipeline:
                 )
                 build_needed = False
 
-            await workspace.sync_base(admission.base_branch)
             state.head_sha = await workspace.head_sha()
             state.tree_sha = await workspace.tree_sha()
             state.tested_tree_sha = None
@@ -1321,7 +1342,24 @@ class Pipeline:
                 f"justification: {unjustified}"
             )
         if not changed:
-            raise PipelineStall("builder made no changes")
+            # Issue #297: an empty session delta is not by itself
+            # a stall. On a resume the branch may already carry
+            # the planned diff (committed by the earlier run the
+            # stall interrupted); the build stage's contract is
+            # that the branch carries the planned change, not
+            # that this session typed something. The cumulative
+            # branch diff against the merge-base with the base
+            # branch decides, under the same scope rule as the
+            # session delta; anything else keeps the stall.
+            cumulative = await workspace.branch_changed_paths(
+                state.admission.base_branch
+            )
+            cumulative_unjustified = [
+                p for p in sorted(set(cumulative) - planned) if p not in justified
+            ]
+            if not cumulative or cumulative_unjustified:
+                raise PipelineStall("builder made no changes")
+            return
         await workspace.commit(
             changed,
             f"Crew task #{state.admission.issue_number}: {state.issue.title}"[:120],

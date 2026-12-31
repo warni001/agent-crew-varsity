@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 from collections import deque
@@ -55,6 +56,7 @@ from varsity.pipeline import (
     PipelineConfig,
     PipelineStall,
     SuiteResult,
+    SyncConflict,
     _State,
     _format_issue_comments,
     is_protected_path,
@@ -159,6 +161,8 @@ class FakeWorkspace:
         self.tree = "tree1"
         self.tree_sequence: deque[str] = deque()
         self.changed = ["varsity/x.py"]
+        self.branch_changed: list[str] = []
+        self.sync_error: Exception | None = None
 
     @property
     def root(self) -> Path:
@@ -182,7 +186,13 @@ class FakeWorkspace:
 
     async def sync_base(self, base_branch: str) -> str:
         self.events.append("sync")
+        if self.sync_error is not None:
+            raise self.sync_error
         return self.head
+
+    async def branch_changed_paths(self, base_branch: str) -> list[str]:
+        self.events.append("branch-changed")
+        return list(self.branch_changed)
 
     async def push(self, branch: str) -> None:
         self.events.append("push")
@@ -538,6 +548,68 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     assert events.index("checks") < events.index("arm")
     assert "create-pr-ready" not in events
     assert calls == ["planner", "builder", "reviewer"]
+
+
+# -- issue #297: branch sync before the builder session -----------------------
+
+
+async def test_sync_before_builder_session_scope_gate_passes(
+    tmp_path: Path,
+) -> None:
+    # Resume shape from #293: the branch is behind a main that
+    # changed files outside the plan's scope. The pipeline syncs
+    # first (the fake workspace's sync step stands in for that
+    # merge), so the builder export the scope gate measures
+    # contains only the planned file the builder edited.
+    pipeline, events, calls, _ = make_pipeline(
+        tmp_path, changed=["varsity/x.py"]
+    )
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert events.index("sync") < events.index("sandbox")
+    assert events.index("sync") < events.index("apply")
+    assert "reviewer" in calls
+
+
+async def test_sync_conflict_stalls_naming_conflict_before_builder(
+    tmp_path: Path,
+) -> None:
+    pipeline, events, calls, workspace = make_pipeline(tmp_path)
+    workspace.sync_error = SyncConflict(["varsity/x.py"])
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "sync conflict in: varsity/x.py" in outcome.stall_reason
+    assert "builder" not in calls
+    assert "sandbox" not in events
+
+
+async def test_resume_branch_already_carries_planned_diff_proceeds(
+    tmp_path: Path,
+) -> None:
+    # Empty builder session delta, but the branch already carries
+    # the planned diff from the interrupted earlier run: the run
+    # hands off to the test gate / review instead of stalling
+    # "builder made no changes", and commits nothing new.
+    pipeline, events, calls, workspace = make_pipeline(tmp_path, changed=[])
+    workspace.branch_changed = ["varsity/x.py"]
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.MERGED
+    assert outcome.stall_reason is None
+    assert "reviewer" in calls
+    assert not any(event.startswith("commit:") for event in events)
+    assert events.index("branch-changed") < events.index("test")
+
+
+async def test_empty_delta_with_out_of_scope_branch_diff_still_stalls(
+    tmp_path: Path,
+) -> None:
+    pipeline, _, calls, workspace = make_pipeline(tmp_path, changed=[])
+    workspace.branch_changed = ["varsity/other.py"]
+    outcome = await pipeline.run_task(ADMISSION)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason == "builder made no changes"
+    assert "reviewer" not in calls
 
 
 def test_format_issue_comments_uncapped() -> None:
@@ -2366,3 +2438,96 @@ async def test_human_hash_comment_does_not_trigger_replan(
     outcome = await pipeline.run_task(ADMISSION)
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["reviewer"]
+
+
+# --- Issue #297: LocalGitWorkspace sync against a real origin ----------------
+
+
+def _git_run(cwd: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env
+    ).stdout
+
+
+def _commit_file(repo: Path, rel: str, content: str, message: str) -> None:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    _git_run(repo, "add", rel)
+    _git_run(repo, "commit", "-qm", message)
+
+
+def _sync_repos(tmp_path: Path) -> tuple[Path, Path]:
+    """(origin, workspace root): main and crew/task-1 share a base.
+
+    The task branch carries one planned commit (varsity/x.py);
+    the caller then advances main before syncing.
+    """
+    origin = tmp_path / "origin.git"
+    _git_run(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    seed = tmp_path / "seed"
+    _git_run(tmp_path, "init", "-q", "-b", "main", str(seed))
+    _commit_file(seed, "src/app.py", "base\n", "base")
+    _commit_file(seed, "varsity/x.py", "x base\n", "x base")
+    _git_run(seed, "remote", "add", "origin", str(origin))
+    _git_run(seed, "push", "-q", "origin", "main")
+    root = tmp_path / "workspace"
+    _git_run(tmp_path, "clone", "-q", "-b", "main", str(origin), str(root))
+    _git_run(root, "checkout", "-q", "-B", "crew/task-1")
+    _commit_file(root, "varsity/x.py", "x planned\n", "planned change")
+    _git_run(root, "push", "-q", "origin", "crew/task-1")
+    return origin, root
+
+
+def _advance_main(tmp_path: Path, origin: Path, rel: str, content: str) -> None:
+    adv = tmp_path / "advance"
+    _git_run(tmp_path, "clone", "-q", "-b", "main", str(origin), str(adv))
+    _commit_file(adv, rel, content, "main advances")
+    _git_run(adv, "push", "-q", "origin", "main")
+
+
+async def _fake_token() -> str:
+    return "fake-token"
+
+
+async def test_local_sync_base_merges_main_outside_plan_scope(
+    tmp_path: Path,
+) -> None:
+    # Main changed a file outside the plan after the branch point:
+    # sync_base lands it as a merge commit authored by the crew
+    # identity, and the cumulative branch diff against main is
+    # still only the planned file.
+    origin, root = _sync_repos(tmp_path)
+    _advance_main(tmp_path, origin, "varsity/other.py", "from main\n")
+    workspace = LocalGitWorkspace(root, token_provider=_fake_token)
+    await workspace.sync_base("main")
+    assert (root / "varsity/other.py").read_text() == "from main\n"
+    parents = _git_run(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert len(parents) == 3  # a real merge commit, not a fast-forward
+    assert _git_run(root, "log", "-1", "--format=%an").strip() == (
+        "agent-crew-varsity[bot]"
+    )
+    assert await workspace.branch_changed_paths("main") == ["varsity/x.py"]
+
+
+async def test_local_sync_base_conflict_stalls_and_aborts(
+    tmp_path: Path,
+) -> None:
+    origin, root = _sync_repos(tmp_path)
+    _commit_file(root, "src/app.py", "branch\n", "branch change")
+    _advance_main(tmp_path, origin, "src/app.py", "main\n")
+    workspace = LocalGitWorkspace(root, token_provider=_fake_token)
+    with pytest.raises(SyncConflict) as raised:
+        await workspace.sync_base("main")
+    assert raised.value.paths == ["src/app.py"]
+    assert "sync conflict in: src/app.py" in str(raised.value)
+    # Aborted, not left mid-merge for an in-session resolution.
+    assert _git_run(root, "status", "--porcelain") == ""
+    assert not (root / ".git" / "MERGE_HEAD").exists()

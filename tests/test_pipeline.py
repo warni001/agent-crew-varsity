@@ -558,6 +558,28 @@ async def test_pipeline_streams_each_configured_role(
     ]
 
 
+async def test_outcome_records_phase_durations(tmp_path: Path) -> None:
+    # Issue #325: phase timing rides the outcome record, keyed by
+    # stage, instead of being dug out of traces after the fact.
+    import time
+
+    pipeline, _events, _calls, _ = make_pipeline(tmp_path)
+    started = time.monotonic()
+    outcome = await pipeline.run_task(ADMISSION)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    assert outcome.status is TaskStatus.MERGED
+    assert {"plan", "build", "test_gate", "review"} <= set(
+        outcome.phase_durations_ms
+    )
+    assert all(
+        isinstance(value, int) and value >= 0
+        for value in outcome.phase_durations_ms.values()
+    )
+    # Phases are sequential and disjoint: their sum cannot exceed
+    # the run's wall clock (1s of slack for clock granularity).
+    assert sum(outcome.phase_durations_ms.values()) <= elapsed_ms + 1000
+
+
 async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     pipeline, events, calls, _ = make_pipeline(tmp_path)
     outcome = await pipeline.run_task(ADMISSION)

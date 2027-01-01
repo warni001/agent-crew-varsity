@@ -883,6 +883,12 @@ class _State:
     tested_fingerprint: str | None = None
     findings: list[str] = field(default_factory=list)
     stage: str = "admission"
+    # Phase timing (issue #325): the monotonic instant the current
+    # stage began, and the accumulated per-stage durations the
+    # outcome record carries. _stage closes each phase as the
+    # next opens; repeated stages accumulate.
+    stage_started: float = field(default_factory=time.monotonic)
+    phase_durations_ms: dict[str, int] = field(default_factory=dict)
     build_summary: str = ""
     scope_expansions: list[ScopeExpansion] = field(default_factory=list)
     test_output: str = ""
@@ -919,7 +925,18 @@ class Pipeline:
     }
 
     @staticmethod
+    def _close_phase(state: _State) -> None:
+        """Bank the current stage's elapsed time (issue #325)."""
+        now = time.monotonic()
+        elapsed_ms = int((now - state.stage_started) * 1000)
+        state.phase_durations_ms[state.stage] = (
+            state.phase_durations_ms.get(state.stage, 0) + elapsed_ms
+        )
+        state.stage_started = now
+
+    @staticmethod
     def _stage(state: _State, name: str, detail: str = "") -> None:
+        Pipeline._close_phase(state)
         state.stage = name
         _LOG.info(
             "stage=%s role=%s admission=%s issue=%s#%d %s",
@@ -2210,12 +2227,14 @@ class Pipeline:
             cost_unknown,
             state.stage,
         )
+        Pipeline._close_phase(state)
         return TaskOutcome(
             status=status,
             admission_id=state.admission.admission_id,
             repo=state.admission.repo,
             issue_number=state.admission.issue_number,
             task_branch=state.admission.branch,
+            phase_durations_ms=dict(state.phase_durations_ms),
             pr_number=state.pr.number if state.pr else None,
             pr_url=state.pr.html_url if state.pr else None,
             head_sha=state.head_sha,

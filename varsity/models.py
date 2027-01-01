@@ -299,6 +299,11 @@ class TaskOutcome(_Contract):
     # report: totals are floors when nonzero. Absent in old
     # journaled outcomes, which render unmarked.
     malformed_events: int = 0
+    # Per-phase wall-clock durations in milliseconds, keyed by
+    # pipeline stage name (issue #325): phase timing is read off
+    # the outcome record instead of dug out of traces. Absent in
+    # old journaled outcomes, which parse with an empty mapping.
+    phase_durations_ms: dict[str, int] = Field(default_factory=dict)
     cost_unknown: bool = False
     total_cost_usd: Decimal = Decimal(0)
     findings: list[str] = Field(default_factory=list)

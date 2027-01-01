@@ -45,7 +45,7 @@ from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
-from varsity.fence import AdmissionRefusedError, FenceState, KillFence, PullRequestState
+from varsity.fence import AdmissionRefusedError, CancelOutcome, FenceState, KillFence, PullRequestState
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
 from varsity.models import (
@@ -1705,47 +1705,6 @@ class Pipeline:
             False,
         )
 
-    @staticmethod
-    def _check_state(
-        pr: PullRequest, runs: list[CheckRun]
-    ) -> tuple[list[str], list[str]]:
-        """(blockers, waiting) for CI + mergeability at this head.
-
-        Conclusion sets ported from the old crew's
-        tools._pr_check_state: success/skipped/neutral pass;
-        failure/error/cancelled/timed_out/action_required/
-        startup_failure/stale block; anything else waits. No
-        checks reported yet waits -- a subset or an empty list
-        must never read as green on the ship path.
-        """
-        blockers: list[str] = []
-        waiting: list[str] = []
-        if pr.mergeable is False or pr.mergeable_state == "dirty":
-            blockers.append("merge conflict with the base branch")
-        elif pr.mergeable is None:
-            waiting.append("GitHub has not confirmed mergeability")
-        if not runs:
-            waiting.append("no CI checks reported yet")
-        for run in runs:
-            conclusion = (run.conclusion or "").lower()
-            if run.status == "completed" and conclusion in (
-                "failure",
-                "error",
-                "cancelled",
-                "timed_out",
-                "action_required",
-                "startup_failure",
-                "stale",
-            ):
-                blockers.append(f"CI {conclusion}: {run.name}")
-            elif run.status != "completed" or conclusion not in (
-                "success",
-                "skipped",
-                "neutral",
-            ):
-                waiting.append(f"CI {run.status}: {run.name}")
-        return blockers, waiting
-
     async def _sleep_watch(self, state: _State) -> bool:
         """Sleep one poll; False when the watch bound is spent.
 
@@ -1764,95 +1723,90 @@ class Pipeline:
         await asyncio.sleep(min(self.config.ship_poll_seconds, remaining))
         return True
 
-    async def _watch_checks(
-        self, state: _State, head: str
-    ) -> tuple[str, list[str]]:
-        """Watch CI at the approved head: green/blocked/pending/
-        merged/closed. Port of the old crew's _wait_for_checks,
-        which waited for the exact pushed head to turn green
-        before arming, bounded by the delivery limits."""
-        while True:
-            await self._check_not_cancelled(state)
-            pr = await self._read_pr(state)
-            if pr.head_sha != head:
-                raise PipelineStall(
-                    "PR head moved during CI watch; refusing to "
-                    "ship an unreviewed head"
-                )
-            if pr.is_merged:
-                return "merged", []
-            if pr.is_closed:
-                return "closed", []
-            runs = await self.github.list_check_runs(
-                state.admission.repo, head
-            )
-            blockers, waiting = self._check_state(pr, runs)
-            if blockers:
-                return "blocked", blockers
-            if not waiting:
-                return "green", []
-            if not await self._sleep_watch(state):
-                return "pending", waiting
+    async def _disarm_via_fence(self, state: _State) -> CancelOutcome:
+        """Drive the fence to a verified disarm of this PR.
 
-    async def _watch_approval(
-        self, state: _State, head: str
-    ) -> tuple[str, str | None]:
-        """Poll for collaborator approval at the reviewed head.
-
-        The approver acts after the PR is ready, so a single
-        check at ship time always races them. Same watch bound
-        and cadence as _watch_checks. Returns (kind, blocker):
-        approved / changes_requested (terminal, stop polling) /
-        pending (bound spent) / merged / closed.
+        The guard's only disarm path (issue #302): the fence's
+        cancel drive, which disarms on GitHub and verifies the
+        PR reads unarmed before its record goes terminal. The
+        outcome is journaled on the state; ALREADY_MERGED means
+        the merge won the race against the disarm.
         """
-        while True:
-            await self._check_not_cancelled(state)
-            pr = await self._read_pr(state)
-            if pr.head_sha != head:
-                raise PipelineStall(
-                    "PR head moved during approval watch; refusing "
-                    "to ship an unreviewed head"
-                )
-            if pr.is_merged:
-                return "merged", None
-            if pr.is_closed:
-                return "closed", None
-            blocker, terminal = await self._approval_blocker(
-                state, pr, head
-            )
-            if blocker is None:
-                return "approved", None
-            if terminal:
-                return "changes_requested", blocker
-            if not await self._sleep_watch(state):
-                return "pending", blocker
+        outcome = await self.fence.request_cancel(
+            state.admission.admission_id
+        )
+        state.fence_state = outcome.state.value
+        return outcome
 
     async def _watch_armed(
         self, state: _State, head: str
     ) -> TaskOutcome:
-        """Watch an armed PR to merged/closed, or report ARMED
-        pending when the watch bound is spent. Armed is journaled
-        as armed, never as merged; the issue stays open and the
-        fence record owns the arm for kill/reconcile."""
+        """Watch an armed PR to merged/closed, guard it while it
+        sits, or report ARMED pending when the watch bound is
+        spent. Armed is journaled as armed, never as merged; the
+        issue stays open and the fence record owns the arm for
+        kill/reconcile.
+
+        The guard (issue #302): an armed PR merges on its own
+        once approval and CI clear, so the watch protects
+        against the state changing under the arm -- a write
+        collaborator requesting changes, the head moving, or
+        the hard deadline passing. Each disarms the PR through
+        the fence before the watch settles. An operator fence
+        cancel interrupts the watch through
+        _check_not_cancelled; the canceller and the reconciler
+        own that disarm.
+        """
         while True:
             await self._check_not_cancelled(state)
             pr = await self._read_pr(state)
-            if pr.head_sha != head:
-                return await self._stall(
-                    state,
-                    "PR head moved after arming; review the new head",
-                )
             if pr.is_merged:
                 return await self._outcome(state, TaskStatus.MERGED)
             if pr.is_closed:
                 return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
+            if pr.head_sha != head:
+                outcome = await self._disarm_via_fence(state)
+                if outcome.state is FenceState.ALREADY_MERGED:
+                    return await self._outcome(state, TaskStatus.MERGED)
+                return await self._stall(
+                    state,
+                    "PR head moved after arming; disarmed through "
+                    "the fence, refusing to ship an unreviewed head",
+                )
             if not pr.auto_merge_armed:
                 return await self._stall(
                     state,
                     "auto-merge is no longer armed and the PR is "
                     "not merged; refusing to re-arm over a disarm",
                 )
+            blocker, terminal = await self._approval_blocker(
+                state, pr, head
+            )
+            if terminal:
+                # A write collaborator requested changes after
+                # arming: this head must not merge.
+                assert blocker is not None
+                outcome = await self._disarm_via_fence(state)
+                if outcome.state is FenceState.ALREADY_MERGED:
+                    return await self._outcome(state, TaskStatus.MERGED)
+                state.findings = [*state.findings, blocker]
+                return await self._outcome(state, TaskStatus.READY)
             if not await self._sleep_watch(state):
+                try:
+                    self.gate.check_deadline()
+                except AdmissionsBlockedError:
+                    outcome = await self._disarm_via_fence(state)
+                    if outcome.state is FenceState.ALREADY_MERGED:
+                        return await self._outcome(
+                            state, TaskStatus.MERGED
+                        )
+                    state.findings = [
+                        *state.findings,
+                        "hard deadline passed after arming; PR "
+                        "disarmed through the fence, awaiting "
+                        "manual merge",
+                    ]
+                    return await self._outcome(state, TaskStatus.READY)
                 state.findings = [
                     *state.findings,
                     "auto-merge armed at the approved head; merge "
@@ -1862,19 +1816,22 @@ class Pipeline:
                 ]
                 return await self._outcome(state, TaskStatus.ARMED)
 
+
     async def _ship(
         self, state: _State, workspace: GitWorkspace
     ) -> TaskOutcome | list[str]:
-        """Ship, or return builder-repairable ship blockers.
+        """Ship the reviewed, tested PR.
 
         Deliberate choice (issue #10): with arming off, delivery
         is a human/collaborator merge handoff (READY). With
         arming on, delivery is verified fenced shipping: mark
-        ready -> verify collaborator approval at head -> watch
-        CI green -> fence-arm -> watch to merged. An arm failure
-        decides from PR state reads only and never falls back to
-        a direct merge. Pending approval/CI
-        is READY, pending merge is ARMED; both are journaled
+        ready -> fence-arm -> guard-watch to merged. The arm
+        comes immediately after mark-ready (issue #302), while
+        collaborator approval is still outstanding, so the PR
+        is never yet in clean status; GitHub merges it when
+        approval and CI clear. An arm failure decides from PR
+        state reads only and never falls back to a direct
+        merge. Pending merge is ARMED; both are journaled
         outcomes with the issue left open for revisit, and
         `Closes #...` in the PR body is never the verification.
         A verified draft that was never marked ready -- the
@@ -2003,79 +1960,16 @@ class Pipeline:
             ]
             return await self._outcome(state, TaskStatus.READY)
 
-        kind, blocker = await self._watch_approval(state, head)
-        if kind == "merged":
-            return await self._outcome(state, TaskStatus.MERGED)
-        if kind == "closed":
-            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
-        if blocker is not None:
-            if kind == "pending":
-                blocker = (
-                    f"{blocker}; approval still pending when the "
-                    "watch bound expired. PR is ready, not armed; "
-                    "re-admit the issue to revisit shipping, or "
-                    "merge manually"
-                )
-            state.findings = [*state.findings, blocker]
-            if already_armed:
-                state.findings = [
-                    *state.findings,
-                    "PR is already armed without verified "
-                    "collaborator approval; disarm it through the "
-                    "kill fence or manually -- not repaired over "
-                    "a live arm",
-                ]
-                return await self._outcome(state, TaskStatus.ARMED)
-            return await self._outcome(state, TaskStatus.READY)
-
-        kind, detail = await self._watch_checks(state, head)
-        if kind == "merged":
-            return await self._outcome(state, TaskStatus.MERGED)
-        if kind == "closed":
-            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
-        if kind == "blocked":
-            if already_armed:
-                state.findings = [
-                    *state.findings,
-                    *detail,
-                    "PR is already armed with CI/merge blockers; "
-                    "it will not merge until they clear or it is "
-                    "disarmed -- not repaired over a live arm",
-                ]
-                return await self._outcome(state, TaskStatus.ARMED)
-            return detail
-        if kind == "pending":
-            state.findings = [
-                *state.findings,
-                "collaborator approval verified at the reviewed "
-                "head; CI still pending when the watch bound "
-                f"expired ({'; '.join(detail)}). PR is ready, "
-                "not armed; re-admit the issue to revisit "
-                "shipping, or merge manually",
-            ]
-            status = TaskStatus.ARMED if already_armed else TaskStatus.READY
-            return await self._outcome(state, status)
-
-        # CI green at the approved head. Re-verify approval and
-        # PR shape: an approval dismissed or a base retargeted
-        # during the CI watch must not ship.
-        pr = await self._read_pr(state)
-        if pr.head_sha != head or pr.draft:
-            return await self._stall(
-                state, "PR changed during CI watch; refusing to ship"
-            )
-        if pr.is_merged:
-            return await self._outcome(state, TaskStatus.MERGED)
-        if pr.is_closed:
-            return await self._outcome(state, TaskStatus.CLOSED_UNMERGED)
-        blocker, _ = await self._approval_blocker(state, pr, head)
-        if blocker is not None:
-            state.findings = [*state.findings, blocker]
-            status = TaskStatus.ARMED if already_armed else TaskStatus.READY
-            return await self._outcome(state, status)
         if already_armed or pr.auto_merge_armed:
             return await self._watch_armed(state, head)
 
+        # Arm immediately, before approval and CI converge
+        # (issue #302): collaborator approval is still
+        # outstanding at this point, so the PR cannot be in
+        # clean status and GitHub accepts the arm. GitHub merges
+        # when approval and CI clear; the guard watch follows
+        # the arm. Past the hard deadline the arm is refused
+        # (the check above and this one both stand).
         self._check_deadline(state)
         try:
             record = await self.fence.arm_auto_merge(

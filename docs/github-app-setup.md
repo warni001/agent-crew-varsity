@@ -238,8 +238,10 @@ scale-to-zero receiver / task / sandbox / rust-sandbox Container Apps
 reconcile (30-minute schedule) and smoke jobs, plus the
 rollback task/sandbox jobs; storage with the `VarsitySpend`
 table, `varsity-admissions` queue, and `sandbox-mailbox` blob
-container; Log Analytics capped at 0.1 GB/day; Key Vault
-(App PEM, webhook secret, session-signing key). The App
+container; the Log Analytics 0.1 GB/day cap was removed Dec 31
+(#287/#288), and ingestion beyond the 5 GB/month free tier is
+billed at $2.30/GB and is unmonitored; Key Vault (App PEM,
+webhook secret, session-signing key). The App
 Insights connection string is wired into workload env but
 nothing in code consumes it.
 

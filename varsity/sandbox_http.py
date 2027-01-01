@@ -135,7 +135,7 @@ _PYTEST_SHORT_FLAGS = frozenset(
     if option.startswith("-") and not option.startswith("--") and len(option) == 2
 )
 _SHELL_BOUNDARIES = {
-    ";", "&&", "||", "|", "&", "\n",
+    ";", "&&", "||", "|", "&", "\n", "(", ")",
     "if", "then", "elif", "else", "fi", "do", "done",
 }
 _SHELL_REDIRECTIONS = {"<", ">", "<<", ">>", "<&", ">&", "&>", "&>>", ">|"}
@@ -328,6 +328,12 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
     return None
 
 
+def _is_provable_target(argument: str) -> bool:
+    """A positional only proves a targeted run if the shell passes it to
+    pytest unchanged: no variable/command expansion and no bare glob."""
+    return "$" not in argument and "`" not in argument and argument not in {"*", "**"}
+
+
 def _is_full_suite_target(target: str) -> bool:
     # A node id is a targeted selection even when it starts at tests/.
     if "::" in target:
@@ -348,10 +354,14 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
     while i < len(arguments):
         argument = arguments[i]
         if argument == "--":
-            positional = arguments[i + 1 :]
-            return not positional or any(
-                _is_full_suite_target(item) for item in positional
-            )
+            positional = [
+                item
+                for item in arguments[i + 1 :]
+                if _is_provable_target(item)
+            ]
+            if any(_is_full_suite_target(item) for item in positional):
+                return True
+            return not (has_target or positional)
         if argument.startswith("-") and argument != "-":
             option, separator, _value = argument.partition("=")
             if separator:
@@ -376,6 +386,12 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
             # target is unprovable, so the invocation cannot be proven
             # targeted. Fail closed.
             return True
+        if not _is_provable_target(argument):
+            # An unresolved expansion ($VAR, `...`, a bare glob) expands
+            # in the shell to something the fence cannot see, so it
+            # cannot prove the invocation is targeted.
+            i += 1
+            continue
         has_target = True
         if _is_full_suite_target(argument):
             return True
@@ -384,7 +400,7 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
 
 
 def _shell_command_tokens(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>")
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>()")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = "#"

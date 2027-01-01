@@ -126,6 +126,11 @@ def _run_shell(
         ("nice -n 5 pytest", True),
         (["pytest", "--frobnicate", "tests/test_ledger.py"], False),
         (["pytest", "-Z", "tests/test_ledger.py"], False),
+        (["pytest", "--log-cli-level", "INFO"], False),
+        ("pytest $TARGET", True),
+        (["pytest", "$TARGET"], False),
+        ("(pytest)", True),
+        (["pytest", "*"], False),
     ],
 )
 def test_builder_refuses_full_suite_pytest_before_execution(
@@ -170,6 +175,8 @@ def test_builder_refuses_full_suite_pytest_before_execution(
         (["pytest", "-qsv", "tests/test_ledger.py"], False),
         ("! pytest tests/test_ledger.py", True),
         ("pytest -k ledger tests/test_ledger.py", True),
+        (["pytest", "tests/test_ledger.py", "--"], False),
+        ("(pytest tests/test_ledger.py)", True),
     ],
 )
 def test_builder_forwards_targeted_pytest_unchanged(

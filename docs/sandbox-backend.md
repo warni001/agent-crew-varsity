@@ -23,21 +23,25 @@ signing private key stays task-side in Key Vault.
 Session lifecycle, numbers from `varsity/sandbox_http.py`:
 
 - Create: task POSTs `/sessions` with an Ed25519-signed
-  `SessionCreate` (admission id, session id, checkout SAS URL,
-  bearer-token hash, expiry). Signature expiry is 300s
-  (`SIGNATURE_EXPIRY_SECONDS`); the client allows 180s for the
-  create call (cold start + checkout fetch). One live session at
-  a time: a second create gets 409 busy, and a consumed session
-  id cannot be replayed. The checkout archive is still fetched
-  from a single-blob, read-only user-delegation SAS URL minted
-  by `BlobMailbox.create` — in HTTP mode the mailbox carries
-  only the checkout, never tool RPC.
+  `SessionCreate` (admission id, session id, the checkout archive
+  inline as base64 with its sha256 covered by the signature —
+  issue #206 — bearer-token hash, expiry). Signature expiry is
+  300s (`SIGNATURE_EXPIRY_SECONDS`); the client allows 180s for
+  the create call (cold start + checkout extract). One live
+  session at a time: a second create gets 409 busy, and a
+  consumed session id cannot be replayed. In HTTP mode the blob
+  mailbox carries nothing; it survives only in the rollback
+  transport below.
 - RPC: bearer-authenticated `POST /sessions/{id}/rpc` for file
-  ops; shell is async start/poll (`POST .../shell`, then
-  `GET .../shell/{shell_id}` every 2s) so commands outlive the
-  ingress request cap. Per-request HTTP timeout is 120s
-  (`RPC_TIMEOUT_SECONDS`); concurrent shell jobs are bounded at
-  64 for resource safety, with no ceiling on caller shell timeouts.
+  ops (including the `tree`/`read_many` bulk reads); shell is
+  start + WebSocket stream (`POST .../shell`, then the
+  `/shell/{shell_id}/stream` socket carries output and controls,
+  result frame completes) so commands outlive the ingress
+  request cap and output is never polled; a one-shot status GET
+  exists only to recover if the stream breaks (issue #311).
+  Per-request HTTP timeout is 120s (`RPC_TIMEOUT_SECONDS`);
+  concurrent shell jobs are bounded at 64 for resource safety,
+  with no ceiling on caller shell timeouts.
 - Keepalive/TTL: the task POSTs `.../keepalive` every 60s
   (`KEEPALIVE_INTERVAL_SECONDS`), which holds the replica
   against the 300s scale-in cooldown; 3 consecutive keepalive

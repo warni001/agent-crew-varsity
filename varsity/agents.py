@@ -56,9 +56,10 @@ from pydantic_ai.exceptions import (
     ModelRetry,
 )
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import FileEntry
+from pydantic_ai.workspaces import CommandResult, FileEntry
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
     DeduplicateFileReads,
@@ -932,6 +933,25 @@ class _BulkReadBackend(Protocol):
     ) -> list[ReadFileResult]: ...
 
 
+@runtime_checkable
+class _RunBackend(Protocol):
+    """The sandbox backend's command surface (issue #324).
+
+    Same reach-through as ``_BulkReadBackend``: the concrete
+    backend's streamed ``run``, exposed to the model as the
+    builder's only command tool.
+    """
+
+    async def run(
+        self,
+        command: str,
+        *,
+        shell: bool = ...,
+        env: Mapping[str, str] | None = ...,
+        timeout: float | None = ...,
+    ) -> CommandResult: ...
+
+
 def _bulk_read_toolset() -> FunctionToolset[AdmissionDeps]:
     """Model-facing tree + read_files, alongside Coder's file tools.
 
@@ -990,6 +1010,75 @@ def _bulk_read_toolset() -> FunctionToolset[AdmissionDeps]:
     return toolset
 
 
+def _run_toolset() -> FunctionToolset[AdmissionDeps]:
+    """Model-facing run: the builder's only command tool (#324).
+
+    Coder's bundled Shell tool runs long commands through a
+    file-poll wrapper inside the sandbox (the #321 trace: ~1s
+    probes of an output log for a 3-minute test). This tool calls
+    the backend's streamed run directly, so every command takes
+    the WebSocket path. The tool metadata declares its command
+    argument as a shell command, so RequireVerification keeps
+    recognizing verification runs in the history exactly as it
+    did for the Shell tool's calls.
+    """
+    toolset = FunctionToolset[AdmissionDeps]()
+
+    @toolset.tool(
+        metadata={"code_arg_language": "shell", "code_arg_name": "command"}
+    )
+    async def run(
+        ctx: RunContext[AdmissionDeps],
+        command: str,
+        timeout: float | None = None,
+    ) -> str:
+        """Run a shell command in the workspace and return its
+        output. Output streams live; there is no background mode —
+        for a long command, pass a generous timeout (the admission
+        deadline bounds it regardless). Use this for tests, builds,
+        searches, and every other command."""
+        backend = ctx.workspace.backend
+        if not isinstance(backend, _RunBackend):
+            raise ModelRetry("this workspace cannot run commands")
+        result = await backend.run(command, shell=True, timeout=timeout)
+        parts = [f"exit code: {result.exit_code}"]
+        if result.stdout:
+            parts.append(result.stdout)
+        if result.stderr:
+            parts.append(f"stderr:\n{result.stderr}")
+        return "\n".join(parts)
+
+    return toolset
+
+
+def _coder_without_shell(coder: Coder) -> Coder:
+    """The Coder bundle minus its Shell capability (issue #324).
+
+    One command path: the bundle's Shell tool is the file-poll
+    transport; the builder's commands go through the ``run``
+    toolset instead. Coder offers no opt-out for its Shell, so
+    the child is swapped out through ``CombinedCapability._rebound``
+    — the container's supported way to replace its children. If a
+    harness upgrade renames or drops the Shell, this filter
+    silently matches nothing; the tool-inventory test pins a
+    stock Coder carrying exactly one Shell so that day fails loud
+    here instead of quietly restoring the second shell.
+
+    The replacements mapping is explicit, one decision per child
+    occurrence: ``_rebound``'s positional default only holds for
+    one-for-one swaps, and a removal misaligns it.
+    """
+    replacements: dict[int, list[Any]] = {}
+    kept: list[Any] = []
+    for child in coder.capabilities:
+        if isinstance(child, Shell):
+            replacements[id(child)] = [None]
+        else:
+            replacements[id(child)] = [child]
+            kept.append(child)
+    return coder._rebound(kept, replacements)
+
+
 def build_builder_agent(
     model: Model,
     *,
@@ -1032,38 +1121,40 @@ def build_builder_agent(
         WarnOnCacheBusts(warn=tuning.warn_on_cache_busts),
         # No working_dir: Coder requires the run workspace, which the
         # pipeline always sets to the remote sandbox.
-        Coder(
-            sub_agents=False,
-            autonomy=tuning.builder_autonomy,
-            instructions=HEADLESS_TEXT,
-            repo_context=RepoContext(
-                walk_up="repo_root",
-                nested_inject="pointer",
-                filenames=("AGENTS.md",),
-            ),
-            detect_loops=DetectLoops(
-                window=tuning.loop_window,
-                repeated_call_threshold=tuning.loop_repeated_call_threshold,
-                repeated_result_threshold=(
-                    tuning.loop_repeated_result_threshold
+        _coder_without_shell(
+            Coder(
+                sub_agents=False,
+                autonomy=tuning.builder_autonomy,
+                instructions=HEADLESS_TEXT,
+                repo_context=RepoContext(
+                    walk_up="repo_root",
+                    nested_inject="pointer",
+                    filenames=("AGENTS.md",),
                 ),
-                alternating_calls_threshold=(
-                    tuning.loop_alternating_calls_threshold
+                detect_loops=DetectLoops(
+                    window=tuning.loop_window,
+                    repeated_call_threshold=tuning.loop_repeated_call_threshold,
+                    repeated_result_threshold=(
+                        tuning.loop_repeated_result_threshold
+                    ),
+                    alternating_calls_threshold=(
+                        tuning.loop_alternating_calls_threshold
+                    ),
+                    repeated_text_threshold=tuning.loop_repeated_text_threshold,
+                    repeated_parallel_call_threshold=(
+                        tuning.loop_repeated_parallel_call_threshold
+                    ),
+                    action="nudge",
                 ),
-                repeated_text_threshold=tuning.loop_repeated_text_threshold,
-                repeated_parallel_call_threshold=(
-                    tuning.loop_repeated_parallel_call_threshold
+                wrap_up_at_limits=WrapUpAtLimits(
+                    prompt=WRAP_UP_TEXT,
+                    timeout_margin=tuning.wrap_up_margin_seconds,
                 ),
-                action="nudge",
-            ),
-            wrap_up_at_limits=WrapUpAtLimits(
-                prompt=WRAP_UP_TEXT,
-                timeout_margin=tuning.wrap_up_margin_seconds,
-            ),
-            caching=tuning.builder_caching,
-            strict=False,
-            unrestricted_filesystem=False,
-            max_image_side=None,
+                caching=tuning.builder_caching,
+                strict=False,
+                unrestricted_filesystem=False,
+                max_image_side=None,
+            )
         ),
         # Deterministic, no model cost. RepairToolArguments is
         # already composed by Coder (pinned by test), so it is not
@@ -1077,7 +1168,7 @@ def build_builder_agent(
         model,
         deps_type=AdmissionDeps,
         output_type=output_type,
-        toolsets=[_bulk_read_toolset()],
+        toolsets=[_bulk_read_toolset(), _run_toolset()],
         instructions=_BUILDER.format(ponytail=load_ponytail_text()),
         model_settings=settings,
         retries={

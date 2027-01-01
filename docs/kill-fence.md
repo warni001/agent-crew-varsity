@@ -9,8 +9,11 @@ never a silent merge, never "cancelled" reported while still armed.
 The spike design below is now the production wiring (Dec 20,
 2026): GraphQL arm/disarm in `varsity/github.py`, fence in
 `varsity/fence.py`, operator cancel/global-stop on the receiver,
-and the pipeline ship step arming through the fence only after
-the approval poll (below).
+and the pipeline ship step arming through the fence. (Arm order
+changed Jan 1, 2027, issue #302: ship now arms immediately after
+mark-ready, and the approval poll and CI watch run as disarm
+guards — the fence's disarm path is what they feed. Current
+state: [architecture.md](architecture.md).)
 
 ## Why the old disarm failed
 

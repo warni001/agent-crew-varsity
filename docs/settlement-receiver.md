@@ -86,7 +86,7 @@ is neither armed nor merged. Closed-unmerged, stalled, and refused settle as sum
 comment + `stalled` tag, issue left open for body-edit
 re-admission. Cost by role in the comment is unrounded, but it
 is not always exact: a missing-usage response on a priced
-deployment (and the trajectory-judge charge) is accrued as a
+deployment is accrued as a
 bounded **estimate** — request-sized input bound plus role
 estimate output bound — with the ledger row labelled `estimated`, and the
 work is kept (owner decision, Dec 20, 2026; `varsity/gate.py`).

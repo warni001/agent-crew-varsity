@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, cast
 
 import httpx
@@ -31,7 +32,7 @@ from varsity.sandbox_rpc import (
     TreeRequest,
     WriteBytesRequest,
 )
-from varsity.sandbox_worker import make_checkout_archive
+from varsity.sandbox_worker import RunControl, make_checkout_archive
 
 
 def test_repo_config_routes_to_named_sandbox_app() -> None:
@@ -146,7 +147,13 @@ def test_builder_refuses_full_suite_pytest_before_execution(
 
     calls: list[RunRequest] = []
 
-    def unexpected(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def unexpected(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         raise AssertionError("refused command was executed")
@@ -192,7 +199,13 @@ def test_builder_forwards_targeted_pytest_unchanged(
 
     calls: list[RunRequest] = []
 
-    def executed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def executed(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         return RpcResponse(
@@ -225,7 +238,13 @@ def test_gate_session_executes_pytest_unchanged(
 
     calls: list[RunRequest] = []
 
-    def executed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def executed(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         return RpcResponse(
@@ -364,9 +383,15 @@ def test_close_waits_for_delayed_shell_handler(tmp_path: Path, monkeypatch: pyte
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def delayed(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         time.sleep(0.5)
-        return original(self, request, **_kwargs)
+        return original(self, request, on_chunk=on_chunk, control=control)
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     client, private, root, archive = _setup(tmp_path)
@@ -392,9 +417,15 @@ def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypa
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def delayed(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         time.sleep(1.0)
-        return original(self, request, **_kwargs)
+        return original(self, request, on_chunk=on_chunk, control=control)
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
@@ -463,9 +494,15 @@ def test_expired_cleanup_failure_refuses_reuse(
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
+    def delayed(
+        self: SandboxWorker,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         time.sleep(1.0)
-        return original(self, request, **_kwargs)
+        return original(self, request, on_chunk=on_chunk, control=control)
 
     client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
@@ -766,7 +803,7 @@ async def test_transport_run_streams_and_never_polls() -> None:
         base_url="http://sandbox.test",
         session_id="s1",
         token="tok",
-        client=http,  # type: ignore[arg-type]
+        client=http,
         ws_connect=_FakeWsConnect(_FakeWs([output_frame, result_frame])),
     )
     result = await transport.call(RunRequest(id="r1", command=["true"]), timeout=30)
@@ -784,7 +821,7 @@ async def test_transport_dropped_stream_uses_status_fetch() -> None:
         base_url="http://sandbox.test",
         session_id="s1",
         token="tok",
-        client=http,  # type: ignore[arg-type]
+        client=http,
         ws_connect=_FakeWsConnect(ConnectionError("dropped")),
     )
     result = await transport.call(RunRequest(id="r1", command=["true"]), timeout=30)

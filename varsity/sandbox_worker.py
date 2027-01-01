@@ -144,16 +144,14 @@ class RunControl:
     """
 
     def __init__(self) -> None:
-        self.action: str | None = None
-        self.event = threading.Event()
+        self.interrupt_event = threading.Event()
+        self.terminate_event = threading.Event()
 
     def interrupt(self) -> None:
-        self.action = "interrupt"
-        self.event.set()
+        self.interrupt_event.set()
 
     def terminate(self) -> None:
-        self.action = "terminate"
-        self.event.set()
+        self.terminate_event.set()
 
 
 class SandboxWorker:
@@ -475,24 +473,39 @@ class SandboxWorker:
                     duration_ms=int((time.monotonic() - started) * 1000),
                 )
             self._active.add(proc)
+        finished = threading.Event()
+        watcher: threading.Thread | None = None
         if control is not None:
 
             def watch() -> None:
-                control.event.wait()
-                if control.action == "interrupt":
-                    try:
-                        os.killpg(proc.pid, signal.SIGINT)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                else:
-                    _terminate_tree(proc)
+                # Applies controls until the run completes: an
+                # interrupt is consumed once (the process may catch
+                # SIGINT and keep running, and a later terminate must
+                # still land), a terminate is never overwritten, and
+                # the thread exits with the run instead of waiting
+                # forever on a signal that may never come.
+                while not finished.is_set():
+                    if control.terminate_event.is_set():
+                        _terminate_tree(proc)
+                        return
+                    if control.interrupt_event.is_set():
+                        control.interrupt_event.clear()
+                        try:
+                            os.killpg(proc.pid, signal.SIGINT)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    finished.wait(0.05)
 
-            threading.Thread(target=watch, daemon=True).start()
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
         try:
             out, err, overflow, timed_out = _collect_output(
                 proc, request.timeout, on_chunk=on_chunk
             )
         finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join(timeout=5)
             with self._active_lock:
                 self._active.discard(proc)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -535,25 +548,28 @@ class SandboxWorker:
         stack: list[tuple[Path, str]] = [(target, base)]
         while stack:
             directory, virtual = stack.pop()
+            # Iterated in place, cap checked per entry: a directory
+            # past the cap is refused without materializing or
+            # sorting all of it first. The final sort below orders
+            # the whole response.
             with os.scandir(directory) as children:
-                ordered = sorted(children, key=lambda child: child.name)
-            for child in ordered:
-                if len(entries) >= MAX_LIST_ENTRIES:
-                    # Same bound and refusal as list_dir: one RPC
-                    # message carries the whole tree.
-                    raise _Refused(
-                        "output_limit",
-                        "tree has too many entries for one RPC message",
+                for child in children:
+                    if len(entries) >= MAX_LIST_ENTRIES:
+                        # Same bound and refusal as list_dir: one RPC
+                        # message carries the whole tree.
+                        raise _Refused(
+                            "output_limit",
+                            "tree has too many entries for one RPC message",
+                        )
+                    entries.append(
+                        self._entry(Path(child.path), f"{virtual}/{child.name}")
                     )
-                entries.append(
-                    self._entry(Path(child.path), f"{virtual}/{child.name}")
-                )
-                if (
-                    child.name not in _ARCHIVE_SKIP_DIRS
-                    and child.name != ".git"
-                    and child.is_dir(follow_symlinks=False)
-                ):
-                    stack.append((Path(child.path), f"{virtual}/{child.name}"))
+                    if (
+                        child.name not in _ARCHIVE_SKIP_DIRS
+                        and child.name != ".git"
+                        and child.is_dir(follow_symlinks=False)
+                    ):
+                        stack.append((Path(child.path), f"{virtual}/{child.name}"))
         entries.sort(key=lambda entry: entry.path)
         return TreeResult(entries=entries)
 
@@ -568,7 +584,12 @@ class SandboxWorker:
                 # call: the rest of the batch still lands.
                 files.append(ReadManyEntry(path=path, error=str(exc)))
                 continue
-            if total + len(data) > MAX_MESSAGE_BYTES:
+            encoded = base64.b64encode(data)
+            # The budget is the serialized response, not the raw
+            # bytes: base64 inflates by a third, and each entry also
+            # carries its path and JSON framing (the fixed slack).
+            cost = len(encoded) + len(path) + 64
+            if total + cost > MAX_MESSAGE_BYTES:
                 # The batch rides one RPC message; past the message
                 # cap the file reports per-file instead of failing
                 # the call, and later smaller files still fit.
@@ -580,12 +601,8 @@ class SandboxWorker:
                     )
                 )
                 continue
-            total += len(data)
-            files.append(
-                ReadManyEntry(
-                    path=path, data_b64=base64.b64encode(data).decode()
-                )
-            )
+            total += cost
+            files.append(ReadManyEntry(path=path, data_b64=encoded.decode()))
         return ReadManyResult(files=files)
 
 

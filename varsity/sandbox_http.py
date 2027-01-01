@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import hashlib
 import hmac
 import json
@@ -236,6 +237,9 @@ class _ShellJob:
     _queue: asyncio.Queue[dict[str, Any]] | None = field(default=None, repr=False)
     _buffer: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _decoders: dict[str, codecs.IncrementalDecoder] = field(
+        default_factory=dict, repr=False
+    )
 
     def attach(
         self,
@@ -265,21 +269,39 @@ class _ShellJob:
             return
         loop.call_soon_threadsafe(queue.put_nowait, frame)
 
+    def _emit_text(self, stream: str, text: str) -> None:
+        # The subscriber is captured under the lock, with the buffer
+        # append: a chunk appended before attach() is delivered by
+        # the replay alone, and one appended after goes only to the
+        # subscriber captured here. Reading the subscriber after the
+        # lock would deliver the first kind twice.
+        frame = {"type": "output", "stream": stream, "data": text}
+        with self._lock:
+            self._buffer.append(frame)
+            loop, queue = self._loop, self._queue
+        if loop is not None and queue is not None:
+            loop.call_soon_threadsafe(queue.put_nowait, frame)
+
     def emit_chunk(self, stream: str, data: bytes) -> None:
         # Called from the worker's drain threads. Chunk text is the
         # live view only; the result frame carries the authoritative
-        # full output, decoded whole.
-        frame = {
-            "type": "output",
-            "stream": stream,
-            "data": data.decode(errors="replace"),
-        }
-        with self._lock:
-            self._buffer.append(frame)
-        self._push(frame)
+        # full output, decoded whole. Decoding is incremental per
+        # stream: a pipe read can split a multi-byte character, and
+        # a per-chunk decode would corrupt it in the live view.
+        decoder = self._decoders.get(stream)
+        if decoder is None:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            self._decoders[stream] = decoder
+        text = decoder.decode(data)
+        if text:
+            self._emit_text(stream, text)
 
     def emit_result(self) -> None:
         if self.response is not None:
+            for stream, decoder in self._decoders.items():
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    self._emit_text(stream, tail)
             self._push(
                 {
                     "type": "result",
@@ -937,6 +959,7 @@ class HttpSandboxTransport:
         self._owns_client = client is None if owns_client is None else owns_client
         self._keepalive_task: asyncio.Task[None] | None = None
         self._keepalive_error: str | None = None
+        self._keepalive_lost = asyncio.Event()
         self._lock = asyncio.Lock()
 
     async def _http(self) -> Any:
@@ -975,6 +998,7 @@ class HttpSandboxTransport:
                         # during shell polling.
                         self._keepalive_error = (
                             f"{type(exc).__name__}: {redact(str(exc))}")
+                        self._keepalive_lost.set()
                         _LOG.error(
                             "sandbox keepalive exhausted; transport "
                             "latched unavailable")
@@ -1081,13 +1105,28 @@ class HttpSandboxTransport:
                     raise WorkspaceUnavailableError(
                         "sandbox shell did not finish before timeout"
                     )
-                try:
-                    frame = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                except TimeoutError:
+                # The receive races the keepalive latch: a silent
+                # command must not sit in recv() until its deadline
+                # when the session lease is already lost.
+                recv = asyncio.ensure_future(ws.recv())
+                lost = asyncio.ensure_future(self._keepalive_lost.wait())
+                done, pending = await asyncio.wait(
+                    {recv, lost},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if lost in done:
+                    self._check_keepalive()
+                if recv not in done:
                     await self._send_control(ws, "terminate")
                     raise WorkspaceUnavailableError(
                         "sandbox shell did not finish before timeout"
-                    ) from None
+                    )
+                frame = recv.result()
                 message = json.loads(frame)
                 if isinstance(message, dict) and message.get("type") == "result":
                     return RpcResponse.model_validate(message["response"])

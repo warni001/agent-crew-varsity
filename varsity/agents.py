@@ -15,22 +15,32 @@ import json
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent, NativeOutput, RunContext
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentRunResultEvent,
+    NativeOutput,
+    RunContext,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
     RetryOnModelErrors,
     on_event,
 )
-from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
-from pydantic_ai.models import Model
+from pydantic_ai.messages import ModelMessage, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.openai._model_response_streaming import (
+    ModelResponseStreamedResponse,
+)
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
     OpenAIChatModelSettings,
@@ -40,7 +50,13 @@ from pydantic_ai.models.openai import (
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.exceptions import ModelConnectionError
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelRetry,
+)
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import FileEntry
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
@@ -70,6 +86,7 @@ from varsity.prices import (
     REASONING_EFFORTS,
     PriceTable,
 )
+from varsity.sandbox import ReadFileResult
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -131,6 +148,7 @@ class HarnessConfig:
     connection_retry_max_attempts: int = 3
     connection_retry_initial_delay_seconds: float = 0.1
     connection_retry_max_delay_seconds: float = 0.1
+    connection_retry_rate_limit_delay_seconds: float = 65.0
 
     def __post_init__(self) -> None:
         positive = {
@@ -178,6 +196,9 @@ class HarnessConfig:
             ),
             "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": (
                 self.connection_retry_max_delay_seconds
+            ),
+            "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS": (
+                self.connection_retry_rate_limit_delay_seconds
             ),
         }.items():
             if (
@@ -303,6 +324,10 @@ class HarnessConfig:
                 "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS",
                 defaults.connection_retry_max_delay_seconds,
             ),
+            connection_retry_rate_limit_delay_seconds=number(
+                "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS",
+                defaults.connection_retry_rate_limit_delay_seconds,
+            ),
         )
 
 
@@ -315,7 +340,34 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
     and an exhausted retry looked like a first-attempt failure:
     attempt-level records at the retry boundary (role=, attempt
     n/max, outcome=) make both visible to CrowsGlass/log review.
+
+    Rate limits (issue #304): the base already waits out the
+    provider's retry-after when the predicate admits the error;
+    Varsity's predicate did not, so a 429 failed the stage on the
+    spot. The one deliberate addition here is a floor for the
+    no-retry-after case: the wait is at least the configured
+    rate-limit delay, and the wait is logged with its delay.
     """
+
+    def __init__(
+        self,
+        *,
+        retry_on: tuple[type[Exception], ...],
+        max_attempts: int,
+        initial_delay: float,
+        max_delay: float,
+        connection_max_delay_seconds: float,
+        rate_limit_delay_seconds: float,
+    ) -> None:
+        super().__init__(
+            retry_on=retry_on,
+            max_attempts=max_attempts,
+            initial_delay=initial_delay,
+            max_delay=max_delay,
+        )
+        self._connection_max_delay_seconds = connection_max_delay_seconds
+        self._rate_limit_delay_seconds = rate_limit_delay_seconds
+        self._pending_rate_limit = False
 
     def _log_attempt(
         self, ctx: RunContext[Any], outcome: str, error: str = ""
@@ -340,6 +392,7 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
         request_context: Any,
         response: Any,
     ) -> Any:
+        self._pending_rate_limit = False
         result = await super().after_model_request(
             ctx, request_context=request_context, response=response
         )
@@ -356,6 +409,7 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
         request_context: Any,
         error: Exception,
     ) -> Any:
+        self._pending_rate_limit = isinstance(error, ModelRateLimitError)
         # Log before super(): it raises (RetryModelRequest for a
         # retry, the error itself when attempts are exhausted).
         final = self._attempt >= self.max_attempts
@@ -368,16 +422,55 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
             ctx, request_context=request_context, error=error
         )
 
+    def _delay(
+        self, ctx: RunContext[Any], retry_after: float | None
+    ) -> float | None:
+        delay = super()._delay(ctx, retry_after)
+        if delay is None:
+            return delay
+        if not self._pending_rate_limit:
+            # Connection errors keep their pre-#304 envelope: the
+            # raised ceiling exists only to admit window-scale
+            # rate-limit waits, not to grow connection backoff.
+            return min(delay, self._connection_max_delay_seconds)
+        if retry_after is None:
+            # The provider named no wait; the configured floor
+            # stands in for the rate-limit window (issue #304).
+            delay = max(delay, self._rate_limit_delay_seconds)
+        role = getattr(ctx.deps, "role", None)
+        admission_id = getattr(ctx.deps, "admission_id", "")
+        _LOG.info(
+            "model request rate-limit wait role=%s admission=%s "
+            "delay=%.1fs",
+            role.value if role is not None else "unknown",
+            admission_id,
+            delay,
+        )
+        return delay
+
 
 def _connection_retry(
     harness: HarnessConfig | None = None,
 ) -> RetryOnModelErrors[Any]:
     config = harness if harness is not None else HarnessConfig()
     return _LoggingConnectionRetry(
-        retry_on=(ModelConnectionError,),
+        retry_on=(ModelConnectionError, ModelRateLimitError),
         max_attempts=config.connection_retry_max_attempts,
         initial_delay=config.connection_retry_initial_delay_seconds,
-        max_delay=config.connection_retry_max_delay_seconds,
+        # The base refuses a retry-after longer than max_delay, so
+        # the ceiling must reach the rate-limit floor or window
+        # waits are refused (issue #304); the subclass clamps
+        # connection-error waits back to the connection ceiling.
+        max_delay=max(
+            config.connection_retry_max_delay_seconds,
+            config.connection_retry_rate_limit_delay_seconds,
+        ),
+        connection_max_delay_seconds=(
+            config.connection_retry_max_delay_seconds
+        ),
+        rate_limit_delay_seconds=(
+            config.connection_retry_rate_limit_delay_seconds
+        ),
     )
 
 
@@ -461,6 +554,7 @@ pipeline reruns the suite itself: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
 Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
 Batch independent tool calls in one response: several file reads, searches, or checks together, not one per response. One needed call goes alone. Never skip a needed call.
+Discover with tree, read with read_files: one tree call replaces recursive list_directory walks, and one read_files call replaces several read_file calls. read_file and edit_file stay for single files, ranges, and edits.
 """ + HEADLESS_TEXT + """
 {ponytail}"""
 
@@ -654,6 +748,9 @@ class RoleAgents:
     builder: Agent[AdmissionDeps, BuildReport]
     reviewer: Agent[AdmissionDeps, Verdict]
     auditor: Agent[AdmissionDeps, Prescription | None]
+    # Pydantic AI chooses streaming at the run call, not in ModelSettings.
+    # This provider-derived set keeps the choice beside the role wiring.
+    streamed_roles: frozenset[Role] = frozenset()
 
 
 def _classic_endpoint(value: str) -> str:
@@ -733,7 +830,34 @@ def _nim_model(config: AgentConfig, deployment: str) -> Model:
             max_retries=0,
         )
     )
-    return OpenAIChatModel(deployment, provider=provider)
+    return _NIMChatModel(deployment, provider=provider)
+
+
+class _NIMChatModel(OpenAIChatModel):
+    """Keep NIM transport requests non-streamed, including Coder runs.
+
+    Coder's event capabilities make pydantic-ai use ``request_stream``
+    even when the caller uses ``Agent.run``. NIM gets the ordinary request
+    over the wire; the completed response is wrapped so those event hooks
+    still receive the assembled parts.
+    """
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        del run_context
+        response = await super().request(
+            messages, model_settings, model_request_parameters
+        )
+        yield ModelResponseStreamedResponse(
+            model_request_parameters=model_request_parameters,
+            _model_response=response,
+        )
 
 
 def _azure_model(config: AgentConfig, deployment: str) -> Model:
@@ -790,6 +914,80 @@ def _deployment_model(
     if registry.endpoint_for(deployment) == "chat":
         return OpenAIChatModel(deployment, provider=provider)
     return OpenAIResponsesModel(deployment, provider=provider)
+
+
+@runtime_checkable
+class _BulkReadBackend(Protocol):
+    """The sandbox backend's bulk-read surface (issue #311).
+
+    Provider-specific methods on the concrete backend, reached
+    through ``ctx.workspace.backend``; a workspace whose backend
+    lacks them gets a retry pointing at the single-path tools.
+    """
+
+    async def tree(self, path: str = "/workspace") -> Sequence[FileEntry]: ...
+
+    async def read_files(
+        self, paths: Sequence[str]
+    ) -> list[ReadFileResult]: ...
+
+
+def _bulk_read_toolset() -> FunctionToolset[AdmissionDeps]:
+    """Model-facing tree + read_files, alongside Coder's file tools.
+
+    Coder's bundled tool set is a fixed list; these two run against
+    the run's sandbox backend so discovery and bulk reading stop
+    paying one model turn per path (issue #311).
+    """
+    toolset = FunctionToolset[AdmissionDeps]()
+
+    @toolset.tool
+    async def tree(
+        ctx: RunContext[AdmissionDeps], path: str = "/workspace"
+    ) -> str:
+        """List the workspace file tree in one call: every path with
+        its size, directories marked, noise directories pruned.
+        Prefer this over repeated list_directory calls to discover
+        what exists."""
+        backend = ctx.workspace.backend
+        if not isinstance(backend, _BulkReadBackend):
+            raise ModelRetry(
+                "this workspace has no tree tool; use list_directory instead"
+            )
+        entries = await backend.tree(path)
+        return "\n".join(
+            f"{entry.path}\t{'dir' if entry.is_dir else entry.size}"
+            for entry in entries
+        )
+
+    @toolset.tool
+    async def read_files(
+        ctx: RunContext[AdmissionDeps], paths: list[str]
+    ) -> str:
+        """Read several files in one call; every file's contents
+        come back under its own path header. A file that cannot be
+        read reports its error inline instead of failing the call.
+        Prefer this over several read_file calls when reading two
+        or more files; read_file stays for single files and ranges."""
+        backend = ctx.workspace.backend
+        if not isinstance(backend, _BulkReadBackend):
+            raise ModelRetry(
+                "this workspace has no read_files tool; use read_file instead"
+            )
+        chunks: list[str] = []
+        for result in await backend.read_files(paths):
+            if result.error is not None or result.data is None:
+                chunks.append(
+                    f"===== {result.path} =====\n[error: {result.error}]"
+                )
+            else:
+                chunks.append(
+                    f"===== {result.path} =====\n"
+                    f"{result.data.decode(errors='replace')}"
+                )
+        return "\n\n".join(chunks)
+
+    return toolset
 
 
 def build_builder_agent(
@@ -879,6 +1077,7 @@ def build_builder_agent(
         model,
         deps_type=AdmissionDeps,
         output_type=output_type,
+        toolsets=[_bulk_read_toolset()],
         instructions=_BUILDER.format(ponytail=load_ponytail_text()),
         model_settings=settings,
         retries={
@@ -943,6 +1142,54 @@ class _LogNarration(AbstractCapability[Any]):
                 if line:
                     _LOG.info("%s role=%s %s", kind, self.role.value, line)
         return response
+
+
+_OutputT = TypeVar("_OutputT")
+
+
+async def run_role_streamed(
+    agent: Agent[Any, _OutputT],
+    prompt: str,
+    *,
+    role: Role,
+    **kwargs: Any,
+) -> AgentRunResult[_OutputT]:
+    """Run a role on pydantic-ai's complete streaming path (issue #281).
+
+    ``run_stream_events`` assembles full tool calls before executing them and
+    returns the same result as ``run``. Attempt-level logging and the spend
+    gate remain capabilities on the agent. Only Foundry roles use this path.
+
+    shortcut: pydantic-ai cannot recover a Foundry stream error after deltas
+    arrive; that model call fails unrecoverably. Revisit if this occurs in a
+    live run.
+    """
+    result: AgentRunResult[_OutputT] | None = None
+    async with agent.run_stream_events(prompt, **kwargs) as events:
+        async for event in events:
+            if isinstance(event, AgentRunResultEvent):
+                result = event.result
+    if result is None:
+        raise RuntimeError(
+            f"streamed {role.value} run ended without a result event"
+        )
+    return result
+
+
+async def run_role(
+    agent: Agent[Any, _OutputT],
+    prompt: str,
+    *,
+    role: Role,
+    streamed: bool,
+    **kwargs: Any,
+) -> AgentRunResult[_OutputT]:
+    """Use the provider-selected run path without changing retry policy."""
+    if streamed:
+        return await run_role_streamed(
+            agent, prompt, role=role, **kwargs
+        )
+    return await agent.run(prompt, **kwargs)
 
 
 def build_role_agents(
@@ -1015,6 +1262,23 @@ def build_role_agents(
             config.for_role(role).provider == "nvidia-nim"
             and isinstance(model, OpenAIChatModel)
         )
+
+    def stream_for(role: Role, model: Model) -> bool:
+        # Fake/canary models never issue provider requests. Real Foundry models
+        # stream; NIM keeps its ordinary request path.
+        return (
+            gate is not None
+            and config.for_role(role).provider == "foundry"
+            and isinstance(model, (OpenAIResponsesModel, OpenAIChatModel))
+        )
+
+    streamed_roles = frozenset(
+        role
+        for role in (
+            Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR
+        )
+        if stream_for(role, resolved[role])
+    )
 
     def settings_for(
         role: Role, model: Model
@@ -1089,6 +1353,7 @@ def build_role_agents(
 
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
     return RoleAgents(
+        streamed_roles=streamed_roles,
         planner=Agent(
             resolved[Role.PLANNER],
             deps_type=AdmissionDeps,

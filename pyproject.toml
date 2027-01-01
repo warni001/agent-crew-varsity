@@ -18,6 +18,9 @@ dependencies = [
     "fastapi==0.168.1",
     "uvicorn==0.56.0",
     "httpx==0.29.0",
+    # Shell streaming client (issue #311); the server side rides
+    # Starlette's WebSocket support under uvicorn.
+    "websockets==17.4",
     # Admission queue handoff (scale-to-zero task app, design §3.1).
     "azure-storage-queue==12.18.2",
 ]

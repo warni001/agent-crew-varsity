@@ -103,6 +103,7 @@ async def run_canary(
             workspace.root,
             admission,
             time.monotonic() + TASK_LIMIT.total_seconds(),
+            "builder",
         )
         try:
             backend = session.backend

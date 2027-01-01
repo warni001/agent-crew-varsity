@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 from collections import deque
+from dataclasses import replace
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -502,8 +503,14 @@ def make_pipeline(
     async def workspace_factory(admission: Admission) -> FakeWorkspace:
         return workspace
 
-    async def sandbox_factory(root: Path, admission: Admission, deadline: float) -> FakeSandbox:
+    async def sandbox_factory(
+        root: Path,
+        admission: Admission,
+        deadline: float,
+        session_role: str = "builder",
+    ) -> FakeSandbox:
         events.append("sandbox")
+        events.append(f"sandbox-role:{session_role}")
         sandbox = FakeSandbox(events, results, root)
         sandbox.export_error = export_error
         return sandbox
@@ -525,6 +532,32 @@ def make_pipeline(
 ADMISSION = Admission(admission_id="adm-1", repo="o/r", issue_number=1)
 
 
+async def test_pipeline_streams_each_configured_role(
+    tmp_path: Path,
+) -> None:
+    pipeline, _events, calls, _workspace = make_pipeline(
+        tmp_path,
+        verdicts=[REJECT, REJECT],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    pipeline = replace(
+        pipeline,
+        agents=replace(
+            pipeline.agents,
+            streamed_roles=frozenset(
+                {Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR}
+            ),
+        ),
+    )
+
+    outcome = await pipeline.run_task(ADMISSION)
+
+    assert outcome.status is TaskStatus.STALLED
+    assert calls == [
+        "planner", "builder", "reviewer", "builder", "reviewer", "auditor"
+    ]
+
+
 async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     pipeline, events, calls, _ = make_pipeline(tmp_path)
     outcome = await pipeline.run_task(ADMISSION)
@@ -536,16 +569,20 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     assert set(outcome.cost_by_role) == {"planner", "builder", "reviewer"}
     assert outcome.total_cost_usd > Decimal(0)
     # Issue #10 ordering: test gate before push, draft PR before
-    # review, mark-ready only after the verdict, approval + CI
-    # verified before the arm.
+    # review, mark-ready only after the verdict. Issue #302: the
+    # arm follows mark-ready immediately; approval and CI are
+    # GitHub's to converge afterwards, never polled before it.
+    assert [event for event in events if event.startswith("sandbox-role:")] == [
+        "sandbox-role:builder",
+        "sandbox-role:gate",
+    ]
     assert events.index("sync") < events.index("test")
     assert events.index("test") < events.index("push")
     assert events.index("push") < events.index("create-pr-draft")
     assert events.index("create-pr-draft") < events.index("diff")
     assert events.index("diff") < events.index("mark-ready")
-    assert events.index("mark-ready") < events.index("list-reviews")
-    assert events.index("list-reviews") < events.index("checks")
-    assert events.index("checks") < events.index("arm")
+    assert events.index("mark-ready") < events.index("arm")
+    assert "checks" not in events
     assert "create-pr-ready" not in events
     assert calls == ["planner", "builder", "reviewer"]
 
@@ -1391,104 +1428,143 @@ def _bound_spent_ship(pipeline: Pipeline) -> Pipeline:
     )
 
 
-async def test_missing_collaborator_approval_ships_ready_not_armed(
+async def test_arm_precedes_approval_and_ci_polling(
     tmp_path: Path,
 ) -> None:
-    # The reviewer LLM approved; nobody with write access has.
-    # That verdict must not be confused with collaborator approval.
-    # Ship polls for approval; bound expiry stays READY, unarmed.
+    # Issue #302's check: with arming on and an approving
+    # verdict, ship arms before any approval/checks polling, at
+    # a head whose collaborator approval is still outstanding
+    # (no reviews at all here). The armed PR sits under the
+    # guard watch; with no merge landing, the spent bound
+    # settles ARMED.
     pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     github.reviews = []
+    github.draft = True
+    github.merge_on_arm = False
     pipeline = _bound_spent_ship(pipeline)
     state = _ship_state(tmp_path, github, workspace)
     state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
-    assert outcome.status is TaskStatus.READY
-    assert "arm" not in events
+    assert outcome.status is TaskStatus.ARMED
+    assert events.index("mark-ready") < events.index("arm")
+    assert events.index("arm") < events.index("list-reviews")
+    assert "checks" not in events
     assert "direct-merge" not in events
-    assert any("awaiting collaborator approval" in f for f in outcome.findings)
-    assert any("approval still pending" in f for f in outcome.findings)
 
 
 @pytest.mark.parametrize(
-    ("knob", "value", "finding"),
+    ("knob", "value"),
     [
-        ("review_head", "superseded-head", "superseded head"),
-        ("approver_permission", "read", "awaiting collaborator approval"),
-        ("review_state", "CHANGES_REQUESTED", "requested changes"),
+        ("review_head", "superseded-head"),
+        ("approver_permission", "read"),
     ],
 )
-async def test_unusable_approval_does_not_arm(
-    tmp_path: Path, knob: str, value: str, finding: str
+async def test_unusable_approval_still_arms(
+    tmp_path: Path, knob: str, value: str
 ) -> None:
+    # Pre-#302 a stale-head or under-privileged approval blocked
+    # the arm. The arm no longer waits for a usable approval --
+    # GitHub weighs approvals at merge time -- so ship arms and
+    # the guard watch settles ARMED at the bound.
     pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     setattr(github, knob, value)
+    github.merge_on_arm = False
     pipeline = _bound_spent_ship(pipeline)
     state = _ship_state(tmp_path, github, workspace)
     state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.ARMED
+    assert "arm" in events
+    assert "direct-merge" not in events
+
+
+async def test_changes_requested_after_arm_disarms(
+    tmp_path: Path,
+) -> None:
+    # The guard (issue #302): a write collaborator's
+    # changes-requested on an armed PR disarms it through the
+    # fence and settles READY -- that head must not merge.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.review_state = "CHANGES_REQUESTED"
+    github.merge_on_arm = False
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
     assert outcome.status is TaskStatus.READY
-    assert "arm" not in events
-    assert any(finding in f for f in outcome.findings)
-    if value == "CHANGES_REQUESTED":
-        # Terminal: one approval check, no polling to bound expiry.
-        assert events.count("list-reviews") == 1
+    assert "arm" in events
+    assert not github.armed
+    assert outcome.fence_state == "disarmed_verified"
+    assert any("requested changes" in f for f in outcome.findings)
 
 
-async def test_approval_arriving_mid_poll_arms(tmp_path: Path) -> None:
-    # Approver acts after the PR is ready: first polls see no
-    # approval, then it lands and ship proceeds to arm/merge.
-    pipeline, events, _, _ = make_pipeline(tmp_path)
+async def test_changes_requested_arriving_mid_watch_disarms(
+    tmp_path: Path,
+) -> None:
+    # First guard poll: no decisive review yet. Second: a write
+    # collaborator requests changes -- the guard disarms the PR
+    # through the fence and settles READY.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
-    approved = [
+    github.merge_on_arm = False
+    pipeline = _bound_spent_ship(pipeline)
+    requested = [
         Review.model_validate(
             {
-                "id": 1,
-                "state": "APPROVED",
+                "id": 2,
+                "state": "CHANGES_REQUESTED",
                 "commit_id": github.workspace.head,
                 "user": {"login": github.approver, "type": "User"},
             }
         )
     ]
-    github.review_sequence = deque([[], [], approved, approved])
-    outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.MERGED
-    assert events.count("list-reviews") >= 3
+    github.review_sequence = deque([[], requested])
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.READY
     assert "arm" in events
+    assert not github.armed
+    assert outcome.fence_state == "disarmed_verified"
 
 
-async def test_ci_watch_waits_for_green_before_arming(tmp_path: Path) -> None:
-    pipeline, events, _, _ = make_pipeline(tmp_path)
+@pytest.mark.parametrize(
+    "checks",
+    [
+        [CheckRun(name="test", status="queued", conclusion=None)],
+        [CheckRun(name="build", status="completed", conclusion="failure")],
+    ],
+)
+async def test_arm_ignores_ci_state(
+    tmp_path: Path, checks: list[CheckRun]
+) -> None:
+    # Pre-#302 ship polled CI before arming and bounced red CI
+    # back to the builder as repair findings. The arm now lands
+    # first and ship never reads CI: GitHub holds the merge
+    # until checks clear, and the guard watch settles ARMED.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
-    pending = [CheckRun(name="test", status="in_progress", conclusion=None)]
-    green = [CheckRun(name="test", status="completed", conclusion="success")]
-    github.check_sequence = deque([pending, pending, green, green])
-    outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.MERGED
-    assert events.count("checks") >= 3
-    assert events.index("checks") < events.index("arm")
-
-
-async def test_ci_failure_repairs_then_ships(tmp_path: Path) -> None:
-    pipeline, events, calls, _ = make_pipeline(
-        tmp_path,
-        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
-        verdicts=[APPROVE, APPROVE],
-    )
-    github = _fake_github(pipeline)
-    red = [CheckRun(name="build", status="completed", conclusion="failure")]
-    green = [CheckRun(name="build", status="completed", conclusion="success")]
-    github.check_sequence = deque([red, green, green])
-    outcome = await pipeline.run_task(ADMISSION)
-    assert outcome.status is TaskStatus.MERGED
-    assert calls.count("builder") == 2
-    # Ready PR went back to draft for the repair cycle.
-    assert "convert-draft" in events
-    assert events.count("create-pr-draft") == 1
+    github.checks = checks
+    github.merge_on_arm = False
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.ARMED
+    assert "arm" in events
+    assert "checks" not in events
+    assert "convert-draft" not in events
 
 
 async def test_arm_failure_stalls_without_direct_merge(
@@ -1566,12 +1642,15 @@ def _ship_state(
     )
 
 
-async def test_ci_pending_past_watch_bound_ships_ready(tmp_path: Path) -> None:
+async def test_ci_pending_past_watch_bound_settles_armed(
+    tmp_path: Path,
+) -> None:
     pipeline, events, _, workspace = make_pipeline(tmp_path)
     github = _fake_github(pipeline)
     github.checks = [
         CheckRun(name="test", status="queued", conclusion=None)
     ]
+    github.merge_on_arm = False
     from dataclasses import replace
 
     pipeline = replace(
@@ -1580,11 +1659,12 @@ async def test_ci_pending_past_watch_bound_ships_ready(tmp_path: Path) -> None:
     )
     state = _ship_state(tmp_path, github, workspace)
     state.deadline -= 59 * 60 - 0.2  # watch bound nearly spent
+    await pipeline.fence.admit(ADMISSION.admission_id)
     outcome = await pipeline._ship(state, workspace)
     assert not isinstance(outcome, list)
-    assert outcome.status is TaskStatus.READY
-    assert "arm" not in events
-    assert any("CI still pending" in f for f in outcome.findings)
+    assert outcome.status is TaskStatus.ARMED
+    assert "arm" in events
+    assert any("Pending delivery" in f for f in outcome.findings)
 
 
 async def test_armed_pending_past_watch_bound_reports_armed(
@@ -1608,6 +1688,70 @@ async def test_armed_pending_past_watch_bound_reports_armed(
     assert outcome.fence_state == "armed"
     assert "arm" in events
     assert any("Pending delivery" in f for f in outcome.findings)
+
+
+async def test_hard_deadline_after_arm_disarms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The guard (issue #302): the hard deadline passing while a
+    # PR sits armed disarms it through the fence -- nothing
+    # stays armed past the owner's stop line. The gate stub
+    # flips to past-deadline the moment the PR is armed.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.merge_on_arm = False
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    real_check = pipeline.gate.check_deadline
+
+    def deadline_once_armed() -> None:
+        if github.armed:
+            raise AdmissionsBlockedError("past deadline")
+        return real_check()
+
+    monkeypatch.setattr(
+        pipeline.gate, "check_deadline", deadline_once_armed
+    )
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.READY
+    assert "arm" in events
+    assert not github.armed
+    assert outcome.fence_state == "disarmed_verified"
+    assert any(
+        "hard deadline passed after arming" in f for f in outcome.findings
+    )
+
+
+async def test_head_moved_after_arm_disarms_and_stalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The guard (issue #302): a push landing on an armed PR's
+    # branch disarms it through the fence and stalls -- an
+    # unreviewed head must never ride a live arm into main.
+    pipeline, events, _, workspace = make_pipeline(tmp_path)
+    github = _fake_github(pipeline)
+    github.merge_on_arm = False
+    pipeline = _bound_spent_ship(pipeline)
+    state = _ship_state(tmp_path, github, workspace)
+    await pipeline.fence.admit(ADMISSION.admission_id)
+    real_arm = github.arm_auto_merge
+
+    async def arm_then_move(
+        repo: str, pr_number: int, head_sha: str
+    ) -> None:
+        await real_arm(repo, pr_number, head_sha)
+        workspace.head = "moved-head"
+
+    monkeypatch.setattr(github, "arm_auto_merge", arm_then_move)
+    outcome = await pipeline._ship(state, workspace)
+    assert not isinstance(outcome, list)
+    assert outcome.status is TaskStatus.STALLED
+    assert outcome.stall_reason is not None
+    assert "head moved after arming" in outcome.stall_reason
+    assert not github.armed
+    assert outcome.fence_state == "disarmed_verified"
 
 
 async def test_pipeline_stage_and_model_log_lines(
@@ -2007,7 +2151,6 @@ async def test_connection_errors_retry_for_each_role(
 @pytest.mark.parametrize(
     "rate_limit_error",
     [
-        ModelRateLimitError("gpt-6.2-sol", "rate limited"),
         ModelHTTPError(429, "gpt-6.2-sol"),
         ModelHTTPError(
             400, "gpt-6.2-sol", provider_error_code="rate_limit_exceeded"
@@ -2319,6 +2462,144 @@ async def test_single_attempt_success_logs_one_record(
     records = _attempt_records(caplog)
     assert len(records) == 1
     assert "attempt=1/3" in records[0] and "outcome=success" in records[0]
+
+
+# --- Issue #304: rate-limit errors retry after the window -----------------
+
+
+def _rate_limit_wait_records(
+    caplog: pytest.LogCaptureFixture,
+) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "rate-limit wait" in record.getMessage()
+    ]
+
+
+async def test_rate_limit_error_retries_after_floor_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # One 429 with no retry-after, then success: the request waits
+    # the configured floor (65s default; the sleep is stubbed and
+    # records the delay) and the stage completes in place.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelRateLimitError("gpt-6.2-sol", "rate limited")],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        result = await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(
+                admission_id="rate-limit-adm", role=Role.PLANNER
+            ),
+        )
+    assert result.output.approach == "smallest change"
+    assert calls == [1, 2]
+    assert delays == [65.0]
+    waits = _rate_limit_wait_records(caplog)
+    assert len(waits) == 1
+    assert "role=planner" in waits[0] and "delay=65.0" in waits[0]
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].failed_attempt is False
+
+
+async def test_rate_limit_retry_after_is_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A provider-named wait is waited exactly, not floored up.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelRateLimitError("gpt-6.2-sol", "rate limited", retry_after=30.0)],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    result = await agents.planner.run(
+        "retry",
+        deps=AdmissionDeps(admission_id="rate-limit-adm", role=Role.PLANNER),
+    )
+    assert result.output.approach == "smallest change"
+    assert calls == [1, 2]
+    assert delays == [30.0]
+
+
+async def test_rate_limit_exhaustion_clears_audit_and_admits_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The #285 contract at the new boundary: a rate limit that
+    # exhausts the retry budget propagates, the unresolved flag
+    # clears with an audit row (429s do not bill), ledger empty.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    spend_store = InMemorySpendStore()
+    unresolved = InMemoryUnresolvedRequestStore()
+    gate = SpendGate(
+        spend_store,
+        price_table(),
+        unresolved=unresolved,
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    error = ModelRateLimitError("gpt-6.2-sol", "rate limited")
+    models = _retry_test_models([error] * 3, PLAN, calls)
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    with pytest.raises(ModelRateLimitError) as raised:
+        await agents.planner.run(
+            "rate limited",
+            deps=AdmissionDeps(
+                admission_id="rate-limit-adm", role=Role.PLANNER
+            ),
+        )
+
+    assert raised.value is error
+    assert calls == [1, 2, 3]
+    assert delays == [65.0, 65.0]
+    assert await unresolved.current() is None
+    assert len(unresolved.audit_rows) == 1
+    audit = unresolved.audit_rows[0]
+    assert audit["PartitionKey"] == "spend-unresolved"
+    assert str(audit["RowKey"]).startswith("clear-")
+    assert audit["request_id"]
+    assert audit["admission_id"] == "rate-limit-adm"
+    assert audit["role"] == Role.PLANNER.value
+    assert isinstance(audit["flag_since"], datetime)
+    assert "no usage billed" in audit["note"]
+    assert await gate.ledger.events() == []
 
 
 # --- Issue #284: scope change on resume -----------------------------------

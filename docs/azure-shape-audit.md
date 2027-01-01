@@ -118,9 +118,10 @@ shape risk. Current Azure inventory per `infra/main.bicep`
 task / sandbox apps (min 0 / max 1); reconcile (30-minute) and
 smoke jobs plus rollback task/sandbox jobs; storage table
 `VarsitySpend`, queue `varsity-admissions`, blob container
-`sandbox-mailbox`; Log Analytics daily cap 0.1 GB/day; Key
-Vault holding the App PEM, webhook secret, and
-session-signing key. Bicep/env changes land only via
+`sandbox-mailbox`; Log Analytics has no daily cap (removed Dec 31,
+#287/#288), and ingestion beyond the 5 GB/month free tier is billed
+at $2.30/GB and is unmonitored; Key Vault holding the App PEM,
+webhook secret, and session-signing key. Bicep/env changes land only via
 owner-run `infra/deploy.sh`; merging to `main` rolls images
 only (images workflow publish + smoke-gated deploy), and the
 `ci.yml` bicep job is compile-only.

@@ -1,10 +1,13 @@
 """Live logging: stage/model/tool lines, redacted, INFO visible."""
 
 import logging
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
+from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    ModelMessage,
     ModelResponse,
     TextPart,
     ThinkingPart,
@@ -12,9 +15,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from varsity.agents import _LogNarration
+from pydantic_ai.models import override_allow_model_requests
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
+
+from varsity.agents import _LogNarration, _connection_retry, run_role
 from varsity.logsetup import configure_logging
-from varsity.models import Role
+from varsity.models import AdmissionDeps, Role
 from varsity.sandbox import RemoteSandboxBackend
 from varsity.sandbox_rpc import (
     PingRequest,
@@ -105,6 +112,51 @@ async def test_narration_and_thinking_log_by_role_and_ignore_other_parts(
             ),
         )
     assert not caplog.records
+
+
+async def test_streamed_role_request_emits_attempt_marker(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def response(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(),
+            model_name="stream-test",
+        )
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        yield "ok"
+
+    agent = Agent(
+        FunctionModel(
+            response, stream_function=stream, model_name="stream-test"
+        ),
+        deps_type=AdmissionDeps,
+        capabilities=[_connection_retry()],
+    )
+    with (
+        caplog.at_level(logging.INFO, logger="varsity.agents"),
+        override_allow_model_requests(True),
+    ):
+        result = await run_role(
+            agent,
+            "respond",
+            role=Role.PLANNER,
+            streamed=True,
+            deps=AdmissionDeps(admission_id="stream-log", role=Role.PLANNER),
+        )
+
+    assert result.output == "ok"
+    assert any(
+        "model request attempt role=planner" in record.getMessage()
+        and "attempt=1/3" in record.getMessage()
+        and "outcome=success" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_configure_logging_info_stdout(

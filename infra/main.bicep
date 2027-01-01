@@ -244,6 +244,7 @@ param roleOutputRetries string = '1'
 param connectionRetryMaxAttempts string = '3'
 param connectionRetryInitialDelaySeconds string = '0.1'
 param connectionRetryMaxDelaySeconds string = '0.1'
+param connectionRetryRateLimitDelaySeconds string = '65'
 @description('Distinct model deployments to create, resolved by deploy.sh from the storage registry + .env selections/capacities (unknown selections discovered into storage first). Objects: name/format/model/version/sku/capacity.')
 param modelDeployments array = []
 
@@ -668,6 +669,7 @@ var sharedEnvBase = [
   { name: 'VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS', value: connectionRetryMaxAttempts }
   { name: 'VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS', value: connectionRetryInitialDelaySeconds }
   { name: 'VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS', value: connectionRetryMaxDelaySeconds }
+  { name: 'VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS', value: connectionRetryRateLimitDelaySeconds }
   { name: 'VARSITY_ESTIMATE_OUTPUT_BASE_TOKENS', value: estimateOutputBaseTokens }
   { name: 'VARSITY_ESTIMATE_INPUT_MULTIPLIER', value: estimateInputMultiplier }
   { name: 'VARSITY_ESTIMATE_INPUT_SLACK_TOKENS', value: estimateInputSlackTokens }

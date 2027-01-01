@@ -88,14 +88,52 @@ _PYTEST_OPTIONS_WITH_VALUES = {
     "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
     "-k", "-m", "-W", "--pythonwarnings", "--deselect", "--ignore", "--ignore-glob",
     "--override-ini", "-o", "--import-mode", "--capture", "--tb",
-    "--doctest-glob",
-    "--color", "--code-highlight", "--maxfail", "--junitxml",
+    "--doctest-glob", "--doctest-report",
+    "--color", "--code-highlight", "--maxfail", "--max-warnings", "--junitxml",
     "--junit-prefix", "--durations", "--durations-min", "--log-level",
     "--log-format", "--log-date-format", "--log-file",
     "--log-file-level", "--log-file-format", "--log-file-date-format",
+    "--log-cli-level", "--log-cli-format", "--log-cli-date-format",
+    "--log-file-mode", "--log-auto-indent", "--log-disable",
     "-p", "-n", "--numprocesses", "--dist", "--tx", "--px",
-    "--maxschedchunk",
+    "--maxschedchunk", "--rsyncdir", "--rsyncignore",
+    "-r", "--report-chars", "--assert", "--verbosity", "--show-capture",
+    "--pdbcls", "--pastebin", "--anyio-mode",
 }
+# Options that take no value, derived from `pytest --help`. An option in
+# neither table is unknown: its following token cannot be told apart from
+# a target, so the invocation is refused (fail closed) rather than letting
+# an unlisted value-taking option smuggle the full suite past the fence.
+_PYTEST_FLAGS = {
+    "-x", "--exitfirst", "-q", "--quiet", "-v", "--verbose", "-s",
+    "-l", "--showlocals", "--no-showlocals",
+    "--strict-config", "--strict-markers", "--strict",
+    "--pdb", "--trace", "--runxfail",
+    "--lf", "--last-failed", "--ff", "--failed-first",
+    "--nf", "--new-first", "--cache-clear",
+    "--sw", "--stepwise", "--sw-skip", "--stepwise-skip",
+    "--sw-reset", "--stepwise-reset",
+    "--disable-warnings", "--disable-pytest-warnings",
+    "--no-header", "--no-summary", "--no-fold-skipped",
+    "--force-short-summary", "--xfail-tb", "--full-trace",
+    "--markers", "--fixtures", "--funcargs", "--fixtures-per-test",
+    "--pyargs", "--noconftest", "--keep-duplicates",
+    "--collect-in-virtualenv", "--continue-on-collection-errors",
+    "--doctest-modules", "--doctest-ignore-import-errors",
+    "--doctest-continue-on-failure",
+    "-V", "--version", "-h", "--help",
+    "--disable-plugin-autoload", "--trace-config",
+    "--setup-only", "--setup-show", "--setup-plan",
+    "--collect-only", "--co", "--forked",
+}
+_PYTEST_SHORT_OPTIONS_WITH_VALUES = frozenset(
+    option[1] for option in _PYTEST_OPTIONS_WITH_VALUES
+    if option.startswith("-") and not option.startswith("--") and len(option) == 2
+)
+_PYTEST_SHORT_FLAGS = frozenset(
+    option[1] for option in _PYTEST_FLAGS
+    if option.startswith("-") and not option.startswith("--") and len(option) == 2
+)
 _SHELL_BOUNDARIES = {
     ";", "&&", "||", "|", "&", "\n",
     "if", "then", "elif", "else", "fi", "do", "done",
@@ -205,20 +243,71 @@ class _Session:
     releasing: bool = False
 
 
-# shortcut: recognizes direct pytest/python -m pytest/uv run pytest
-# launchers; extend the parser if other wrapper commands become supported.
+def _is_env_assignment(token: str) -> bool:
+    name, separator, _value = token.partition("=")
+    return bool(
+        separator
+        and name
+        and not name[0].isdigit()
+        and name.replace("_", "a").isalnum()
+    )
+
+
+# shortcut: recognizes pytest/python -m pytest/uv run pytest launchers
+# behind environment assignments and the prefix wrappers below; other
+# command runners (sudo, xargs, bash -c) are not seen through — the fence
+# is a guardrail against drift, not a security boundary. Upgrade to a
+# full shell grammar if a builder ever routes around the supported forms.
+_SIMPLE_WRAPPERS = {"!", "time", "command", "builtin", "exec"}
+
+
+def _skip_env_options(tokens: list[str], i: int) -> int:
+    """Skip env's own options and assignments; return the command index."""
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_env_assignment(token):
+            i += 1
+        elif token in {"-i", "--ignore-environment", "-0", "--null", "--default-signal"}:
+            i += 1
+        elif token in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+            i += 2
+        elif token.startswith("--") and "=" in token:
+            i += 1
+        else:
+            break
+    return i
+
+
 def _pytest_arguments(tokens: list[str]) -> list[str] | None:
     """Return pytest arguments for the supported direct launch forms."""
     i = 0
     while i < len(tokens):
-        name, separator, _value = tokens[i].partition("=")
-        if (
-            not separator
-            or not name.replace("_", "a").isalnum()
-            or name[0].isdigit()
-        ):
-            break
-        i += 1  # shell environment assignment
+        token = tokens[i]
+        if _is_env_assignment(token):
+            i += 1  # shell environment assignment
+            continue
+        if token in _SIMPLE_WRAPPERS:
+            i += 1
+            continue
+        name = Path(token).name
+        if name == "env":
+            i = _skip_env_options(tokens, i + 1)
+            continue
+        if name == "nice":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 2 if tokens[i] in {"-n", "--adjustment"} else 1
+            continue
+        if name == "stdbuf":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += (
+                    2
+                    if tokens[i] in {"-i", "-o", "-e", "--input", "--output", "--error"}
+                    else 1
+                )
+            continue
+        break
     if i == len(tokens):
         return None
     executable = Path(tokens[i]).name
@@ -263,20 +352,30 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
             return not positional or any(
                 _is_full_suite_target(item) for item in positional
             )
-        if argument.startswith("-"):
+        if argument.startswith("-") and argument != "-":
             option, separator, _value = argument.partition("=")
             if separator:
-                i += 1
+                i += 1  # --option=value carries its value inline
                 continue
             if option in _PYTEST_OPTIONS_WITH_VALUES:
-                i += 2 if i + 1 < len(arguments) else 1
+                i += 2  # the next token is the option's value
                 continue
-            # pytest accepts compact forms such as -kEXPR and -mMARK.
-            if argument.startswith(("-k", "-m")) and len(argument) > 2:
+            if option in _PYTEST_FLAGS:
                 i += 1
                 continue
-            i += 1
-            continue
+            if not argument.startswith("--") and len(argument) > 1:
+                # Compact short forms: -kEXPR (attached value) and -qsv
+                # (a cluster of flags).
+                if argument[1] in _PYTEST_SHORT_OPTIONS_WITH_VALUES:
+                    i += 1 if len(argument) > 2 else 2
+                    continue
+                if all(char in _PYTEST_SHORT_FLAGS for char in argument[1:]):
+                    i += 1
+                    continue
+            # Unknown option: whether the next token is its value or a
+            # target is unprovable, so the invocation cannot be proven
+            # targeted. Fail closed.
+            return True
         has_target = True
         if _is_full_suite_target(argument):
             return True

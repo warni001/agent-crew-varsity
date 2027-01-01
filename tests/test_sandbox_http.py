@@ -118,6 +118,14 @@ def _run_shell(
         ("pytest 2>/dev/null", True),
         ("pytest # comment", True),
         ("pytest\npytest tests/test_ledger.py", True),
+        (["pytest", "-r", "a"], False),
+        ("pytest -r a", True),
+        ("! pytest", True),
+        ("time pytest", True),
+        ("env FOO=1 pytest", True),
+        ("nice -n 5 pytest", True),
+        (["pytest", "--frobnicate", "tests/test_ledger.py"], False),
+        (["pytest", "-Z", "tests/test_ledger.py"], False),
     ],
 )
 def test_builder_refuses_full_suite_pytest_before_execution(
@@ -156,6 +164,12 @@ def test_builder_refuses_full_suite_pytest_before_execution(
         (["pytest", "tests/unit"], False),
         (["pytest", "tests/test_ledger.py::test_record_spend"], False),
         ("pytest tests/test_ledger.py::test_record_spend", True),
+        (["pytest", "-q", "tests/test_ledger.py"], False),
+        (["pytest", "-ra", "tests/test_ledger.py"], False),
+        (["pytest", "--maxfail=2", "tests/test_ledger.py"], False),
+        (["pytest", "-qsv", "tests/test_ledger.py"], False),
+        ("! pytest tests/test_ledger.py", True),
+        ("pytest -k ledger tests/test_ledger.py", True),
     ],
 )
 def test_builder_forwards_targeted_pytest_unchanged(

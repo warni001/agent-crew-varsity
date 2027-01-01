@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 from collections import deque
+from dataclasses import replace
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -523,6 +524,32 @@ def make_pipeline(
 
 
 ADMISSION = Admission(admission_id="adm-1", repo="o/r", issue_number=1)
+
+
+async def test_pipeline_streams_each_configured_role(
+    tmp_path: Path,
+) -> None:
+    pipeline, _events, calls, _workspace = make_pipeline(
+        tmp_path,
+        verdicts=[REJECT, REJECT],
+        tests=[SuiteResult(0, "ok"), SuiteResult(0, "ok")],
+    )
+    pipeline = replace(
+        pipeline,
+        agents=replace(
+            pipeline.agents,
+            streamed_roles=frozenset(
+                {Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR}
+            ),
+        ),
+    )
+
+    outcome = await pipeline.run_task(ADMISSION)
+
+    assert outcome.status is TaskStatus.STALLED
+    assert calls == [
+        "planner", "builder", "reviewer", "builder", "reviewer", "auditor"
+    ]
 
 
 async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:

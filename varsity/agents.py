@@ -14,22 +14,32 @@ import json
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import urlparse
 
-from pydantic_ai import Agent, NativeOutput, RunContext
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentRunResultEvent,
+    NativeOutput,
+    RunContext,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
     RetryOnModelErrors,
     on_event,
 )
-from pydantic_ai.messages import TextPart, ThinkingPart, ToolCallPart
-from pydantic_ai.models import Model
+from pydantic_ai.messages import ModelMessage, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.openai._model_response_streaming import (
+    ModelResponseStreamedResponse,
+)
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
     OpenAIChatModelSettings,
@@ -714,6 +724,9 @@ class RoleAgents:
     builder: Agent[AdmissionDeps, BuildReport]
     reviewer: Agent[AdmissionDeps, Verdict]
     auditor: Agent[AdmissionDeps, Prescription | None]
+    # Pydantic AI chooses streaming at the run call, not in ModelSettings.
+    # This provider-derived set keeps the choice beside the role wiring.
+    streamed_roles: frozenset[Role] = frozenset()
 
 
 def _classic_endpoint(value: str) -> str:
@@ -793,7 +806,34 @@ def _nim_model(config: AgentConfig, deployment: str) -> Model:
             max_retries=0,
         )
     )
-    return OpenAIChatModel(deployment, provider=provider)
+    return _NIMChatModel(deployment, provider=provider)
+
+
+class _NIMChatModel(OpenAIChatModel):
+    """Keep NIM transport requests non-streamed, including Coder runs.
+
+    Coder's event capabilities make pydantic-ai use ``request_stream``
+    even when the caller uses ``Agent.run``. NIM gets the ordinary request
+    over the wire; the completed response is wrapped so those event hooks
+    still receive the assembled parts.
+    """
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        del run_context
+        response = await super().request(
+            messages, model_settings, model_request_parameters
+        )
+        yield ModelResponseStreamedResponse(
+            model_request_parameters=model_request_parameters,
+            _model_response=response,
+        )
 
 
 def _azure_model(config: AgentConfig, deployment: str) -> Model:
@@ -1005,6 +1045,54 @@ class _LogNarration(AbstractCapability[Any]):
         return response
 
 
+_OutputT = TypeVar("_OutputT")
+
+
+async def run_role_streamed(
+    agent: Agent[Any, _OutputT],
+    prompt: str,
+    *,
+    role: Role,
+    **kwargs: Any,
+) -> AgentRunResult[_OutputT]:
+    """Run a role on pydantic-ai's complete streaming path (issue #281).
+
+    ``run_stream_events`` assembles full tool calls before executing them and
+    returns the same result as ``run``. Attempt-level logging and the spend
+    gate remain capabilities on the agent. Only Foundry roles use this path.
+
+    shortcut: pydantic-ai cannot recover a Foundry stream error after deltas
+    arrive; that model call fails unrecoverably. Revisit if this occurs in a
+    live run.
+    """
+    result: AgentRunResult[_OutputT] | None = None
+    async with agent.run_stream_events(prompt, **kwargs) as events:
+        async for event in events:
+            if isinstance(event, AgentRunResultEvent):
+                result = event.result
+    if result is None:
+        raise RuntimeError(
+            f"streamed {role.value} run ended without a result event"
+        )
+    return result
+
+
+async def run_role(
+    agent: Agent[Any, _OutputT],
+    prompt: str,
+    *,
+    role: Role,
+    streamed: bool,
+    **kwargs: Any,
+) -> AgentRunResult[_OutputT]:
+    """Use the provider-selected run path without changing retry policy."""
+    if streamed:
+        return await run_role_streamed(
+            agent, prompt, role=role, **kwargs
+        )
+    return await agent.run(prompt, **kwargs)
+
+
 def build_role_agents(
     gate: SpendGate | None,
     config: AgentConfig,
@@ -1075,6 +1163,23 @@ def build_role_agents(
             config.for_role(role).provider == "nvidia-nim"
             and isinstance(model, OpenAIChatModel)
         )
+
+    def stream_for(role: Role, model: Model) -> bool:
+        # Fake/canary models never issue provider requests. Real Foundry models
+        # stream; NIM keeps its ordinary request path.
+        return (
+            gate is not None
+            and config.for_role(role).provider == "foundry"
+            and isinstance(model, (OpenAIResponsesModel, OpenAIChatModel))
+        )
+
+    streamed_roles = frozenset(
+        role
+        for role in (
+            Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR
+        )
+        if stream_for(role, resolved[role])
+    )
 
     def settings_for(
         role: Role, model: Model
@@ -1149,6 +1254,7 @@ def build_role_agents(
 
     capabilities: list[Any] = [gate.capability()] if gate is not None else []
     return RoleAgents(
+        streamed_roles=streamed_roles,
         planner=Agent(
             resolved[Role.PLANNER],
             deps_type=AdmissionDeps,

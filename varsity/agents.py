@@ -14,11 +14,11 @@ import json
 import logging
 import math
 import os
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 from urllib.parse import urlparse
 
 from pydantic_ai import (
@@ -49,7 +49,13 @@ from pydantic_ai.models.openai import (
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.exceptions import ModelConnectionError, ModelRateLimitError
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelRetry,
+)
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import FileEntry
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
@@ -79,6 +85,7 @@ from varsity.prices import (
     REASONING_EFFORTS,
     PriceTable,
 )
+from varsity.sandbox import ReadFileResult
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -546,6 +553,7 @@ pipeline reruns the suite itself: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
 Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
 Batch independent tool calls in one response: several file reads, searches, or checks together, not one per response. One needed call goes alone. Never skip a needed call.
+Discover with tree, read with read_files: one tree call replaces recursive list_directory walks, and one read_files call replaces several read_file calls. read_file and edit_file stay for single files, ranges, and edits.
 """ + HEADLESS_TEXT + """
 {ponytail}"""
 
@@ -892,6 +900,80 @@ def _deployment_model(
     return OpenAIResponsesModel(deployment, provider=provider)
 
 
+@runtime_checkable
+class _BulkReadBackend(Protocol):
+    """The sandbox backend's bulk-read surface (issue #311).
+
+    Provider-specific methods on the concrete backend, reached
+    through ``ctx.workspace.backend``; a workspace whose backend
+    lacks them gets a retry pointing at the single-path tools.
+    """
+
+    async def tree(self, path: str = "/workspace") -> Sequence[FileEntry]: ...
+
+    async def read_files(
+        self, paths: Sequence[str]
+    ) -> list[ReadFileResult]: ...
+
+
+def _bulk_read_toolset() -> FunctionToolset[AdmissionDeps]:
+    """Model-facing tree + read_files, alongside Coder's file tools.
+
+    Coder's bundled tool set is a fixed list; these two run against
+    the run's sandbox backend so discovery and bulk reading stop
+    paying one model turn per path (issue #311).
+    """
+    toolset = FunctionToolset[AdmissionDeps]()
+
+    @toolset.tool
+    async def tree(
+        ctx: RunContext[AdmissionDeps], path: str = "/workspace"
+    ) -> str:
+        """List the workspace file tree in one call: every path with
+        its size, directories marked, noise directories pruned.
+        Prefer this over repeated list_directory calls to discover
+        what exists."""
+        backend = ctx.workspace.backend
+        if not isinstance(backend, _BulkReadBackend):
+            raise ModelRetry(
+                "this workspace has no tree tool; use list_directory instead"
+            )
+        entries = await backend.tree(path)
+        return "\n".join(
+            f"{entry.path}\t{'dir' if entry.is_dir else entry.size}"
+            for entry in entries
+        )
+
+    @toolset.tool
+    async def read_files(
+        ctx: RunContext[AdmissionDeps], paths: list[str]
+    ) -> str:
+        """Read several files in one call; every file's contents
+        come back under its own path header. A file that cannot be
+        read reports its error inline instead of failing the call.
+        Prefer this over several read_file calls when reading two
+        or more files; read_file stays for single files and ranges."""
+        backend = ctx.workspace.backend
+        if not isinstance(backend, _BulkReadBackend):
+            raise ModelRetry(
+                "this workspace has no read_files tool; use read_file instead"
+            )
+        chunks: list[str] = []
+        for result in await backend.read_files(paths):
+            if result.error is not None or result.data is None:
+                chunks.append(
+                    f"===== {result.path} =====\n[error: {result.error}]"
+                )
+            else:
+                chunks.append(
+                    f"===== {result.path} =====\n"
+                    f"{result.data.decode(errors='replace')}"
+                )
+        return "\n\n".join(chunks)
+
+    return toolset
+
+
 def build_builder_agent(
     model: Model,
     *,
@@ -979,6 +1061,7 @@ def build_builder_agent(
         model,
         deps_type=AdmissionDeps,
         output_type=output_type,
+        toolsets=[_bulk_read_toolset()],
         instructions=_BUILDER.format(ponytail=load_ponytail_text()),
         model_settings=settings,
         retries={

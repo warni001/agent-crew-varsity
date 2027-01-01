@@ -41,8 +41,10 @@ from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from varsity.agents import (
     AgentConfig,
     RoleModelConfig,
+    _NIMChatModel,
     _role_models,
     build_role_agents,
+    run_role,
 )
 from varsity import catalog
 from varsity.catalog import (
@@ -59,6 +61,7 @@ from price_fixture import price_table
 
 _ROOT = Path(__file__).resolve().parents[1]
 _NIM_MODEL = "qwen/qwen4-35b-a3b"
+_FOUNDRY_CHAT_MODEL = "deepseek-v4.1-flash-1017"
 _FAKE_KEY = "fake-nim-key-for-tests"
 
 
@@ -506,8 +509,23 @@ def _mock_nim_model(
             httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         ),
     )
-    return OpenAIChatModel(
+    return _NIMChatModel(
         _NIM_MODEL, provider=OpenAIProvider(openai_client=client)
+    )
+
+
+def _mock_foundry_model(handler: Any) -> OpenAIChatModel:
+    client = AsyncOpenAI(
+        base_url="https://foundry.example.invalid/openai/v1/",
+        api_key="fake-foundry-key-for-tests",
+        max_retries=0,
+        http_client=cast(
+            Any,
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ),
+    )
+    return OpenAIChatModel(
+        _FOUNDRY_CHAT_MODEL, provider=OpenAIProvider(openai_client=client)
     )
 
 
@@ -526,6 +544,105 @@ def _nim_agents(
         Role.AUDITOR: mock,
     }
     return build_role_agents(gate, config, models=models), gate
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_stream"),
+    [("foundry", True), ("nvidia-nim", False)],
+)
+async def test_provider_stream_request_mode_for_every_role(
+    provider: str, expected_stream: bool
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if body["stream"]:
+            def chunk(delta: dict[str, Any], finish: Any = None) -> str:
+                return "data: " + json.dumps({
+                    "id": "x", "object": "chat.completion.chunk",
+                    "created": 0, "model": body["model"],
+                    "choices": [{
+                        "index": 0, "delta": delta, "finish_reason": finish,
+                    }],
+                }) + "\n\n"
+
+            payload = (
+                chunk({"role": "assistant", "content": "o"})
+                + chunk({"content": "k"}, finish="stop")
+                + "data: " + json.dumps({
+                    "id": "x", "object": "chat.completion.chunk",
+                    "created": 0, "model": body["model"], "choices": [],
+                    "usage": {
+                        "prompt_tokens": 10, "completion_tokens": 2,
+                        "total_tokens": 12,
+                    },
+                }) + "\n\n"
+                + "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200, content=payload,
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 0,
+            "model": body["model"],
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 2,
+                "total_tokens": 12,
+            },
+        })
+
+    roles = (Role.PLANNER, Role.BUILDER, Role.REVIEWER, Role.AUDITOR)
+    if provider == "foundry":
+        selection = RoleModelConfig(deployment=_FOUNDRY_CHAT_MODEL)
+        config = AgentConfig(
+            foundry_endpoint="https://example.openai.azure.com",
+            registry=price_table(),
+            planner=selection,
+            builder=selection,
+            reviewer=selection,
+            auditor=selection,
+        )
+        model = _mock_foundry_model(handler)
+    else:
+        config = nim_config()
+        model = _mock_nim_model(handler)
+    gate = SpendGate(
+        InMemorySpendStore(), config.registry, task_cap_usd=Decimal("3")
+    )
+    models: dict[Role, Model] = {role: model for role in roles}
+    agents = build_role_agents(gate, config, models=models)
+    assert agents.streamed_roles == (
+        frozenset(roles) if expected_stream else frozenset()
+    )
+
+    with override_allow_model_requests(True):
+        for role in roles:
+            agent = Agent(
+                model,
+                deps_type=AdmissionDeps,
+                output_type=str,
+                capabilities=[gate.capability()],
+            )
+            result = await run_role(
+                agent,
+                "respond with ok",
+                role=role,
+                streamed=role in agents.streamed_roles,
+                deps=AdmissionDeps(
+                    admission_id=f"stream-{provider}", role=role
+                ),
+            )
+            assert result.output == "ok"
+    assert len(seen) == len(roles)
+    assert [body["stream"] for body in seen] == [expected_stream] * len(roles)
 
 
 async def test_nim_planner_request_shape_and_reasoning_content(
@@ -575,6 +692,7 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert len(seen) == 1
     body = seen[0]
     assert body["model"] == _NIM_MODEL
+    assert body["stream"] is False
     # Exact mode: NativeOutput strict json_schema carrying the
     # nested Plan schema, no final_result tool, no
     # reasoning_effort enum, no schema pasted into the prompt.
@@ -609,6 +727,48 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     assert events[0].usd == Decimal(0)
     assert events[0].reasoning_tokens == 125
     assert events[0].cache_read_tokens == 5
+
+
+async def test_nim_reviewer_strict_json_schema_is_non_streamed() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 0,
+            "model": _NIM_MODEL,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "review": "looks good",
+                        "approved": True,
+                        "findings": [],
+                        "fault_target": "none",
+                    }),
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 5,
+                "total_tokens": 15,
+            },
+        })
+
+    agents, _gate = _nim_agents(handler)
+    with override_allow_model_requests(True):
+        result = await agents.reviewer.run(
+            "review it",
+            deps=AdmissionDeps(admission_id="issue-261", role=Role.REVIEWER),
+        )
+    assert result.output.approved is True
+    assert len(seen) == 1
+    body = seen[0]
+    assert body["stream"] is False
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["strict"] is True
+    assert "reasoning_effort" not in body
 
 
 async def test_nim_auditor_strict_json_schema() -> None:
@@ -656,6 +816,7 @@ async def test_nim_auditor_strict_json_schema() -> None:
         body["response_format"]["json_schema"]["name"] for body in seen
     ] == ["final_result"]
     for body in seen:
+        assert body["stream"] is False
         assert body["response_format"]["type"] == "json_schema"
         assert body["response_format"]["json_schema"]["strict"] is True
         assert "reasoning_effort" not in body
@@ -674,47 +835,37 @@ async def test_nim_builder_tool_output_no_response_format(
     # strict json_schema suppresses tool use (silent
     # false-done); tools with no response_format call read_file.
     # So builder on NIM keeps the Foundry contract: Coder tools
-    # plus final_result, no response_format.
+    # plus final_result, no response_format. Coder's event hooks
+    # still receive the completed response through the NIM adapter,
+    # while the provider request stays non-streamed.
     seen: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        # Builder runs streamed; answer with SSE chunks carrying
-        # one final_result tool call.
-        def chunk(delta: dict[str, Any], finish: Any = None) -> str:
-            return "data: " + json.dumps({
-                "id": "x", "object": "chat.completion.chunk",
-                "created": 0, "model": _NIM_MODEL,
-                "choices": [{
-                    "index": 0, "delta": delta, "finish_reason": finish,
-                }],
-            }) + "\n\n"
-
         arguments = json.dumps({"summary": "done", "scope_expansions": []})
-        body = (
-            chunk({"role": "assistant", "tool_calls": [{
-                "index": 0, "id": "call-1", "type": "function",
-                "function": {"name": "final_result", "arguments": ""},
-            }]})
-            + chunk({"tool_calls": [{
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 0,
+            "model": _NIM_MODEL,
+            "choices": [{
                 "index": 0,
-                "function": {"arguments": arguments},
-            }]})
-            + chunk({}, finish="tool_calls")
-            + "data: " + json.dumps({
-                "id": "x", "object": "chat.completion.chunk",
-                "created": 0, "model": _NIM_MODEL, "choices": [],
-                "usage": {
-                    "prompt_tokens": 10, "completion_tokens": 5,
-                    "total_tokens": 15,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "final_result",
+                            "arguments": arguments,
+                        },
+                    }],
                 },
-            }) + "\n\n"
-            + "data: [DONE]\n\n"
-        )
-        return httpx.Response(
-            200, content=body,
-            headers={"content-type": "text/event-stream"},
-        )
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 5,
+                "total_tokens": 15,
+            },
+        })
 
     agents, _gate = _nim_agents(handler, builder_nim=True)
     with override_allow_model_requests(True):
@@ -727,6 +878,7 @@ async def test_nim_builder_tool_output_no_response_format(
     assert len(seen) == 1
     body = seen[0]
     assert body["model"] == _NIM_MODEL
+    assert body["stream"] is False
     assert "response_format" not in body
     assert "reasoning_effort" not in body
     tool_names = [

@@ -39,7 +39,7 @@ from typing import Protocol
 
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
-from varsity.agents import NO_USAGE_LIMITS, RoleAgents
+from varsity.agents import NO_USAGE_LIMITS, RoleAgents, run_role
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
@@ -1254,8 +1254,11 @@ class Pipeline:
             prompt += "\n\n" + formatted
         if findings:
             prompt += "\n\nRepair findings to address:\n" + "\n".join(findings)
-        result = await self.agents.planner.run(
+        result = await run_role(
+            self.agents.planner,
             prompt,
+            role=Role.PLANNER,
+            streamed=Role.PLANNER in self.agents.streamed_roles,
             deps=AdmissionDeps(
                 admission_id=state.admission.admission_id, role=Role.PLANNER
             ),
@@ -1291,8 +1294,11 @@ class Pipeline:
             if findings:
                 prompt += "\n\nRepair findings:\n" + "\n".join(findings)
             try:
-                result = await self.agents.builder.run(
+                result = await run_role(
+                    self.agents.builder,
                     prompt,
+                    role=Role.BUILDER,
+                    streamed=Role.BUILDER in self.agents.streamed_roles,
                     deps=AdmissionDeps(
                         admission_id=state.admission.admission_id,
                         role=Role.BUILDER,
@@ -1617,8 +1623,11 @@ class Pipeline:
             + f"\n\nDiff:\n{diff}\n\n"
             "Review the diff as instructed."
         )
-        result = await self.agents.reviewer.run(
+        result = await run_role(
+            self.agents.reviewer,
             prompt,
+            role=Role.REVIEWER,
+            streamed=Role.REVIEWER in self.agents.streamed_roles,
             deps=AdmissionDeps(
                 admission_id=state.admission.admission_id, role=Role.REVIEWER
             ),
@@ -2066,8 +2075,11 @@ class Pipeline:
                     else "(none)"
                 )
             )
-            result = await self.agents.auditor.run(
+            result = await run_role(
+                self.agents.auditor,
                 prompt,
+                role=Role.AUDITOR,
+                streamed=Role.AUDITOR in self.agents.streamed_roles,
                 deps=AdmissionDeps(
                     admission_id=state.admission.admission_id, role=Role.AUDITOR
                 ),

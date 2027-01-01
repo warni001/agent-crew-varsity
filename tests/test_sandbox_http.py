@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -22,10 +23,12 @@ from varsity.sandbox_http import (
 )
 from varsity.sandbox_rpc import (
     PingRequest,
+    ReadManyRequest,
     RpcRequest,
     RpcResponse,
     RunRequest,
     RunResult,
+    TreeRequest,
     WriteBytesRequest,
 )
 from varsity.sandbox_worker import make_checkout_archive
@@ -143,7 +146,7 @@ def test_builder_refuses_full_suite_pytest_before_execution(
 
     calls: list[RunRequest] = []
 
-    def unexpected(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def unexpected(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         raise AssertionError("refused command was executed")
@@ -189,7 +192,7 @@ def test_builder_forwards_targeted_pytest_unchanged(
 
     calls: list[RunRequest] = []
 
-    def executed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def executed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         return RpcResponse(
@@ -222,7 +225,7 @@ def test_gate_session_executes_pytest_unchanged(
 
     calls: list[RunRequest] = []
 
-    def executed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def executed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         assert isinstance(request, RunRequest)
         calls.append(request)
         return RpcResponse(
@@ -361,9 +364,9 @@ def test_close_waits_for_delayed_shell_handler(tmp_path: Path, monkeypatch: pyte
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         time.sleep(0.5)
-        return original(self, request)
+        return original(self, request, **_kwargs)
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     client, private, root, archive = _setup(tmp_path)
@@ -389,9 +392,9 @@ def test_close_refuses_release_while_shell_thread_alive(tmp_path: Path, monkeypa
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         time.sleep(1.0)
-        return original(self, request)
+        return original(self, request, **_kwargs)
 
     monkeypatch.setattr(SandboxWorker, "handle", delayed)
     monkeypatch.setattr(sandbox_http, "CLOSE_TIMEOUT_SECONDS", 0.2)
@@ -460,9 +463,9 @@ def test_expired_cleanup_failure_refuses_reuse(
 
     original = SandboxWorker.handle
 
-    def delayed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+    def delayed(self: SandboxWorker, request: RpcRequest, **_kwargs: object) -> RpcResponse:
         time.sleep(1.0)
-        return original(self, request)
+        return original(self, request, **_kwargs)
 
     client, private, root, archive = _setup(tmp_path)
     headers = {"Authorization": "Bearer tok"}
@@ -567,3 +570,225 @@ async def test_close_success_leaves_caller_client_open() -> None:
     )
     await transport.close()
     assert not fake.closed
+
+
+# --- #311: streamed shell, tree, read_many ---------------------------------
+
+
+def test_shell_poll_interval_is_gone() -> None:
+    import varsity.sandbox_http as sandbox_http
+
+    assert not hasattr(sandbox_http, "SHELL_POLL_INTERVAL_SECONDS")
+
+
+def test_shell_stream_pushes_output_before_completion(tmp_path: Path) -> None:
+    client, private, _, archive = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
+    started = client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(
+            id="stream1",
+            command="printf 'one\\n'; sleep 1.2; printf 'two\\n'",
+            shell=True,
+        ).model_dump_json(),
+        headers=headers,
+    )
+    assert started.status_code == 202
+    frames: list[dict[str, Any]] = []
+    output_at: float | None = None
+    result_at = 0.0
+    with client.websocket_connect(
+        "/sessions/s1/shell/stream1/stream", headers=headers
+    ) as ws:
+        while True:
+            frame = ws.receive_json()
+            frames.append(frame)
+            if frame["type"] == "output" and output_at is None:
+                output_at = time.monotonic()
+            if frame["type"] == "result":
+                result_at = time.monotonic()
+                break
+    streamed = "".join(
+        str(f["data"]) for f in frames if f["type"] == "output"
+    )
+    assert "one" in streamed
+    result = frames[-1]["response"]["result"]
+    assert result["stdout"] == "one\ntwo\n"
+    assert result["exit_code"] == 0
+    # The first output frame arrived while the command was still running.
+    assert output_at is not None and result_at - output_at > 0.5
+
+
+def test_shell_stream_terminate_control_ends_run(tmp_path: Path) -> None:
+    client, private, _, archive = _setup(tmp_path)
+    headers = {"Authorization": "Bearer tok"}
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
+    started = client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(id="stream2", command=["sleep", "30"]).model_dump_json(),
+        headers=headers,
+    )
+    assert started.status_code == 202
+    began = time.monotonic()
+    with client.websocket_connect(
+        "/sessions/s1/shell/stream2/stream", headers=headers
+    ) as ws:
+        ws.send_json({"type": "terminate"})
+        frame = ws.receive_json()
+        while frame["type"] != "result":
+            frame = ws.receive_json()
+    assert time.monotonic() - began < 10
+    assert frame["response"]["result"]["exit_code"] != 0
+
+
+def test_tree_and_read_many_single_rpc(tmp_path: Path) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "a.txt").write_text("hi")
+    sub = checkout / "sub"
+    sub.mkdir()
+    (sub / "b.txt").write_text("bee")
+    cache = checkout / "__pycache__"
+    cache.mkdir()
+    (cache / "x.pyc").write_text("junk")
+    private, public = generate_signing_keypair()
+    root = tmp_path / "workspace"
+    root.mkdir()
+    app = create_sandbox_app(public_key_pem=public, root=root)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer tok"}
+    created = client.post(
+        "/sessions", json=_create(private, make_checkout_archive(checkout))
+    )
+    assert created.status_code == 201
+    tree = client.post(
+        "/sessions/s1/rpc",
+        content=TreeRequest(id="t1", path="/workspace").model_dump_json(),
+        headers=headers,
+    )
+    assert tree.status_code == 200
+    entries = tree.json()["result"]["entries"]
+    paths = [entry["path"] for entry in entries]
+    assert "/workspace/sub/b.txt" in paths
+    assert not any("__pycache__" in path for path in paths)
+    a_txt = next(entry for entry in entries if entry["path"] == "/workspace/a.txt")
+    assert a_txt["is_dir"] is False and a_txt["size"] == 2
+    many = client.post(
+        "/sessions/s1/rpc",
+        content=ReadManyRequest(
+            id="m1",
+            paths=["/workspace/a.txt", "/workspace/sub/b.txt", "/workspace/nope.txt"],
+        ).model_dump_json(),
+        headers=headers,
+    )
+    assert many.status_code == 200
+    files = many.json()["result"]["files"]
+    assert base64.b64decode(files[0]["data_b64"]) == b"hi"
+    assert base64.b64decode(files[1]["data_b64"]) == b"bee"
+    assert files[2]["data_b64"] is None and files[2]["error"]
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
+class _FakeHttp:
+    def __init__(self, poll_payload: dict[str, Any] | None = None) -> None:
+        self.posts: list[str] = []
+        self.gets: list[str] = []
+        self._poll_payload = poll_payload
+
+    async def post(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        self.posts.append(url)
+        return _FakeHttpResponse({"shell_id": "r1"}, status_code=202)
+
+    async def get(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        self.gets.append(url)
+        assert self._poll_payload is not None
+        return _FakeHttpResponse(self._poll_payload)
+
+
+class _FakeWs:
+    def __init__(self, frames: list[str]) -> None:
+        self._frames = frames
+        self.sent: list[str] = []
+
+    async def recv(self) -> str:
+        if not self._frames:
+            raise ConnectionError("closed")
+        return self._frames.pop(0)
+
+    async def send(self, data: str) -> None:
+        self.sent.append(data)
+
+
+class _FakeWsConnect:
+    def __init__(self, ws: _FakeWs | Exception) -> None:
+        self._ws = ws
+
+    def __call__(self, url: str, headers: dict[str, str]) -> "_FakeWsConnect":
+        return self
+
+    async def __aenter__(self) -> _FakeWs:
+        if isinstance(self._ws, Exception):
+            raise self._ws
+        return self._ws
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        return None
+
+
+def _run_frames() -> tuple[str, str]:
+    response = RpcResponse(
+        id="r1",
+        result=RunResult(exit_code=0, stdout="ran", stderr="", duration_ms=1),
+    )
+    result_frame = json.dumps(
+        {"type": "result", "response": json.loads(response.model_dump_json())}
+    )
+    output_frame = json.dumps({"type": "output", "stream": "stdout", "data": "ra"})
+    return output_frame, result_frame
+
+
+async def test_transport_run_streams_and_never_polls() -> None:
+    output_frame, result_frame = _run_frames()
+    http = _FakeHttp()
+    transport = HttpSandboxTransport(
+        base_url="http://sandbox.test",
+        session_id="s1",
+        token="tok",
+        client=http,  # type: ignore[arg-type]
+        ws_connect=_FakeWsConnect(_FakeWs([output_frame, result_frame])),
+    )
+    result = await transport.call(RunRequest(id="r1", command=["true"]), timeout=30)
+    assert isinstance(result.result, RunResult)
+    assert result.result.stdout == "ran"
+    assert len(http.posts) == 1
+    assert http.gets == []
+
+
+async def test_transport_dropped_stream_uses_status_fetch() -> None:
+    _, result_frame = _run_frames()
+    done = {"status": "done", "response": json.loads(result_frame)["response"]}
+    http = _FakeHttp(poll_payload=done)
+    transport = HttpSandboxTransport(
+        base_url="http://sandbox.test",
+        session_id="s1",
+        token="tok",
+        client=http,  # type: ignore[arg-type]
+        ws_connect=_FakeWsConnect(ConnectionError("dropped")),
+    )
+    result = await transport.call(RunRequest(id="r1", command=["true"]), timeout=30)
+    assert isinstance(result.result, RunResult)
+    assert result.result.stdout == "ran"
+    assert len(http.gets) == 1
+

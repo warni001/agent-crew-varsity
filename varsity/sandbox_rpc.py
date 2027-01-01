@@ -111,6 +111,24 @@ class ExportTreeRequest(_Model):
     op: Literal["export_tree"] = "export_tree"
 
 
+class TreeRequest(_Model):
+    """Every entry under a path in one call (issue #311): discovery
+    without per-directory list_dir round trips."""
+
+    id: str
+    op: Literal["tree"] = "tree"
+    path: str
+
+
+class ReadManyRequest(_Model):
+    """Contents of many files in one call (issue #311); a path that
+    fails is a per-file error entry, never a failed call."""
+
+    id: str
+    op: Literal["read_many"] = "read_many"
+    paths: list[str]
+
+
 RpcRequest = (
     PingRequest
     | ReadBytesRequest
@@ -123,6 +141,8 @@ RpcRequest = (
     | RealpathRequest
     | RunRequest
     | ExportTreeRequest
+    | TreeRequest
+    | ReadManyRequest
 )
 
 
@@ -187,6 +207,22 @@ class ExportTreeResult(_Model):
     archive_b64: str
 
 
+class TreeResult(_Model):
+    op: Literal["tree"] = "tree"
+    entries: list[FileEntryModel]
+
+
+class ReadManyEntry(_Model):
+    path: str
+    data_b64: str | None = None
+    error: str | None = None
+
+
+class ReadManyResult(_Model):
+    op: Literal["read_many"] = "read_many"
+    files: list[ReadManyEntry]
+
+
 RpcResult = (
     PingResult
     | ReadBytesResult
@@ -199,6 +235,8 @@ RpcResult = (
     | RealpathResult
     | RunResult
     | ExportTreeResult
+    | TreeResult
+    | ReadManyResult
 )
 
 

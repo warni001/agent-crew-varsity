@@ -56,6 +56,8 @@ from varsity.sandbox_rpc import (
     MakeDirRequest,
     PingRequest,
     ReadBytesRequest,
+    ReadManyRequest,
+    TreeRequest,
     RealpathRequest,
     RemoveRequest,
     RpcRequest,
@@ -81,6 +83,15 @@ class ShellAudit:
     shell: bool
     exit_code: int | None  # None when it timed out / hit the output cap
     duration_ms: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadFileResult:
+    """One file of a read_files batch: data, or a per-file error."""
+
+    path: str
+    data: bytes | None = None
+    error: str | None = None
 
 
 AuditSink = Callable[[ShellAudit], None]
@@ -383,6 +394,34 @@ class RemoteSandboxBackend(
         return [
             FileEntry(name=e.name, path=e.path, is_dir=e.is_dir, size=e.size)
             for e in result.entries
+        ]
+
+    async def tree(self, path: str = VIRTUAL_ROOT) -> Sequence[FileEntry]:
+        """The whole tree under path in one call (issue #311):
+        discovery without per-directory round trips."""
+        result = await self._call(TreeRequest(id=uuid4().hex, path=path))
+        return [
+            FileEntry(name=e.name, path=e.path, is_dir=e.is_dir, size=e.size)
+            for e in result.entries
+        ]
+
+    async def read_files(self, paths: Sequence[str]) -> list[ReadFileResult]:
+        """Many files in one call (issue #311); a path that fails is
+        a per-file error in its slot, never a failed call."""
+        result = await self._call(
+            ReadManyRequest(id=uuid4().hex, paths=list(paths))
+        )
+        return [
+            ReadFileResult(
+                path=entry.path,
+                data=(
+                    _decode_b64(entry.data_b64)
+                    if entry.data_b64 is not None
+                    else None
+                ),
+                error=entry.error,
+            )
+            for entry in result.files
         ]
 
     async def make_dir(self, path: str) -> None:

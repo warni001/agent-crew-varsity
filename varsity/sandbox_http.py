@@ -2,8 +2,10 @@
 
 Task POSTs signed session-create (Ed25519, private key task-only,
 public key sandbox config) carrying the checkout archive inline,
-then bearer-authenticated RPC. Shell run is start/poll so commands
-outlive 240s ingress cap. HTTP is the only sandbox transport;
+then bearer-authenticated RPC. Shell run is start + WebSocket
+stream so commands outlive 240s ingress cap; the status endpoint
+remains as the one-shot recovery fetch for a broken stream
+(issue #311). HTTP is the only sandbox transport;
 the legacy blob transport is deleted (issue #206).
 Sandbox holds no identity/secrets; public key is not a secret.
 """
@@ -22,7 +24,7 @@ import shlex
 import shutil
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +44,7 @@ from cryptography.hazmat.primitives.serialization import (
     load_pem_private_key,
     load_pem_public_key,
 )
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.workspaces import WorkspaceUnavailableError
@@ -62,6 +64,7 @@ from varsity.sandbox_rpc import (
     encode_request,
 )
 from varsity.sandbox_worker import (
+    RunControl,
     SandboxWorker,
     extract_tree_archive,
     git_config_has_credentials,
@@ -79,7 +82,6 @@ _LOG = logging.getLogger("varsity.sandbox_http")
 SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
-SHELL_POLL_INTERVAL_SECONDS = 2.0
 _FULL_SUITE_PYTEST_REFUSAL = (
     "Full-suite pytest is owned by the test gate; "
     "builder sessions may run targeted tests only."
@@ -228,6 +230,62 @@ def sign_session(private_pem: str, create: SessionCreate) -> SessionCreate:
 class _ShellJob:
     response: RpcResponse | None = None
     thread: threading.Thread | None = None
+    control: RunControl = field(default_factory=RunControl)
+    done: threading.Event = field(default_factory=threading.Event)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
+    _queue: asyncio.Queue[dict[str, Any]] | None = field(default=None, repr=False)
+    _buffer: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def attach(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[dict[str, Any]],
+    ) -> None:
+        # Replay what already streamed so a late subscriber sees the
+        # run's output from the start, in order, before live chunks.
+        # The lock orders the replay against the worker's chunk emits:
+        # a chunk lands in the buffer before the snapshot (replayed)
+        # or after the subscriber is set (pushed live), never both.
+        with self._lock:
+            self._loop = loop
+            self._queue = queue
+            replay = list(self._buffer)
+        for frame in replay:
+            queue.put_nowait(frame)
+
+    def detach(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        if self._queue is queue:
+            self._loop = None
+            self._queue = None
+
+    def _push(self, frame: dict[str, Any]) -> None:
+        loop, queue = self._loop, self._queue
+        if loop is None or queue is None:
+            return
+        loop.call_soon_threadsafe(queue.put_nowait, frame)
+
+    def emit_chunk(self, stream: str, data: bytes) -> None:
+        # Called from the worker's drain threads. Chunk text is the
+        # live view only; the result frame carries the authoritative
+        # full output, decoded whole.
+        frame = {
+            "type": "output",
+            "stream": stream,
+            "data": data.decode(errors="replace"),
+        }
+        with self._lock:
+            self._buffer.append(frame)
+        self._push(frame)
+
+    def emit_result(self) -> None:
+        if self.response is not None:
+            self._push(
+                {
+                    "type": "result",
+                    "response": json.loads(self.response.model_dump_json()),
+                }
+            )
 
 
 @dataclass
@@ -574,7 +632,7 @@ def create_sandbox_app(
             "rpc_ops": [
                 "ping", "read_bytes", "write_bytes", "stat", "list_dir",
                 "make_dir", "remove", "exists", "realpath", "run",
-                "export_tree",
+                "export_tree", "tree", "read_many",
             ],
             "shell_binaries": sorted(binaries),
         }
@@ -766,9 +824,16 @@ def create_sandbox_app(
                         duration_ms=0,
                     ),
                 )
+                job.done.set()
             else:
                 def run() -> None:
-                    job.response = session.worker.handle(rpc_request)
+                    job.response = session.worker.handle(
+                        rpc_request,
+                        on_chunk=job.emit_chunk,
+                        control=job.control,
+                    )
+                    job.done.set()
+                    job.emit_result()
                 job.thread = threading.Thread(target=run, daemon=True)
                 job.thread.start()
             session.shells[rpc_request.id] = job
@@ -785,6 +850,66 @@ def create_sandbox_app(
         del session.shells[shell_id]  # ack: result evicted on delivery
         return JSONResponse(content={"status": "done", "response": json.loads(job.response.model_dump_json())})
 
+    @app.websocket("/sessions/{session_id}/shell/{shell_id}/stream")
+    async def shell_stream(websocket: WebSocket, session_id: str, shell_id: str) -> None:
+        # Live shell stream (issue #311): output frames are pushed as
+        # the command produces them, control frames come back on the
+        # same connection, and the result frame + close is the
+        # completion signal. A client whose stream breaks recovers
+        # the finished result from the status endpoint above.
+        try:
+            session = current(session_id, websocket.headers.get("authorization"))
+        except HTTPException:
+            await websocket.close(code=1008)
+            return
+        job = session.shells.get(shell_id)
+        if job is None:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        job.attach(asyncio.get_running_loop(), queue)
+
+        async def send_frames() -> None:
+            if job.response is not None:
+                await websocket.send_json(
+                    {
+                        "type": "result",
+                        "response": json.loads(job.response.model_dump_json()),
+                    }
+                )
+                return
+            while True:
+                frame = await queue.get()
+                await websocket.send_json(frame)
+                if frame.get("type") == "result":
+                    return
+
+        async def receive_controls() -> None:
+            while True:
+                message = await websocket.receive_json()
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "interrupt":
+                    job.control.interrupt()
+                elif message.get("type") == "terminate":
+                    job.control.terminate()
+
+        sender = asyncio.create_task(send_frames())
+        receiver = asyncio.create_task(receive_controls())
+        try:
+            _done, pending = await asyncio.wait(
+                {sender, receiver}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+        finally:
+            job.detach(queue)
+            try:
+                await websocket.close()
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
     return app
 
 
@@ -800,11 +925,13 @@ class HttpSandboxTransport:
     """
 
     def __init__(self, *, base_url: str, session_id: str, token: str, client: Any = None,
-                 owns_client: bool | None = None) -> None:
+                 owns_client: bool | None = None,
+                 ws_connect: Callable[[str, dict[str, str]], Any] | None = None) -> None:
         self._base = base_url.rstrip("/")
         self._session_id = session_id
         self._token = token
         self._client = client
+        self._ws_connect = ws_connect
         # A lazily created client is ours; a supplied one is the
         # caller's unless create_http_session minted it for us.
         self._owns_client = client is None if owns_client is None else owns_client
@@ -891,19 +1018,7 @@ class HttpSandboxTransport:
                         content=data, headers=self._headers(),
                         timeout=min(RPC_TIMEOUT_SECONDS, timeout))
                     resp.raise_for_status()
-                    deadline = time.monotonic() + timeout
-                    while True:
-                        self._check_keepalive()
-                        poll = await client.get(
-                            f"{self._base}/sessions/{self._session_id}/shell/{request.id}",
-                            headers=self._headers(), timeout=RPC_TIMEOUT_SECONDS)
-                        poll.raise_for_status()
-                        payload = poll.json()
-                        if payload.get("status") == "done":
-                            return RpcResponse.model_validate(payload["response"])
-                        if time.monotonic() >= deadline:
-                            raise WorkspaceUnavailableError("sandbox shell did not finish before timeout")
-                        await asyncio.sleep(SHELL_POLL_INTERVAL_SECONDS)
+                    return await self._run_streamed(request, timeout=timeout)
                 resp = await client.post(
                     f"{self._base}/sessions/{self._session_id}/rpc",
                     content=data, headers=self._headers(),
@@ -915,6 +1030,100 @@ class HttpSandboxTransport:
             except Exception as exc:
                 raise WorkspaceUnavailableError(
                     f"sandbox HTTP RPC failed: {type(exc).__name__}: {redact(str(exc))}") from exc
+
+    def _ws_url(self, request_id: str) -> str:
+        parts = urlsplit(self._base)
+        scheme = "wss" if parts.scheme == "https" else "ws"
+        return urlunsplit(
+            (
+                scheme,
+                parts.netloc,
+                f"/sessions/{self._session_id}/shell/{request_id}/stream",
+                "",
+                "",
+            )
+        )
+
+    async def _run_streamed(
+        self, request: RpcRequest, *, timeout: float
+    ) -> RpcResponse:
+        deadline = time.monotonic() + timeout
+        while True:
+            self._check_keepalive()
+            try:
+                return await self._stream_once(request, deadline)
+            except WorkspaceUnavailableError:
+                raise
+            except Exception:
+                # Dropped stream: the job and its result stay in the
+                # sandbox. The status endpoint is the one-shot fetch
+                # of a finished job; if the job is still running,
+                # re-attach to its stream. The fetch itself paces
+                # this loop (issue #311).
+                result = await self._fetch_shell_result(request)
+                if result is not None:
+                    return result
+                if time.monotonic() >= deadline:
+                    raise WorkspaceUnavailableError(
+                        "sandbox shell did not finish before timeout"
+                    ) from None
+
+    async def _stream_once(
+        self, request: RpcRequest, deadline: float
+    ) -> RpcResponse:
+        connect = self._ws_connect or _default_ws_connect
+        async with connect(self._ws_url(request.id), self._headers()) as ws:
+            while True:
+                self._check_keepalive()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    await self._send_control(ws, "terminate")
+                    raise WorkspaceUnavailableError(
+                        "sandbox shell did not finish before timeout"
+                    )
+                try:
+                    frame = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except TimeoutError:
+                    await self._send_control(ws, "terminate")
+                    raise WorkspaceUnavailableError(
+                        "sandbox shell did not finish before timeout"
+                    ) from None
+                message = json.loads(frame)
+                if isinstance(message, dict) and message.get("type") == "result":
+                    return RpcResponse.model_validate(message["response"])
+                # Output frames are the live stream itself; the
+                # result frame carries the authoritative full output.
+
+    @staticmethod
+    async def _send_control(ws: Any, action: str) -> None:
+        try:
+            await ws.send(json.dumps({"type": action}))
+        except Exception:
+            pass
+
+    async def _fetch_shell_result(
+        self, request: RpcRequest
+    ) -> RpcResponse | None:
+        client = await self._http()
+        poll = await client.get(
+            f"{self._base}/sessions/{self._session_id}/shell/{request.id}",
+            headers=self._headers(), timeout=RPC_TIMEOUT_SECONDS)
+        poll.raise_for_status()
+        payload = poll.json()
+        if payload.get("status") == "done":
+            return RpcResponse.model_validate(payload["response"])
+        return None
+
+
+def _default_ws_connect(url: str, headers: dict[str, str]) -> Any:
+    from websockets.asyncio.client import connect
+
+    # Explicit ping cadence, not the library default: a silent long
+    # command must still put frames on the wire well inside the
+    # ingress idle window (issue #311 review, adopted).
+    return connect(
+        url, additional_headers=headers, ping_interval=20, ping_timeout=20
+    )
 
 
 async def create_http_session(

@@ -100,8 +100,16 @@ def _run_shell(
         (["python", "-m", "pytest"], False),
         (["uv", "run", "pytest"], False),
         (["pytest", "-W", "error"], False),
+        (["pytest", "--pythonwarnings", "error"], False),
+        (["pytest", "--doctest-glob", "*.rst"], False),
+        ("pytest --doctest-glob '*.rst'", True),
+        (["pytest", "tests"], False),
         (["pytest", "tests/"], False),
+        (["pytest", "tests/*"], False),
+        (["pytest", "tests/**"], False),
         ("pytest tests/*", True),
+        ("pytest tests/**", True),
+        ("if true; then pytest; fi", True),
         (["pytest", "-q", "-k", "ledger"], False),
         ("pytest", True),
         (["pytest"], True),
@@ -180,8 +188,14 @@ def test_builder_forwards_targeted_pytest_unchanged(
     assert calls[0].shell is shell
 
 
-def test_gate_session_executes_bare_pytest_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "command",
+    [["pytest"], ["pytest", "-q", "tests/test_ledger.py"]],
+)
+def test_gate_session_executes_pytest_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
 ) -> None:
     from varsity.sandbox_worker import SandboxWorker
 
@@ -202,11 +216,11 @@ def test_gate_session_executes_bare_pytest_unchanged(
         json=_create(private, archive, session_role="gate"),
     ).status_code == 201
 
-    result = _run_shell(client, ["pytest"], shell=False, shell_id="gate")
+    result = _run_shell(client, command, shell=False, shell_id="gate")
 
     assert result["stdout"] == "gate ran"
     assert len(calls) == 1
-    assert calls[0].command == ["pytest"]
+    assert calls[0].command == command
 
 
 def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:

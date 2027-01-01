@@ -92,6 +92,7 @@ and fails loud at runtime until then.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -103,7 +104,7 @@ from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NamedTuple, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1185,6 +1186,15 @@ def discover_entry(
     return entry, derived, aliases
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def fetch_nim_model_ids(
     base_url: str,
     api_key: str,
@@ -1198,6 +1208,16 @@ def fetch_nim_model_ids(
     are never read. The key rides the Authorization header,
     never argv, logs, or error text.
     """
+    parsed_url = urlparse(base_url)
+    host = parsed_url.hostname
+    if parsed_url.scheme not in ("http", "https") or not host:
+        raise CatalogError("VARSITY_NIM_BASE_URL must be an http(s) URL")
+    if parsed_url.scheme == "http" and not _is_loopback_host(host):
+        raise CatalogError(
+            "VARSITY_NIM_BASE_URL must use https for non-loopback hosts "
+            "(http is allowed only for loopback)"
+        )
+
     request = urllib.request.Request(
         base_url.rstrip("/") + "/models",
         headers={

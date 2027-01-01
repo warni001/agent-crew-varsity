@@ -59,6 +59,41 @@ def test_classic_endpoint_rejects_unknown_host() -> None:
         _classic_endpoint("https://example.invalid/")
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+        "https://nim.example/v1",
+    ],
+)
+def test_agent_config_accepts_https_and_loopback_http_nim_base_urls(
+    base_url: str,
+) -> None:
+    config = AgentConfig.from_env(
+        {
+            "VARSITY_ROLE_PROVIDER": "nvidia-nim",
+            "VARSITY_NVIDIA_NIM_API_KEY": "test-nim-key",
+            "VARSITY_NIM_BASE_URL": base_url,
+        }
+    )
+    assert config.nim_base_url == base_url
+
+
+def test_agent_config_rejects_http_nim_remote_host() -> None:
+    with pytest.raises(
+        ValueError, match="VARSITY_NIM_BASE_URL must use https for non-loopback"
+    ):
+        AgentConfig.from_env(
+            {
+                "VARSITY_ROLE_PROVIDER": "nvidia-nim",
+                "VARSITY_NVIDIA_NIM_API_KEY": "test-nim-key",
+                "VARSITY_NIM_BASE_URL": "http://nim.example/v1",
+            }
+        )
+
+
 def test_role_models_client_wiring() -> None:
     # Real construction, no network: the deployed path, not a fake.
     models = _role_models(

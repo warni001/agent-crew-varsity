@@ -4,6 +4,8 @@ Refresh updates the storage registry (#236), never a file.
 """
 
 from decimal import Decimal
+from io import BytesIO
+from typing import Any
 
 import pytest
 from pydantic_ai.messages import ModelResponse
@@ -15,6 +17,7 @@ from varsity.catalog import (
     CatalogItem,
     _parse_meter,
     dedup_meters,
+    fetch_nim_model_ids,
     main,
     refresh_registry,
     refresh_table,
@@ -23,6 +26,46 @@ from varsity.gate import SpendGate
 from varsity.prices import PriceTable
 from varsity.registry import InMemoryRegistryStore
 from price_fixture import price_table
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+        "https://nim.example/v1",
+    ],
+)
+def test_fetch_nim_model_ids_accepts_https_and_loopback_http(
+    base_url: str,
+) -> None:
+    requested_urls: list[str] = []
+
+    def opener(request: Any, timeout: int) -> BytesIO:
+        requested_urls.append(request.full_url)
+        assert timeout == 30
+        return BytesIO(b'{"data": []}')
+
+    assert fetch_nim_model_ids(base_url, "test-nim-key", opener=opener) == set()
+    assert requested_urls == [f"{base_url}/models"]
+
+
+def test_fetch_nim_model_ids_rejects_http_remote_without_request() -> None:
+    requested_urls: list[str] = []
+
+    def opener(request: Any, timeout: int) -> BytesIO:
+        requested_urls.append(request.full_url)
+        return BytesIO(b'{"data": []}')
+
+    with pytest.raises(
+        CatalogError,
+        match="VARSITY_NIM_BASE_URL must use https for non-loopback",
+    ):
+        fetch_nim_model_ids(
+            "http://nim.example/v1", "test-nim-key", opener=opener
+        )
+    assert requested_urls == []
 
 
 def store_with(table: PriceTable | None = None) -> InMemoryRegistryStore:

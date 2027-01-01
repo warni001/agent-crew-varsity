@@ -86,7 +86,7 @@ _FULL_SUITE_PYTEST_REFUSAL = (
 )
 _PYTEST_OPTIONS_WITH_VALUES = {
     "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
-    "-k", "-m", "-W", "--pythonwarnings", "--deselect", "--ignore", "--ignore-glob",
+    "-k", "-m", "-r", "-W", "--pythonwarnings", "--deselect", "--ignore", "--ignore-glob",
     "--override-ini", "-o", "--import-mode", "--capture", "--tb",
     "--doctest-glob",
     "--color", "--code-highlight", "--maxfail", "--junitxml",
@@ -332,15 +332,15 @@ def _refuses_full_suite_pytest(command: str | list[str], *, shell: bool) -> bool
     else:
         segments = [command]
 
-    return any(
-        arguments is not None and _pytest_runs_full_suite(arguments)
-        for segment in segments
-        if (
-            arguments := _pytest_arguments(
-                _without_shell_redirections(segment) if shell else segment
-            )
-        ) is not None
-    )
+    for segment in segments:
+        if shell:
+            segment = _without_shell_redirections(segment)
+            if segment[:1] == ["!"]:
+                segment = segment[1:]
+        arguments = _pytest_arguments(segment)
+        if arguments is not None and _pytest_runs_full_suite(arguments):
+            return True
+    return False
 
 
 def _wipe(root: Path) -> None:

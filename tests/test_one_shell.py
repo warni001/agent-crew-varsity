@@ -20,7 +20,11 @@ import pytest
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import CommandResult
+from pydantic_ai.workspaces import (
+    CommandResult,
+    WorkspaceOutputLimitError,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
 
@@ -100,7 +104,71 @@ async def test_run_tool_calls_backend_shell_and_formats_result() -> None:
     function = _run_toolset().tools["run"].function
     result = await function(_ctx(backend), command="pytest -q", timeout=60.0)
     assert backend.calls == [("pytest -q", True, 60.0)]
-    assert result == "exit code: 3\nout\n\nstderr:\nerr\n"
+    # The trailing [exit code: N] is RequireVerification's failure
+    # contract: it reads a check's failure from the last line.
+    assert result == "exit code: 3\nout\n\nstderr:\nerr\n\n[exit code: 3]"
+
+
+class _TimeoutBackend:
+    async def run(
+        self,
+        command: str,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        raise WorkspaceTimeoutError(
+            "command timed out", stdout="partial out", stderr="partial err"
+        )
+
+
+class _OverflowBackend:
+    async def run(
+        self,
+        command: str,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        raise WorkspaceOutputLimitError(
+            "output limit", limit=10, stdout="partial out", stderr=""
+        )
+
+
+class _DeadlineBackend:
+    async def run(
+        self,
+        command: str,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        raise WorkspaceTimeoutError(
+            "admission deadline exceeded before sandbox call"
+        )
+
+
+async def test_run_tool_returns_timeout_as_failed_result() -> None:
+    function = _run_toolset().tools["run"].function
+    result = await function(_ctx(_TimeoutBackend()), command="pytest -q")
+    assert result == (
+        "exit code: 124\npartial out\nstderr:\npartial err\n[exit code: 124]"
+    )
+
+
+async def test_run_tool_returns_overflow_as_failed_result() -> None:
+    function = _run_toolset().tools["run"].function
+    result = await function(_ctx(_OverflowBackend()), command="cat big.log")
+    assert result == "exit code: 1\npartial out\n[exit code: 1]"
+
+
+async def test_run_tool_deadline_expiry_stays_fatal() -> None:
+    function = _run_toolset().tools["run"].function
+    with pytest.raises(WorkspaceTimeoutError):
+        await function(_ctx(_DeadlineBackend()), command="pytest -q")
 
 
 async def test_run_tool_retries_without_command_backend() -> None:

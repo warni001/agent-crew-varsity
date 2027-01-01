@@ -53,7 +53,11 @@ from pydantic_ai.workspaces import WorkspaceUnavailableError
 from varsity.durations import SESSION_TTL_SECONDS as SESSION_TTL_SECONDS
 from varsity.failures import redact
 from varsity.isolation import builder_env
-from varsity.logsetup import configure_logging, set_admission_id
+from varsity.logsetup import (
+    admission_log_context,
+    configure_logging,
+    set_admission_id,
+)
 from varsity.sandbox_rpc import (
     MAX_MESSAGE_BYTES,
     VIRTUAL_ROOT,
@@ -638,6 +642,12 @@ def create_sandbox_app(
         return session
 
     async def release(session: _Session) -> bool:
+        # Cleanup lines carry the admission being released, not
+        # whatever admission the caller is creating (issue #326).
+        with admission_log_context(session.admission_id):
+            return await _release(session)
+
+    async def _release(session: _Session) -> bool:
         """Terminate, join, wipe, and clear ``session``; False refuses reuse.
 
         Shared by DELETE close and expired-session cleanup (issue
@@ -742,11 +752,15 @@ def create_sandbox_app(
             else:
                 stale = None
         if stale is not None:
-            _LOG.warning(
-                "releasing expired sandbox session admission=%s",
-                stale.admission_id,
-            )
-            if not await release(stale):
+            # Stamped with the admission being released, not the
+            # one being created (issue #326).
+            with admission_log_context(stale.admission_id):
+                _LOG.warning(
+                    "releasing expired sandbox session admission=%s",
+                    stale.admission_id,
+                )
+                released = await release(stale)
+            if not released:
                 raise HTTPException(
                     503,
                     "expired session cleanup incomplete: "

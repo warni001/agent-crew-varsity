@@ -56,7 +56,12 @@ from pydantic_ai.exceptions import (
     ModelRetry,
 )
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import CommandResult, FileEntry
+from pydantic_ai.workspaces import (
+    CommandResult,
+    FileEntry,
+    WorkspaceOutputLimitError,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
@@ -87,7 +92,7 @@ from varsity.prices import (
     REASONING_EFFORTS,
     PriceTable,
 )
-from varsity.sandbox import ReadFileResult
+from varsity.sandbox import DEADLINE_EXCEEDED_MESSAGE, ReadFileResult
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -1021,6 +1026,18 @@ def _run_toolset() -> FunctionToolset[AdmissionDeps]:
     argument as a shell command, so RequireVerification keeps
     recognizing verification runs in the history exactly as it
     did for the Shell tool's calls.
+
+    Two result contracts carry over from the Shell tools, both
+    found by review of this change: RequireVerification reads a
+    check's failure from the result's last line (the
+    ``[exit code: N]`` trailer), and the canary's step check
+    scans the text for ``exit code: N`` markers — so the first
+    line states the exit code and a nonzero exit also appends
+    the trailer. A command that times out or overflows the
+    output cap returns its partial output as a failed result
+    (124 / 1) instead of killing the build; the backend's
+    admission-deadline raise — the same exception type, told
+    apart by its message constant — stays fatal.
     """
     toolset = FunctionToolset[AdmissionDeps]()
 
@@ -1040,15 +1057,35 @@ def _run_toolset() -> FunctionToolset[AdmissionDeps]:
         backend = ctx.workspace.backend
         if not isinstance(backend, _RunBackend):
             raise ModelRetry("this workspace cannot run commands")
-        result = await backend.run(command, shell=True, timeout=timeout)
-        parts = [f"exit code: {result.exit_code}"]
-        if result.stdout:
-            parts.append(result.stdout)
-        if result.stderr:
-            parts.append(f"stderr:\n{result.stderr}")
-        return "\n".join(parts)
+        try:
+            result = await backend.run(command, shell=True, timeout=timeout)
+        except (WorkspaceTimeoutError, WorkspaceOutputLimitError) as exc:
+            # Both exception types default stdout/stderr to '', so
+            # the deadline raise is told apart by its message: it
+            # is the backend's own constant, not a worker report.
+            if (
+                isinstance(exc, WorkspaceTimeoutError)
+                and str(exc) == DEADLINE_EXCEEDED_MESSAGE
+            ):
+                raise
+            code = 124 if isinstance(exc, WorkspaceTimeoutError) else 1
+            return _run_result_text(code, exc.stdout, exc.stderr)
+        return _run_result_text(result.exit_code, result.stdout, result.stderr)
 
     return toolset
+
+
+def _run_result_text(
+    exit_code: int, stdout: str | None, stderr: str | None
+) -> str:
+    parts = [f"exit code: {exit_code}"]
+    if stdout:
+        parts.append(stdout)
+    if stderr:
+        parts.append(f"stderr:\n{stderr}")
+    if exit_code != 0:
+        parts.append(f"[exit code: {exit_code}]")
+    return "\n".join(parts)
 
 
 def _coder_without_shell(coder: Coder) -> Coder:

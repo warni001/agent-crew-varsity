@@ -612,7 +612,12 @@ async def test_pipeline_lines_carry_the_admission_id(
         line for line in stream.getvalue().splitlines() if "stage=" in line
     ]
     assert stage_lines
-    assert all("admission=adm-1" in line for line in stage_lines)
+    # The formatter's admission field specifically, not the whole
+    # line: the stage message itself names admission=adm-1, so a
+    # substring check would pass even with the stamp broken.
+    assert all(
+        line.split(" ", 2)[1] == "admission=adm-1" for line in stage_lines
+    )
 
 
 async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:

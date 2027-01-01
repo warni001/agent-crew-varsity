@@ -2,7 +2,9 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+
+import pytest
 
 import varsity.canary as canary
 from varsity.canary import _expect_met, run_canary
@@ -95,6 +97,100 @@ class FakeSession:
 
     async def close(self) -> None:
         self.closed = True
+
+
+async def test_canary_script_uses_only_registered_builder_tools(
+    tmp_path: Path,
+) -> None:
+    # Regression (PR #327 review): the scripted workflow names
+    # its tools and raises when one is not registered on the
+    # builder. When the builder's command tool changed from the
+    # harness Shell to varsity's run (#324), the script kept
+    # asking for "shell" and the live canary would have failed
+    # before its first step. Drive the script's own validation
+    # against the real builder's registered tool names.
+    from pydantic_ai.messages import (
+        ModelRequest,
+        ModelResponse,
+        ToolCallPart,
+        ToolReturnPart,
+    )
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.usage import RequestUsage
+    from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+
+    from varsity.agents import build_builder_agent
+    from varsity.canary import _builder_model
+    from varsity.models import AdmissionDeps, Role
+
+    captured: list[str] = []
+
+    class _Captured(Exception):
+        pass
+
+    async def capture_stream(messages: Any, info: AgentInfo) -> Any:
+        # The builder's model requests stream (Coder's event
+        # capabilities). The inventory is in the first request's
+        # info; record it and stop the run there — completing a
+        # scripted streamed run is not what this test is for.
+        captured.extend(tool.name for tool in info.function_tools)
+        raise _Captured
+        yield  # pragma: no cover - makes this an async generator
+
+    agent = build_builder_agent(
+        FunctionModel(stream_function=capture_stream)
+    )
+    with pytest.raises(_Captured):
+        await agent.run(
+            "capture the tool inventory",
+            deps=AdmissionDeps(admission_id="capture", role=Role.BUILDER),
+            workspace=Workspace(LocalWorkspaceBackend(tmp_path)),
+        )
+    assert "run" in captured
+    assert "shell" not in captured
+
+    model, state = _builder_model(
+        "test123", ".varsity-canary-test123.txt", full=True, discovery=True
+    )
+    info = AgentInfo(
+        function_tools=[ToolDefinition(name=name) for name in captured],
+        allow_text_output=False,
+        output_tools=[ToolDefinition(name="final_result")],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        instructions=None,
+    )
+    from collections.abc import Awaitable, Callable
+
+    scripted = cast(
+        Callable[..., Awaitable[ModelResponse]], model.function
+    )
+    messages: list[Any] = []
+    for _ in range(state[1] + 2):
+        response = await scripted(messages, info)
+        part = response.parts[0]
+        assert isinstance(part, ToolCallPart)
+        if part.tool_name == "final_result":
+            break
+        # Feed back a return the script's own check accepts:
+        # the step's expected text plus a clean exit marker.
+        messages = [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name=part.tool_name,
+                        content="varsity canary test123 v2\n"
+                        "passed Success v2 rpc_ops "
+                        "ponytail Ponytail ponytail.md AGENTS.md "
+                        ".varsity-canary-test123.txt\nExit code: 0",
+                        tool_call_id=part.tool_call_id or "call",
+                    )
+                ]
+            )
+        ]
+    assert state[0] == state[1]
 
 
 def test_expect_met_requires_shell_exit_success() -> None:

@@ -86,7 +86,7 @@ _FULL_SUITE_PYTEST_REFUSAL = (
 )
 _PYTEST_OPTIONS_WITH_VALUES = {
     "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
-    "-k", "-m", "--deselect", "--ignore", "--ignore-glob",
+    "-k", "-m", "-W", "--pythonwarnings", "--deselect", "--ignore", "--ignore-glob",
     "--override-ini", "-o", "--import-mode", "--capture", "--tb",
     "--color", "--code-highlight", "--maxfail", "--junitxml",
     "--junit-prefix", "--durations", "--durations-min", "--log-level",
@@ -235,15 +235,23 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
     return None
 
 
-def _is_full_suite_target(target: str) -> bool:
+def _is_full_suite_target(target: str, *, shell: bool = False) -> bool:
     # A node id is a targeted selection even when it starts at tests/.
     if "::" in target:
         return False
     normalized = os.path.normpath(target)
-    return normalized in {".", "tests", "/workspace", "/workspace/tests"}
+    if normalized in {".", "tests", "/workspace", "/workspace/tests"}:
+        return True
+    # The shell expands tests/* to every immediate test-tree entry
+    # before pytest sees it; together those entries select the suite.
+    # shortcut: recognizes this root glob only; broaden if other whole-tree
+    # glob forms become supported.
+    return shell and not target.endswith("/") and normalized in {
+        "tests/*", "/workspace/tests/*"
+    }
 
 
-def _pytest_runs_full_suite(arguments: list[str]) -> bool:
+def _pytest_runs_full_suite(arguments: list[str], *, shell: bool = False) -> bool:
     has_target = False
     i = 0
     while i < len(arguments):
@@ -251,7 +259,7 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
         if argument == "--":
             positional = arguments[i + 1 :]
             return not positional or any(
-                _is_full_suite_target(item) for item in positional
+                _is_full_suite_target(item, shell=shell) for item in positional
             )
         if argument.startswith("-"):
             option, separator, _value = argument.partition("=")
@@ -268,7 +276,7 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
             i += 1
             continue
         has_target = True
-        if _is_full_suite_target(argument):
+        if _is_full_suite_target(argument, shell=shell):
             return True
         i += 1
     return not has_target
@@ -323,7 +331,7 @@ def _refuses_full_suite_pytest(command: str | list[str], *, shell: bool) -> bool
         segments = [command]
 
     return any(
-        arguments is not None and _pytest_runs_full_suite(arguments)
+        arguments is not None and _pytest_runs_full_suite(arguments, shell=shell)
         for segment in segments
         if (
             arguments := _pytest_arguments(

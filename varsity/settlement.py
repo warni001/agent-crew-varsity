@@ -37,6 +37,7 @@ from varsity.control import (
 )
 from varsity.failures import log_failure
 from varsity.github import Comment, Issue
+from varsity.logsetup import admission_log_context
 from varsity.models import (
     EVIDENCE_ERROR_MAX_CHARS,
     EVIDENCE_REPORT_MAX_CHARS,
@@ -272,6 +273,12 @@ class SettlementService:
         return await self.settle(record)
 
     async def settle(self, record: SettlementRecord) -> SettlementResult:
+        # Every line this settlement emits carries admission=<id>
+        # (issue #326).
+        with admission_log_context(record.admission_id):
+            return await self._settle(record)
+
+    async def _settle(self, record: SettlementRecord) -> SettlementResult:
         """Apply+verify every effect; safe to re-run after any crash.
 
         Reported verified/pending are the journaled effect statuses,

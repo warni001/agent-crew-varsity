@@ -43,6 +43,7 @@ from varsity.agents import NO_USAGE_LIMITS, RoleAgents, run_role
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
+from varsity.logsetup import admission_log_context
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, CancelOutcome, FenceState, KillFence, PullRequestState
@@ -962,6 +963,11 @@ class Pipeline:
         await self.fence.check_not_cancelled(state.admission.admission_id)
 
     async def run_task(self, admission: Admission) -> TaskOutcome:
+        # Every line this run emits carries admission=<id> (#326).
+        with admission_log_context(admission.admission_id):
+            return await self._run_task(admission)
+
+    async def _run_task(self, admission: Admission) -> TaskOutcome:
         state = _State(admission=admission)
         self._stage(state, "admission", "start")
         workspace: GitWorkspace | None = None

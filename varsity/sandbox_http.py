@@ -53,7 +53,7 @@ from pydantic_ai.workspaces import WorkspaceUnavailableError
 from varsity.durations import SESSION_TTL_SECONDS as SESSION_TTL_SECONDS
 from varsity.failures import redact
 from varsity.isolation import builder_env
-from varsity.logsetup import configure_logging
+from varsity.logsetup import configure_logging, set_admission_id
 from varsity.sandbox_rpc import (
     MAX_MESSAGE_BYTES,
     VIRTUAL_ROOT,
@@ -717,6 +717,10 @@ def create_sandbox_app(
 
     @app.post("/sessions", status_code=201)
     async def create_session(body: SessionCreate) -> dict[str, str]:
+        # The session's lines carry its admission from here on
+        # (issue #326); shell pump tasks spawned under this request
+        # inherit the context.
+        set_admission_id(body.admission_id)
         if body.expires_at < time.time():
             raise HTTPException(401, "session-create signature expired")
         if body.expires_at > time.time() + SIGNATURE_EXPIRY_SECONDS + 60:
@@ -844,6 +848,9 @@ def create_sandbox_app(
     @app.post("/sessions/{session_id}/rpc")
     async def rpc(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
         session = current(session_id, authorization)
+        # Lines this request emits carry the session's admission
+        # (issue #326); the worker thread inherits this context.
+        set_admission_id(session.admission_id)
         data = await request.body()
         if len(data) > MAX_MESSAGE_BYTES:
             raise HTTPException(413, "rpc message too large")

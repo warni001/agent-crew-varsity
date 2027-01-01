@@ -16,11 +16,45 @@ lines the operator asked for.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 _HANDLER_NAME = "varsity-stdout"
+
+# Correlation (issue #326): the admission a unit of work belongs
+# to, carried in a ContextVar so every line emitted while handling
+# it — pipeline, agents, gate, sandbox client — is stamped with
+# admission=<id> by the handler filter below, without threading
+# the id through every call. Lines outside any admission context
+# stamp admission=-.
+_ADMISSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "varsity_admission_id", default=None
+)
+
+
+def set_admission_id(admission_id: str) -> contextvars.Token[str | None]:
+    """Set the log correlation id for the current context."""
+    return _ADMISSION_ID.set(admission_id)
+
+
+@contextmanager
+def admission_log_context(admission_id: str) -> Iterator[None]:
+    """Stamp every log line in this scope with the admission id."""
+    token = set_admission_id(admission_id)
+    try:
+        yield
+    finally:
+        _ADMISSION_ID.reset(token)
+
+
+class _AdmissionStamp(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        setattr(record, "admission_id", _ADMISSION_ID.get() or "-")
+        return True
 
 _LEVELS = {
     "DEBUG": logging.DEBUG,
@@ -54,15 +88,23 @@ def configure_logging() -> None:
     sdk_level = _configured_level("VARSITY_LOG_LEVEL_SDK", "WARNING")
     root = logging.getLogger()
     root.setLevel(root_level)
-    if not any(handler.name == _HANDLER_NAME for handler in root.handlers):
+    handler = next(
+        (h for h in root.handlers if h.name == _HANDLER_NAME), None
+    )
+    if handler is None:
         handler = logging.StreamHandler(sys.stdout)
         handler.name = _HANDLER_NAME
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s %(levelname)s %(name)s %(message)s"
-            )
-        )
         root.addHandler(handler)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s "
+            "admission=%(admission_id)s %(message)s"
+        )
+    )
+    if not any(
+        isinstance(existing, _AdmissionStamp) for existing in handler.filters
+    ):
+        handler.addFilter(_AdmissionStamp())
     # Azure SDKs log every request at INFO; that drowns stage lines
     # and can carry URLs. Warnings/errors still surface by default.
     for name in ("azure", "httpx", "httpcore", "openai"):

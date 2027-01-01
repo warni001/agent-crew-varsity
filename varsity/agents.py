@@ -1005,18 +1005,6 @@ def build_role_agents(
     ) -> OpenAIResponsesModelSettings | OpenAIChatModelSettings | None:
         if gate is None:
             return None
-        if is_nim(role, model):
-            # NIM does not take OpenAI reasoning-effort values:
-            # omit uniformly, logged, never send the enum and
-            # never guess a per-model substitute (issue #261).
-            _LOG.info(
-                "reasoning effort omitted provider=nvidia-nim "
-                "role=%s model=%s desired=%s",
-                role.value,
-                config.for_role(role).deployment,
-                config.for_role(role).reasoning_effort,
-            )
-            return OpenAIChatModelSettings(max_retries=0)
         if isinstance(model, OpenAIChatModel):
             return OpenAIChatModelSettings(
                 openai_reasoning_effort=effort_for(role, model),

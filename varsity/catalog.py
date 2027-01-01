@@ -1234,8 +1234,17 @@ def _nim_entry(name: str) -> DeploymentPrices:
 
     $0/$0/$0 is the free-tier price, recorded explicitly
     (cached/cache-write included, so cache tokens price $0
-    instead of failing as unpriceable); supported_efforts []
-    records that reasoning_effort is omitted for NIM.
+    instead of failing as unpriceable). NIM publishes no
+    capability API, so supported_efforts records the vendor's
+    published reasoning_effort contract for the model: Qwen's
+    DashScope reference for qwen4-35b-a3b (read Dec 31, 2026)
+    takes the full ladder -- none/minimal/low/medium/high/
+    xhigh/max, mapping onto low/high/xhigh tiers plus off --
+    sent as the top-level reasoning_effort field. Whether the
+    hosted endpoint honors it is what live runs now measure
+    (owner's call, Dec 31, 2026; the #261 omission it replaces
+    never tested it). A future non-Qwen NIM model needs its
+    own documented set here before it is selected.
     """
     return DeploymentPrices(
         format="NVIDIA NIM",
@@ -1246,7 +1255,7 @@ def _nim_entry(name: str) -> DeploymentPrices:
         tiered=False,
         capacity_unit="rpm",
         sku="free-tier",
-        supported_efforts=[],
+        supported_efforts=list(REASONING_EFFORTS),
         tiers=[
             PriceTier(
                 min_input_tokens=0,
@@ -1401,11 +1410,16 @@ def resolve_deployments(
             )
         for name in nim_names:
             stored = table.deployments.get(name)
-            if stored is None or stored.supported_efforts is None:
-                discovered[name] = _nim_entry(name)
+            if stored is None or not stored.supported_efforts:
+                # Absent, or the pre-sending []/None record:
+                # (re)derive so the effort capability backfills
+                # on the next deploy, like Foundry's below.
+                entry = _nim_entry(name)
+                discovered[name] = entry
                 print(
                     f"discovered {name!r}: provider=nvidia-nim "
-                    "endpoint=chat rates=$0 supported_efforts=[]",
+                    "endpoint=chat rates=$0 "
+                    f"supported_efforts={entry.supported_efforts}",
                     file=sys.stderr,
                 )
 
@@ -1455,7 +1469,8 @@ def resolve_deployments(
             # Add only what storage still lacks: an entry a
             # concurrent writer landed (or refreshed) wins over
             # this run's discovery-time copy. A stored entry
-            # missing only its effort capability keeps its
+            # missing only its effort capability (None, or the
+            # legacy NIM omission record []) keeps its
             # identity/SKU/rates and takes the discovered
             # supported_efforts -- backfill, not rediscovery. A
             # stored entry under a different provider is a
@@ -1469,7 +1484,7 @@ def resolve_deployments(
                         f"{stored.provider!r}, discovered as "
                         f"{entry.provider!r} (nothing written)"
                     )
-                if stored is not None and stored.supported_efforts is None:
+                if stored is not None and not stored.supported_efforts:
                     deployments[name] = stored.model_copy(
                         update={
                             "supported_efforts": entry.supported_efforts

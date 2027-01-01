@@ -6,8 +6,9 @@ injected. The exact structured-output mode is pinned here:
 tool-free roles use NativeOutput strict=True (response_format
 json_schema, nested schema enforced by the provider; verified
 live Dec 30, 2026 on qwen/qwen4-35b-a3b and
-nvidia/nemotron-3-ultra-550b-a55b), no reasoning_effort, no
-final_result tool, no schema in the prompt, reasoning_content
+nvidia/nemotron-3-ultra-550b-a55b), reasoning_effort sent at
+the configured desired (clamped to the recorded capability),
+no final_result tool, no schema in the prompt, reasoning_content
 as a separate ThinkingPart, content as the payload. Builder
 keeps plain BuildReport tool-output (Coder tools +
 final_result, no response_format): live probes Dec 30, 2026
@@ -17,7 +18,6 @@ while tools with no response_format made both call read_file.
 """
 
 import json
-import logging
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -53,7 +53,12 @@ from varsity.catalog import (
 )
 from varsity.gate import SpendGate
 from varsity.models import AdmissionDeps, Role
-from varsity.prices import DeploymentPrices, PriceTable, PriceTier
+from varsity.prices import (
+    REASONING_EFFORTS,
+    DeploymentPrices,
+    PriceTable,
+    PriceTier,
+)
 from varsity.registry import InMemoryRegistryStore
 from price_fixture import price_table
 
@@ -70,7 +75,7 @@ def nim_entry() -> DeploymentPrices:
         endpoint="chat",
         capacity_unit="rpm",
         sku="free-tier",
-        supported_efforts=[],
+        supported_efforts=list(REASONING_EFFORTS),
         tiers=[
             PriceTier(
                 min_input_tokens=0,
@@ -215,14 +220,10 @@ def test_zero_rates_only_for_nim() -> None:
                              input_per_million=Decimal(1),
                              output_per_million=Decimal(1))],
         )
-    with pytest.raises(ValidationError, match="no supported efforts"):
-        DeploymentPrices(
-            provider="nvidia-nim", endpoint="chat",
-            supported_efforts=["low"],
-            tiers=[PriceTier(min_input_tokens=0,
-                             input_per_million=Decimal(0),
-                             output_per_million=Decimal(0))],
-        )
+    # A recorded effort set validates for NIM now (the #261
+    # no-efforts rule is gone); [] stays parseable as the
+    # pre-sending record the deploy backfill replaces.
+    assert nim_entry().supported_efforts == list(REASONING_EFFORTS)
 
 
 def test_nim_usage_prices_zero_including_cache() -> None:
@@ -325,7 +326,7 @@ def test_resolve_nim_discovers_zero_entry_no_deployment() -> None:
     entry = table.deployments[_NIM_MODEL]
     assert entry.provider == "nvidia-nim"
     assert entry.endpoint == "chat"
-    assert entry.supported_efforts == []
+    assert entry.supported_efforts == list(REASONING_EFFORTS)
     assert entry.tiers[0].input_per_million == Decimal(0)
     assert entry.tiers[0].cached_input_per_million == Decimal(0)
     snapshot = store.read()
@@ -378,7 +379,7 @@ def test_resolve_nim_capacity_vars_are_inert(
     entry = table.deployments[_NIM_MODEL]
     assert entry.provider == "nvidia-nim"
     assert entry.endpoint == "chat"
-    assert entry.supported_efforts == []
+    assert entry.supported_efforts == list(REASONING_EFFORTS)
     snapshot = store.read()
     assert snapshot is not None
     assert snapshot.table.deployments[_NIM_MODEL] == entry
@@ -407,6 +408,29 @@ def test_resolve_nim_known_entry_still_presence_checked() -> None:
         store, _nim_env(), location="testloc", nim_model_ids={_NIM_MODEL}
     )
     assert resolved == []
+
+
+def test_resolve_nim_legacy_empty_efforts_backfilled() -> None:
+    # The stored entry from the omission era records []; a
+    # deploy re-derives it with the documented effort set, the
+    # same backfill shape Foundry entries get, so the runtime
+    # clamp has a capability to clamp against.
+    legacy = nim_entry().model_copy(update={"supported_efforts": []})
+    store = InMemoryRegistryStore()
+    store.create(PriceTable(
+        deployments={_NIM_MODEL: legacy}, catalog_names={}, aliases={},
+    ))
+    _resolved, table = resolve_deployments(
+        store, _nim_env(), location="testloc", nim_model_ids={_NIM_MODEL}
+    )
+    assert table.deployments[_NIM_MODEL].supported_efforts == list(
+        REASONING_EFFORTS
+    )
+    snapshot = store.read()
+    assert snapshot is not None
+    assert snapshot.table.deployments[_NIM_MODEL].supported_efforts == list(
+        REASONING_EFFORTS
+    )
 
 
 def test_resolve_provider_mismatch_and_dual_selection_fail() -> None:
@@ -490,7 +514,7 @@ def test_refresh_skips_nim_and_explicit_nim_refresh_fails() -> None:
         refresh_table(table, items, {_NIM_MODEL: _NIM_MODEL})
 
 
-# --- request shape: effort omit, NativeOutput, reasoning_content -----------
+# --- request shape: effort sending, NativeOutput, reasoning_content --------
 
 
 def _mock_nim_model(
@@ -528,9 +552,7 @@ def _nim_agents(
     return build_role_agents(gate, config, models=models), gate
 
 
-async def test_nim_planner_request_shape_and_reasoning_content(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_nim_planner_request_shape_and_reasoning_content() -> None:
     seen: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -560,11 +582,9 @@ async def test_nim_planner_request_shape_and_reasoning_content(
             },
         })
 
-    with caplog.at_level(logging.INFO, logger="varsity.agents"):
-        agents, gate = _nim_agents(handler)
+    agents, gate = _nim_agents(handler)
     settings: Any = agents.planner.model_settings
-    assert "openai_reasoning_effort" not in settings
-    assert "reasoning effort omitted provider=nvidia-nim" in caplog.text
+    assert settings["openai_reasoning_effort"] == "max"
 
     with override_allow_model_requests(True):
         result = await agents.planner.run(
@@ -576,8 +596,9 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     body = seen[0]
     assert body["model"] == _NIM_MODEL
     # Exact mode: NativeOutput strict json_schema carrying the
-    # nested Plan schema, no final_result tool, no
-    # reasoning_effort enum, no schema pasted into the prompt.
+    # nested Plan schema, no final_result tool,
+    # reasoning_effort sent at the desired max, no schema
+    # pasted into the prompt.
     response_format = body["response_format"]
     assert response_format["type"] == "json_schema"
     json_schema = response_format["json_schema"]
@@ -590,7 +611,7 @@ async def test_nim_planner_request_shape_and_reasoning_content(
     }
     assert {"FileChange", "Scenario"} <= set(schema["$defs"])
     assert "$defs" not in json.dumps(body["messages"])
-    assert "reasoning_effort" not in body
+    assert body["reasoning_effort"] == "max"
     tool_names = [
         t.get("function", {}).get("name") for t in body.get("tools", [])
     ]
@@ -658,7 +679,7 @@ async def test_nim_auditor_strict_json_schema() -> None:
     for body in seen:
         assert body["response_format"]["type"] == "json_schema"
         assert body["response_format"]["json_schema"]["strict"] is True
-        assert "reasoning_effort" not in body
+        assert body["reasoning_effort"] == "max"
         tool_names = [
             t.get("function", {}).get("name")
             for t in body.get("tools", [])
@@ -728,7 +749,7 @@ async def test_nim_builder_tool_output_no_response_format(
     body = seen[0]
     assert body["model"] == _NIM_MODEL
     assert "response_format" not in body
-    assert "reasoning_effort" not in body
+    assert body["reasoning_effort"] == "max"
     tool_names = [
         t.get("function", {}).get("name") for t in body.get("tools", [])
     ]

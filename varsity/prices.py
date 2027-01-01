@@ -125,19 +125,17 @@ class DeploymentPrices(BaseModel):
             # Free tier only in this slice: $0 is the provider's
             # price, not an invented one. A paid NIM mode needs
             # discovered/configured pricing first and fails loud
-            # here until then. Effort is omitted uniformly, so a
-            # recorded effort set would be a lie; [] records that.
+            # here until then. supported_efforts records the
+            # vendor's published reasoning_effort contract (see
+            # catalog._nim_entry); [] is the pre-sending record
+            # (issue #261) and stays parseable until a deploy
+            # backfills it -- the clamp fails loud on it.
             if self.endpoint != "chat":
                 raise ValueError("nvidia-nim entries use the chat endpoint")
             if any(rate != 0 for rate in rates):
                 raise ValueError(
                     "nvidia-nim registry rates must be $0 (free tier); "
                     "paid NIM pricing is not configured"
-                )
-            if self.supported_efforts:
-                raise ValueError(
-                    "nvidia-nim entries record no supported efforts; "
-                    "reasoning_effort is omitted for NIM"
                 )
         elif any(rate == 0 for rate in rates):
             raise ValueError(
@@ -206,17 +204,12 @@ class PriceTable(BaseModel):
         the model would reject (issue #221).
         """
         entry = self._entry(deployment)
-        if entry.provider == "nvidia-nim":
-            raise UnsupportedEffortError(
-                f"deployment {deployment!r} is nvidia-nim; "
-                "reasoning_effort is omitted for NIM, never clamped"
-            )
         if desired not in REASONING_EFFORTS:
             raise UnsupportedEffortError(
                 f"desired reasoning effort {desired!r} is not one of "
                 f"{list(REASONING_EFFORTS)}"
             )
-        if entry.supported_efforts is None:
+        if not entry.supported_efforts:
             raise UnsupportedEffortError(
                 f"deployment {deployment!r} has no supported "
                 "reasoning efforts recorded in the registry; "

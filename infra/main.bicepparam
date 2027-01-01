@@ -101,6 +101,7 @@ param roleOutputRetries = readEnvironmentVariable('VARSITY_ROLE_OUTPUT_RETRIES',
 param connectionRetryMaxAttempts = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS', '3')
 param connectionRetryInitialDelaySeconds = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS', '0.1')
 param connectionRetryMaxDelaySeconds = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS', '0.1')
+param connectionRetryRateLimitDelaySeconds = readEnvironmentVariable('VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS', '65')
 
 // OWNER NUMBERS: GlobalStandard capacities, thousands of TPM.
 // Sol and Astra default to 500; Luna is 2000 (approved Dec 26,

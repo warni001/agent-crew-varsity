@@ -139,3 +139,6 @@ def test_pipeline_defaults_derive_from_repo_config() -> None:
     ].test_command
     assert config.sandbox_app == "ca-varsity-sandbox-app"
     assert PipelineConfig.from_env({}).test_command == config.test_command
+    assert PipelineConfig.from_env(
+        {"VARSITY_TEST_COMMAND": "pytest -q tests/custom"}
+    ).test_command == ("pytest", "-q", "tests/custom")

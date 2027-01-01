@@ -78,7 +78,7 @@ def test_default_repo_config_allowlists_varsity_only() -> None:
     configs = _repo_configs({})
     assert set(configs) == {"warni001/agent-crew-varsity"}
     assert configs["warni001/agent-crew-varsity"].test_command == (
-        "uv", "run", "pytest", "-q"
+        "uv", "run", "pytest", "-q", "-n", "auto"
     )
 
 

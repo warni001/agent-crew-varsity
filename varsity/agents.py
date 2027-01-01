@@ -10,6 +10,7 @@ the reviewer judges the diff and criteria in its prompt.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -490,6 +491,15 @@ Do not invent facts not in the evidence.
 {ponytail}"""
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True, kw_only=True)
 class RoleModelConfig:
     deployment: str
@@ -585,12 +595,18 @@ class AgentConfig:
             "VARSITY_NIM_BASE_URL", NIM_DEFAULT_BASE_URL
         ).strip().rstrip("/")
         parsed_nim_url = urlparse(nim_base_url)
-        if parsed_nim_url.scheme not in ("http", "https") or not (
-            parsed_nim_url.hostname
-        ):
+        nim_host = parsed_nim_url.hostname
+        if parsed_nim_url.scheme not in ("http", "https") or not nim_host:
             raise ValueError(
                 "VARSITY_NIM_BASE_URL must be an http(s) URL, "
                 f"got {nim_base_url!r}"
+            )
+        if parsed_nim_url.scheme == "http" and not _is_loopback_host(
+            nim_host
+        ):
+            raise ValueError(
+                "VARSITY_NIM_BASE_URL must use https for non-loopback "
+                "hosts (http is allowed only for loopback)"
             )
         nim_api_key = values.get("VARSITY_NVIDIA_NIM_API_KEY", "").strip()
 

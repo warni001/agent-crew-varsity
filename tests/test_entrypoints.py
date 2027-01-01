@@ -181,7 +181,8 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
 
     async def create_http_session(
         *, base_url: str, admission_id: str, checkout_archive: bytes,
-        private_key_pem: str, deadline: float | None = None
+        private_key_pem: str, deadline: float | None = None,
+        session_role: str = "builder",
     ) -> FakeTransport:
         sandbox_urls.append(base_url)
         assert checkout_archive == b"archive"
@@ -192,7 +193,9 @@ async def test_runner_uses_admitted_repo_config_for_test_and_http_route(
         commands.append(pipeline.config.test_command)
         checkout = tmp_path / "checkout"
         checkout.mkdir()
-        session = await pipeline.sandbox_factory(checkout, admission, 0.0)
+        session = await pipeline.sandbox_factory(
+            checkout, admission, 0.0, "builder"
+        )
         await session.close()
 
     monkeypatch.setattr(agents, "build_role_agents", lambda *_args, **_kwargs: object())

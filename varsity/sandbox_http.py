@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import threading
 import time
@@ -25,7 +26,7 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
@@ -56,6 +57,7 @@ from varsity.sandbox_rpc import (
     RpcRequest,
     RpcResponse,
     RunRequest,
+    RunResult,
     decode_request,
     encode_request,
 )
@@ -78,6 +80,65 @@ SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 SHELL_POLL_INTERVAL_SECONDS = 2.0
+_FULL_SUITE_PYTEST_REFUSAL = (
+    "Full-suite pytest is owned by the test gate; "
+    "builder sessions may run targeted tests only."
+)
+_PYTEST_OPTIONS_WITH_VALUES = {
+    "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
+    "-k", "-m", "-W", "--pythonwarnings", "--deselect", "--ignore", "--ignore-glob",
+    "--override-ini", "-o", "--import-mode", "--capture", "--tb",
+    "--doctest-glob", "--doctest-report",
+    "--color", "--code-highlight", "--maxfail", "--max-warnings", "--junitxml",
+    "--junit-prefix", "--durations", "--durations-min", "--log-level",
+    "--log-format", "--log-date-format", "--log-file",
+    "--log-file-level", "--log-file-format", "--log-file-date-format",
+    "--log-cli-level", "--log-cli-format", "--log-cli-date-format",
+    "--log-file-mode", "--log-auto-indent", "--log-disable",
+    "-p", "-n", "--numprocesses", "--dist", "--tx", "--px",
+    "--maxschedchunk", "--rsyncdir", "--rsyncignore",
+    "-r", "--report-chars", "--assert", "--verbosity", "--show-capture",
+    "--pdbcls", "--pastebin", "--anyio-mode",
+}
+# Options that take no value, derived from `pytest --help`. An option in
+# neither table is unknown: its following token cannot be told apart from
+# a target, so the invocation is refused (fail closed) rather than letting
+# an unlisted value-taking option smuggle the full suite past the fence.
+_PYTEST_FLAGS = {
+    "-x", "--exitfirst", "-q", "--quiet", "-v", "--verbose", "-s",
+    "-l", "--showlocals", "--no-showlocals",
+    "--strict-config", "--strict-markers", "--strict",
+    "--pdb", "--trace", "--runxfail",
+    "--lf", "--last-failed", "--ff", "--failed-first",
+    "--nf", "--new-first", "--cache-clear",
+    "--sw", "--stepwise", "--sw-skip", "--stepwise-skip",
+    "--sw-reset", "--stepwise-reset",
+    "--disable-warnings", "--disable-pytest-warnings",
+    "--no-header", "--no-summary", "--no-fold-skipped",
+    "--force-short-summary", "--xfail-tb", "--full-trace",
+    "--markers", "--fixtures", "--funcargs", "--fixtures-per-test",
+    "--pyargs", "--noconftest", "--keep-duplicates",
+    "--collect-in-virtualenv", "--continue-on-collection-errors",
+    "--doctest-modules", "--doctest-ignore-import-errors",
+    "--doctest-continue-on-failure",
+    "-V", "--version", "-h", "--help",
+    "--disable-plugin-autoload", "--trace-config",
+    "--setup-only", "--setup-show", "--setup-plan",
+    "--collect-only", "--co", "--forked",
+}
+_PYTEST_SHORT_OPTIONS_WITH_VALUES = frozenset(
+    option[1] for option in _PYTEST_OPTIONS_WITH_VALUES
+    if option.startswith("-") and not option.startswith("--") and len(option) == 2
+)
+_PYTEST_SHORT_FLAGS = frozenset(
+    option[1] for option in _PYTEST_FLAGS
+    if option.startswith("-") and not option.startswith("--") and len(option) == 2
+)
+_SHELL_BOUNDARIES = {
+    ";", "&&", "||", "|", "&", "\n", "(", ")",
+    "if", "then", "elif", "else", "fi", "do", "done",
+}
+_SHELL_REDIRECTIONS = {"<", ">", "<<", ">>", "<&", ">&", "&>", "&>>", ">|"}
 
 
 def sandbox_app_name_from_url(base_url: str) -> str:
@@ -126,6 +187,7 @@ class _Model(BaseModel):
 class SessionCreate(_Model):
     admission_id: str
     session_id: str
+    session_role: Literal["builder", "gate"] = "builder"
     # Checkout archive inline (issue #206): base64 tar.gz, with its
     # sha256 covered by the signature so the archive cannot be
     # swapped under a valid signature.
@@ -139,6 +201,7 @@ class SessionCreate(_Model):
         payload = {
             "admission_id": self.admission_id,
             "session_id": self.session_id,
+            "session_role": self.session_role,
             "checkout_sha256": self.checkout_sha256,
             "token_hash": self.token_hash,
             "expires_at": self.expires_at,
@@ -171,12 +234,228 @@ class _ShellJob:
 class _Session:
     session_id: str
     admission_id: str
+    session_role: Literal["builder", "gate"]
     token_hash: str
     worker: SandboxWorker
     created: float = field(default_factory=time.monotonic)
     shells: dict[str, _ShellJob] = field(default_factory=dict)
     closing: bool = False
     releasing: bool = False
+
+
+def _is_env_assignment(token: str) -> bool:
+    name, separator, _value = token.partition("=")
+    return bool(
+        separator
+        and name
+        and not name[0].isdigit()
+        and name.replace("_", "a").isalnum()
+    )
+
+
+# shortcut: recognizes pytest/python -m pytest/uv run pytest launchers
+# behind environment assignments and the prefix wrappers below; other
+# command runners (sudo, xargs, bash -c) are not seen through — the fence
+# is a guardrail against drift, not a security boundary. Upgrade to a
+# full shell grammar if a builder ever routes around the supported forms.
+_SIMPLE_WRAPPERS = {"!", "time", "command", "builtin", "exec"}
+
+
+def _skip_env_options(tokens: list[str], i: int) -> int:
+    """Skip env's own options and assignments; return the command index."""
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_env_assignment(token):
+            i += 1
+        elif token in {"-i", "--ignore-environment", "-0", "--null", "--default-signal"}:
+            i += 1
+        elif token in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+            i += 2
+        elif token.startswith("--") and "=" in token:
+            i += 1
+        else:
+            break
+    return i
+
+
+def _pytest_arguments(tokens: list[str]) -> list[str] | None:
+    """Return pytest arguments for the supported direct launch forms."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_env_assignment(token):
+            i += 1  # shell environment assignment
+            continue
+        if token in _SIMPLE_WRAPPERS:
+            i += 1
+            continue
+        name = Path(token).name
+        if name == "env":
+            i = _skip_env_options(tokens, i + 1)
+            continue
+        if name == "nice":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 2 if tokens[i] in {"-n", "--adjustment"} else 1
+            continue
+        if name == "stdbuf":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += (
+                    2
+                    if tokens[i] in {"-i", "-o", "-e", "--input", "--output", "--error"}
+                    else 1
+                )
+            continue
+        break
+    if i == len(tokens):
+        return None
+    executable = Path(tokens[i]).name
+    if executable == "pytest":
+        return tokens[i + 1 :]
+    python_version = executable.removeprefix("python")
+    is_python = executable == "python" or (
+        python_version and python_version.replace(".", "").isdigit()
+    )
+    if is_python and tokens[i + 1 : i + 3] == ["-m", "pytest"]:
+        return tokens[i + 3 :]
+    if executable == "uv" and tokens[i + 1 : i + 2] == ["run"]:
+        pytest_index = i + 2
+        if tokens[pytest_index : pytest_index + 1] == ["--"]:
+            pytest_index += 1
+        if tokens[pytest_index : pytest_index + 1] == ["pytest"]:
+            return tokens[pytest_index + 1 :]
+    return None
+
+
+def _is_provable_target(argument: str) -> bool:
+    """A positional only proves a targeted run if the shell passes it to
+    pytest unchanged: no variable/command expansion and no bare glob."""
+    return "$" not in argument and "`" not in argument and argument not in {"*", "**"}
+
+
+def _is_full_suite_target(target: str) -> bool:
+    # A node id is a targeted selection even when it starts at tests/.
+    if "::" in target:
+        return False
+    normalized = os.path.normpath(target)
+    if normalized in {".", "tests", "/workspace", "/workspace/tests"}:
+        return True
+    # Root-level globs cover the entire tests tree, whether the shell
+    # has expanded them or pytest receives the pattern literally.
+    return normalized in {
+        "tests/*", "tests/**", "/workspace/tests/*", "/workspace/tests/**"
+    }
+
+
+def _pytest_runs_full_suite(arguments: list[str]) -> bool:
+    has_target = False
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        if argument == "--":
+            positional = [
+                item
+                for item in arguments[i + 1 :]
+                if _is_provable_target(item)
+            ]
+            if any(_is_full_suite_target(item) for item in positional):
+                return True
+            return not (has_target or positional)
+        if argument.startswith("-") and argument != "-":
+            option, separator, _value = argument.partition("=")
+            if separator:
+                i += 1  # --option=value carries its value inline
+                continue
+            if option in _PYTEST_OPTIONS_WITH_VALUES:
+                i += 2  # the next token is the option's value
+                continue
+            if option in _PYTEST_FLAGS:
+                i += 1
+                continue
+            if not argument.startswith("--") and len(argument) > 1:
+                # Compact short forms: -kEXPR (attached value) and -qsv
+                # (a cluster of flags).
+                if argument[1] in _PYTEST_SHORT_OPTIONS_WITH_VALUES:
+                    i += 1 if len(argument) > 2 else 2
+                    continue
+                if all(char in _PYTEST_SHORT_FLAGS for char in argument[1:]):
+                    i += 1
+                    continue
+            # Unknown option: whether the next token is its value or a
+            # target is unprovable, so the invocation cannot be proven
+            # targeted. Fail closed.
+            return True
+        if not _is_provable_target(argument):
+            # An unresolved expansion ($VAR, `...`, a bare glob) expands
+            # in the shell to something the fence cannot see, so it
+            # cannot prove the invocation is targeted.
+            i += 1
+            continue
+        has_target = True
+        if _is_full_suite_target(argument):
+            return True
+        i += 1
+    return not has_target
+
+
+def _shell_command_tokens(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>()")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    tokens = list(lexer)
+    segments: list[list[str]] = [[]]
+    for token in tokens:
+        if token in _SHELL_BOUNDARIES:
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    return segments
+
+
+def _without_shell_redirections(tokens: list[str]) -> list[str]:
+    result: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in _SHELL_REDIRECTIONS:
+            i += 2  # operator and its destination
+        elif (
+            tokens[i].isdigit()
+            and i + 1 < len(tokens)
+            and tokens[i + 1] in _SHELL_REDIRECTIONS
+        ):
+            i += 3  # file descriptor, operator, and destination
+        else:
+            result.append(tokens[i])
+            i += 1
+    return result
+
+
+def _refuses_full_suite_pytest(command: str | list[str], *, shell: bool) -> bool:
+    if isinstance(command, str):
+        try:
+            segments = (
+                _shell_command_tokens(command)
+                if shell
+                else [shlex.split(command)]
+            )
+        except ValueError:
+            # Malformed input containing pytest cannot run as a valid
+            # targeted invocation; fail closed rather than bypassing.
+            return "pytest" in command
+    else:
+        segments = [command]
+
+    return any(
+        arguments is not None and _pytest_runs_full_suite(arguments)
+        for segment in segments
+        if (
+            arguments := _pytest_arguments(
+                _without_shell_redirections(segment) if shell else segment
+            )
+        ) is not None
+    )
 
 
 def _wipe(root: Path) -> None:
@@ -385,6 +664,7 @@ def create_sandbox_app(
             state["session"] = _Session(
                 session_id=body.session_id,
                 admission_id=body.admission_id,
+                session_role=body.session_role,
                 token_hash=body.token_hash,
                 worker=SandboxWorker(workspace),
             )
@@ -474,11 +754,24 @@ def create_sandbox_app(
             if len(session.shells) >= MAX_SHELL_JOBS:
                 raise HTTPException(429, "too many outstanding shell jobs")
             job = _ShellJob()
-            def run() -> None:
-                job.response = session.worker.handle(rpc_request)
-            job.thread = threading.Thread(target=run, daemon=True)
+            if session.session_role == "builder" and _refuses_full_suite_pytest(
+                rpc_request.command, shell=rpc_request.shell
+            ):
+                job.response = RpcResponse(
+                    id=rpc_request.id,
+                    result=RunResult(
+                        exit_code=1,
+                        stdout="",
+                        stderr=_FULL_SUITE_PYTEST_REFUSAL,
+                        duration_ms=0,
+                    ),
+                )
+            else:
+                def run() -> None:
+                    job.response = session.worker.handle(rpc_request)
+                job.thread = threading.Thread(target=run, daemon=True)
+                job.thread.start()
             session.shells[rpc_request.id] = job
-            job.thread.start()
         return {"shell_id": rpc_request.id}
 
     @app.get("/sessions/{session_id}/shell/{shell_id}")
@@ -627,6 +920,7 @@ class HttpSandboxTransport:
 async def create_http_session(
     *, base_url: str, admission_id: str, checkout_archive: bytes,
     private_key_pem: str, client: Any = None, deadline: float | None = None,
+    session_role: Literal["builder", "gate"] = "builder",
 ) -> HttpSandboxTransport:
     import httpx
     # Session identity is minted once for this admission
@@ -664,6 +958,7 @@ async def create_http_session(
     for attempt in range(2):
         create = sign_session(private_key_pem, SessionCreate(
             admission_id=admission_id, session_id=session_id,
+            session_role=session_role,
             checkout_archive_b64=base64.b64encode(checkout_archive).decode(),
             checkout_sha256=hashlib.sha256(checkout_archive).hexdigest(),
             token_hash=hashlib.sha256(token.encode()).hexdigest(),

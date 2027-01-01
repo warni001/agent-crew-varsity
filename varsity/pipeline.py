@@ -35,7 +35,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded
 
@@ -771,7 +771,9 @@ WorkspaceFactory = Callable[[Admission], Awaitable[GitWorkspace]]
 # (checkout, admission, monotonic admission deadline): session
 # creation and every sandbox call derive timeouts from the one
 # deadline (issue #220), never a fresh per-stage clock.
-SandboxFactory = Callable[[Path, Admission, float], Awaitable[SandboxSession]]
+SandboxFactory = Callable[
+    [Path, Admission, float, Literal["builder", "gate"]], Awaitable[SandboxSession]
+]
 
 
 def make_local_workspace_factory(
@@ -806,7 +808,10 @@ def make_remote_sandbox_factory(
     PipelineConfig.from_env derives it from BASE_NAME (#247).
     """
     async def factory(
-        checkout: Path, admission: Admission, deadline: float
+        checkout: Path,
+        admission: Admission,
+        deadline: float,
+        session_role: Literal["builder", "gate"] = "builder",
     ) -> SandboxSession:
         from varsity.sandbox_http import (
             create_http_session,
@@ -824,6 +829,7 @@ def make_remote_sandbox_factory(
             checkout_archive=archive,
             private_key_pem=session_signing_key,
             deadline=deadline,
+            session_role=session_role,
         )
         backend = RemoteSandboxBackend(
             http_transport,
@@ -1280,7 +1286,7 @@ class Pipeline:
         await self.gate.check_admission()
         assert state.issue is not None and state.plan is not None
         session = await self.sandbox_factory(
-            workspace.root, state.admission, state.deadline
+            workspace.root, state.admission, state.deadline, "builder"
         )
         try:
             prompt = (
@@ -1578,7 +1584,7 @@ class Pipeline:
                 tree_fingerprint, materialized
             )
             session = await self.sandbox_factory(
-                materialized, state.admission, state.deadline
+                materialized, state.admission, state.deadline, "gate"
             )
             try:
                 result = await session.run_tests(

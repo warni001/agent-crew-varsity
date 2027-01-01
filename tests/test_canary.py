@@ -120,7 +120,10 @@ async def test_canary_proves_and_cleans_up(monkeypatch: Any) -> None:
     async def ws_factory(admission: Any) -> Any:
         return workspace
 
-    async def sb_factory(checkout: Path, admission: Any, deadline: float) -> Any:
+    async def sb_factory(
+        checkout: Path, admission: Any, deadline: float, session_role: str
+    ) -> Any:
+        assert session_role == "builder"
         return session
 
     code = await run_canary(
@@ -149,7 +152,10 @@ async def test_canary_failure_still_cleans_up() -> None:
     async def ws_factory(admission: Any) -> Any:
         return workspace
 
-    async def sb_factory(checkout: Path, admission: Any, deadline: float) -> Any:
+    async def sb_factory(
+        checkout: Path, admission: Any, deadline: float, session_role: str
+    ) -> Any:
+        assert session_role == "builder"
         raise RuntimeError("sandbox launch failed sig=secret")
 
     code = await run_canary(
@@ -178,7 +184,11 @@ async def test_canary_cleanup_reconciles_lost_create_response(monkeypatch: Any) 
     github.create_pull_request = create  # type: ignore[method-assign]
     github.list_pull_requests_by_head = list_by_head  # type: ignore[assignment]
     async def ws_factory(admission: Any) -> Any: return workspace
-    async def sb_factory(checkout: Path, admission: Any, deadline: float) -> Any: return session
+    async def sb_factory(
+        checkout: Path, admission: Any, deadline: float, session_role: str
+    ) -> Any:
+        assert session_role == "builder"
+        return session
     code = await run_canary(repo="o/r", github=github, workspace_factory=ws_factory,
                             sandbox_factory=sb_factory, canary_id="test123")
     assert code == 1

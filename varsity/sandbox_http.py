@@ -389,15 +389,32 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
                     split_string = env_token[2:]
                     split_args = 1
                 if split_string is not None:
+                    rest = tokens[env_index + split_args :]
                     try:
                         split_tokens = shlex.split(split_string)
                     except ValueError:
-                        # A malformed split string containing pytest cannot
-                        # be proven safe; fail closed just like malformed shell.
-                        return ["pytest"] if "pytest" in split_string else None
-                    return _pytest_arguments(
-                        split_tokens + tokens[env_index + split_args :]
-                    )
+                        split_tokens = None
+                    if (
+                        split_tokens is None
+                        or "\\" in split_string
+                        or "#" in split_string
+                        or (split_tokens and split_tokens[0].startswith("-"))
+                    ):
+                        # env -S applies its own grammar -- backslash
+                        # escapes (\_, \c), # comments -- that shlex
+                        # does not model, and a split string leading
+                        # with an env option is consumed by env before
+                        # the command. What env would execute cannot
+                        # be proven from shlex's reading, so judge the
+                        # provable worst cases instead: the trailing
+                        # argv standing alone (what runs if env
+                        # discards the string), and a bare pytest if
+                        # pytest appears in the string at all.
+                        trailing = _pytest_arguments(rest)
+                        if trailing is not None:
+                            return trailing
+                        return [] if "pytest" in split_string else None
+                    return _pytest_arguments(split_tokens + rest)
                 if _is_env_assignment(env_token) or env_token in {
                     "-i", "--ignore-environment", "-0", "--null",
                     "--default-signal",

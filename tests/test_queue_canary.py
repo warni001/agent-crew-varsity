@@ -354,7 +354,10 @@ def _pipeline(
     async def workspace_factory(admission: Admission) -> FakeWorkspace:
         return workspace
 
-    async def sandbox_factory(root: Path, admission: Admission, deadline: float) -> FakeSession:
+    async def sandbox_factory(
+        root: Path, admission: Admission, deadline: float, session_role: str
+    ) -> FakeSession:
+        assert session_role in {"builder", "gate"}
         events.append("sandbox")
         return FakeSession(root, events, transport)
 

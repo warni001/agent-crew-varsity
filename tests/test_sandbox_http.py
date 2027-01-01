@@ -4,6 +4,7 @@ import base64
 import hashlib
 import time
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -19,7 +20,14 @@ from varsity.sandbox_http import (
     sandbox_app_name_from_url,
     sign_session,
 )
-from varsity.sandbox_rpc import PingRequest, RpcRequest, RpcResponse, RunRequest, WriteBytesRequest
+from varsity.sandbox_rpc import (
+    PingRequest,
+    RpcRequest,
+    RpcResponse,
+    RunRequest,
+    RunResult,
+    WriteBytesRequest,
+)
 from varsity.sandbox_worker import make_checkout_archive
 
 
@@ -45,14 +53,158 @@ def _setup(tmp_path: Path) -> tuple[TestClient, str, Path, bytes]:
     return TestClient(app), private, root, archive
 
 
-def _create(private: str, archive: bytes, session: str = "s1", token: str = "tok") -> dict[str, object]:
+def _create(
+    private: str,
+    archive: bytes,
+    session: str = "s1",
+    token: str = "tok",
+    session_role: str = "builder",
+) -> dict[str, object]:
     body = sign_session(private, SessionCreate(
-        admission_id="adm1", session_id=session,
+        admission_id="adm1", session_id=session, session_role=session_role,
         checkout_archive_b64=base64.b64encode(archive).decode(),
         checkout_sha256=hashlib.sha256(archive).hexdigest(),
         token_hash=hashlib.sha256(token.encode()).hexdigest(),
         expires_at=time.time() + 300, signature_b64=""))
     return body.model_dump()
+
+
+def _run_shell(
+    client: TestClient,
+    command: str | list[str],
+    *,
+    shell: bool,
+    shell_id: str,
+) -> dict[str, object]:
+    headers = {"Authorization": "Bearer tok"}
+    started = client.post(
+        "/sessions/s1/shell",
+        content=RunRequest(
+            id=shell_id, command=command, shell=shell
+        ).model_dump_json(),
+        headers=headers,
+    )
+    assert started.status_code == 202
+    for _ in range(50):
+        poll = client.get(f"/sessions/s1/shell/{shell_id}", headers=headers)
+        if poll.json()["status"] == "done":
+            return cast(dict[str, object], poll.json()["response"]["result"])
+        time.sleep(0.01)
+    raise AssertionError("shell command did not finish")
+
+
+@pytest.mark.parametrize(
+    ("command", "shell"),
+    [
+        (["pytest"], False),
+        (["python", "-m", "pytest"], False),
+        (["uv", "run", "pytest"], False),
+        (["pytest", "tests/"], False),
+        (["pytest", "-q", "-k", "ledger"], False),
+        ("pytest", True),
+        (["pytest"], True),
+        ("pytest", False),
+        ("pytest > /dev/null", True),
+        ("pytest 2>/dev/null", True),
+        ("pytest # comment", True),
+        ("pytest\npytest tests/test_ledger.py", True),
+    ],
+)
+def test_builder_refuses_full_suite_pytest_before_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str | list[str],
+    shell: bool,
+) -> None:
+    from varsity.sandbox_worker import SandboxWorker
+
+    calls: list[RunRequest] = []
+
+    def unexpected(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        assert isinstance(request, RunRequest)
+        calls.append(request)
+        raise AssertionError("refused command was executed")
+
+    monkeypatch.setattr(SandboxWorker, "handle", unexpected)
+    client, private, _, archive = _setup(tmp_path)
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
+
+    result = _run_shell(client, command, shell=shell, shell_id="refused")
+
+    assert result["exit_code"] == 1
+    assert result["stderr"] == (
+        "Full-suite pytest is owned by the test gate; "
+        "builder sessions may run targeted tests only."
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("command", "shell"),
+    [
+        (["pytest", "tests/test_ledger.py"], False),
+        (["pytest", "tests/unit"], False),
+        (["pytest", "tests/test_ledger.py::test_record_spend"], False),
+        ("pytest tests/test_ledger.py::test_record_spend", True),
+    ],
+)
+def test_builder_forwards_targeted_pytest_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str | list[str],
+    shell: bool,
+) -> None:
+    from varsity.sandbox_worker import SandboxWorker
+
+    calls: list[RunRequest] = []
+
+    def executed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        assert isinstance(request, RunRequest)
+        calls.append(request)
+        return RpcResponse(
+            id=request.id,
+            result=RunResult(exit_code=0, stdout="ran", stderr="", duration_ms=0),
+        )
+
+    monkeypatch.setattr(SandboxWorker, "handle", executed)
+    client, private, _, archive = _setup(tmp_path)
+    assert client.post("/sessions", json=_create(private, archive)).status_code == 201
+
+    result = _run_shell(client, command, shell=shell, shell_id="targeted")
+
+    assert result["exit_code"] == 0
+    assert len(calls) == 1
+    assert calls[0].command == command
+    assert calls[0].shell is shell
+
+
+def test_gate_session_executes_bare_pytest_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from varsity.sandbox_worker import SandboxWorker
+
+    calls: list[RunRequest] = []
+
+    def executed(self: SandboxWorker, request: RpcRequest) -> RpcResponse:
+        assert isinstance(request, RunRequest)
+        calls.append(request)
+        return RpcResponse(
+            id=request.id,
+            result=RunResult(exit_code=0, stdout="gate ran", stderr="", duration_ms=0),
+        )
+
+    monkeypatch.setattr(SandboxWorker, "handle", executed)
+    client, private, _, archive = _setup(tmp_path)
+    assert client.post(
+        "/sessions",
+        json=_create(private, archive, session_role="gate"),
+    ).status_code == 201
+
+    result = _run_shell(client, ["pytest"], shell=False, shell_id="gate")
+
+    assert result["stdout"] == "gate ran"
+    assert len(calls) == 1
+    assert calls[0].command == ["pytest"]
 
 
 def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
@@ -88,6 +240,13 @@ def test_session_rpc_shell_and_wipe(tmp_path: Path) -> None:
 def test_forged_session_refused(tmp_path: Path) -> None:
     client, private, _, archive = _setup(tmp_path)
     body = _create(private, archive); body["admission_id"] = "evil"
+    assert client.post("/sessions", json=body).status_code == 401
+
+
+def test_session_role_is_covered_by_signature(tmp_path: Path) -> None:
+    client, private, _, archive = _setup(tmp_path)
+    body = _create(private, archive)
+    body["session_role"] = "gate"
     assert client.post("/sessions", json=body).status_code == 401
 
 

@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import threading
 import time
@@ -25,7 +26,7 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
@@ -56,6 +57,7 @@ from varsity.sandbox_rpc import (
     RpcRequest,
     RpcResponse,
     RunRequest,
+    RunResult,
     decode_request,
     encode_request,
 )
@@ -78,6 +80,23 @@ SIGNATURE_EXPIRY_SECONDS = 300
 KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 SHELL_POLL_INTERVAL_SECONDS = 2.0
+_FULL_SUITE_PYTEST_REFUSAL = (
+    "Full-suite pytest is owned by the test gate; "
+    "builder sessions may run targeted tests only."
+)
+_PYTEST_OPTIONS_WITH_VALUES = {
+    "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
+    "-k", "-m", "--deselect", "--ignore", "--ignore-glob",
+    "--override-ini", "-o", "--import-mode", "--capture", "--tb",
+    "--color", "--code-highlight", "--maxfail", "--junitxml",
+    "--junit-prefix", "--durations", "--durations-min", "--log-level",
+    "--log-format", "--log-date-format", "--log-file",
+    "--log-file-level", "--log-file-format", "--log-file-date-format",
+    "-p", "-n", "--numprocesses", "--dist", "--tx", "--px",
+    "--maxschedchunk",
+}
+_SHELL_OPERATORS = {";", "&&", "||", "|", "&", "\n"}
+_SHELL_REDIRECTIONS = {"<", ">", "<<", ">>", "<&", ">&", "&>", "&>>", ">|"}
 
 
 def sandbox_app_name_from_url(base_url: str) -> str:
@@ -126,6 +145,7 @@ class _Model(BaseModel):
 class SessionCreate(_Model):
     admission_id: str
     session_id: str
+    session_role: Literal["builder", "gate"] = "builder"
     # Checkout archive inline (issue #206): base64 tar.gz, with its
     # sha256 covered by the signature so the archive cannot be
     # swapped under a valid signature.
@@ -139,6 +159,7 @@ class SessionCreate(_Model):
         payload = {
             "admission_id": self.admission_id,
             "session_id": self.session_id,
+            "session_role": self.session_role,
             "checkout_sha256": self.checkout_sha256,
             "token_hash": self.token_hash,
             "expires_at": self.expires_at,
@@ -171,12 +192,145 @@ class _ShellJob:
 class _Session:
     session_id: str
     admission_id: str
+    session_role: Literal["builder", "gate"]
     token_hash: str
     worker: SandboxWorker
     created: float = field(default_factory=time.monotonic)
     shells: dict[str, _ShellJob] = field(default_factory=dict)
     closing: bool = False
     releasing: bool = False
+
+
+# shortcut: recognizes direct pytest/python -m pytest/uv run pytest
+# launchers; extend the parser if other wrapper commands become supported.
+def _pytest_arguments(tokens: list[str]) -> list[str] | None:
+    """Return pytest arguments for the supported direct launch forms."""
+    i = 0
+    while i < len(tokens):
+        name, separator, _value = tokens[i].partition("=")
+        if (
+            not separator
+            or not name.replace("_", "a").isalnum()
+            or name[0].isdigit()
+        ):
+            break
+        i += 1  # shell environment assignment
+    if i == len(tokens):
+        return None
+    executable = Path(tokens[i]).name
+    if executable == "pytest":
+        return tokens[i + 1 :]
+    python_version = executable.removeprefix("python")
+    is_python = executable == "python" or (
+        python_version and python_version.replace(".", "").isdigit()
+    )
+    if is_python and tokens[i + 1 : i + 3] == ["-m", "pytest"]:
+        return tokens[i + 3 :]
+    if executable == "uv" and tokens[i + 1 : i + 2] == ["run"]:
+        pytest_index = i + 2
+        if tokens[pytest_index : pytest_index + 1] == ["--"]:
+            pytest_index += 1
+        if tokens[pytest_index : pytest_index + 1] == ["pytest"]:
+            return tokens[pytest_index + 1 :]
+    return None
+
+
+def _is_full_suite_target(target: str) -> bool:
+    # A node id is a targeted selection even when it starts at tests/.
+    if "::" in target:
+        return False
+    normalized = os.path.normpath(target)
+    return normalized in {".", "tests", "/workspace", "/workspace/tests"}
+
+
+def _pytest_runs_full_suite(arguments: list[str]) -> bool:
+    has_target = False
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        if argument == "--":
+            positional = arguments[i + 1 :]
+            return not positional or any(
+                _is_full_suite_target(item) for item in positional
+            )
+        if argument.startswith("-"):
+            option, separator, _value = argument.partition("=")
+            if separator:
+                i += 1
+                continue
+            if option in _PYTEST_OPTIONS_WITH_VALUES:
+                i += 2 if i + 1 < len(arguments) else 1
+                continue
+            # pytest accepts compact forms such as -kEXPR and -mMARK.
+            if argument.startswith(("-k", "-m")) and len(argument) > 2:
+                i += 1
+                continue
+            i += 1
+            continue
+        has_target = True
+        if _is_full_suite_target(argument):
+            return True
+        i += 1
+    return not has_target
+
+
+def _shell_command_tokens(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    tokens = list(lexer)
+    segments: list[list[str]] = [[]]
+    for token in tokens:
+        if token in _SHELL_OPERATORS:
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    return segments
+
+
+def _without_shell_redirections(tokens: list[str]) -> list[str]:
+    result: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in _SHELL_REDIRECTIONS:
+            i += 2  # operator and its destination
+        elif (
+            tokens[i].isdigit()
+            and i + 1 < len(tokens)
+            and tokens[i + 1] in _SHELL_REDIRECTIONS
+        ):
+            i += 3  # file descriptor, operator, and destination
+        else:
+            result.append(tokens[i])
+            i += 1
+    return result
+
+
+def _refuses_full_suite_pytest(command: str | list[str], *, shell: bool) -> bool:
+    if isinstance(command, str):
+        try:
+            segments = (
+                _shell_command_tokens(command)
+                if shell
+                else [shlex.split(command)]
+            )
+        except ValueError:
+            # Malformed input containing pytest cannot run as a valid
+            # targeted invocation; fail closed rather than bypassing.
+            return "pytest" in command
+    else:
+        segments = [command]
+
+    return any(
+        arguments is not None and _pytest_runs_full_suite(arguments)
+        for segment in segments
+        if (
+            arguments := _pytest_arguments(
+                _without_shell_redirections(segment) if shell else segment
+            )
+        ) is not None
+    )
 
 
 def _wipe(root: Path) -> None:
@@ -385,6 +539,7 @@ def create_sandbox_app(
             state["session"] = _Session(
                 session_id=body.session_id,
                 admission_id=body.admission_id,
+                session_role=body.session_role,
                 token_hash=body.token_hash,
                 worker=SandboxWorker(workspace),
             )
@@ -474,11 +629,24 @@ def create_sandbox_app(
             if len(session.shells) >= MAX_SHELL_JOBS:
                 raise HTTPException(429, "too many outstanding shell jobs")
             job = _ShellJob()
-            def run() -> None:
-                job.response = session.worker.handle(rpc_request)
-            job.thread = threading.Thread(target=run, daemon=True)
+            if session.session_role == "builder" and _refuses_full_suite_pytest(
+                rpc_request.command, shell=rpc_request.shell
+            ):
+                job.response = RpcResponse(
+                    id=rpc_request.id,
+                    result=RunResult(
+                        exit_code=1,
+                        stdout="",
+                        stderr=_FULL_SUITE_PYTEST_REFUSAL,
+                        duration_ms=0,
+                    ),
+                )
+            else:
+                def run() -> None:
+                    job.response = session.worker.handle(rpc_request)
+                job.thread = threading.Thread(target=run, daemon=True)
+                job.thread.start()
             session.shells[rpc_request.id] = job
-            job.thread.start()
         return {"shell_id": rpc_request.id}
 
     @app.get("/sessions/{session_id}/shell/{shell_id}")
@@ -627,6 +795,7 @@ class HttpSandboxTransport:
 async def create_http_session(
     *, base_url: str, admission_id: str, checkout_archive: bytes,
     private_key_pem: str, client: Any = None, deadline: float | None = None,
+    session_role: Literal["builder", "gate"] = "builder",
 ) -> HttpSandboxTransport:
     import httpx
     # Session identity is minted once for this admission
@@ -664,6 +833,7 @@ async def create_http_session(
     for attempt in range(2):
         create = sign_session(private_key_pem, SessionCreate(
             admission_id=admission_id, session_id=session_id,
+            session_role=session_role,
             checkout_archive_b64=base64.b64encode(checkout_archive).decode(),
             checkout_sha256=hashlib.sha256(checkout_archive).hexdigest(),
             token_hash=hashlib.sha256(token.encode()).hexdigest(),

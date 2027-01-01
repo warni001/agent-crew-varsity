@@ -503,8 +503,14 @@ def make_pipeline(
     async def workspace_factory(admission: Admission) -> FakeWorkspace:
         return workspace
 
-    async def sandbox_factory(root: Path, admission: Admission, deadline: float) -> FakeSandbox:
+    async def sandbox_factory(
+        root: Path,
+        admission: Admission,
+        deadline: float,
+        session_role: str = "builder",
+    ) -> FakeSandbox:
         events.append("sandbox")
+        events.append(f"sandbox-role:{session_role}")
         sandbox = FakeSandbox(events, results, root)
         sandbox.export_error = export_error
         return sandbox
@@ -566,6 +572,10 @@ async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     # review, mark-ready only after the verdict. Issue #302: the
     # arm follows mark-ready immediately; approval and CI are
     # GitHub's to converge afterwards, never polled before it.
+    assert [event for event in events if event.startswith("sandbox-role:")] == [
+        "sandbox-role:builder",
+        "sandbox-role:gate",
+    ]
     assert events.index("sync") < events.index("test")
     assert events.index("test") < events.index("push")
     assert events.index("push") < events.index("create-pr-draft")

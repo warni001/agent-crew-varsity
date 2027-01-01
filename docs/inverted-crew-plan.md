@@ -132,3 +132,30 @@ runtime control. Recorded here so the choice is on paper: if
 the stall tax ever exceeds the refactor tax, this is the spike
 to run. (Per owner's doctrine: the platform is always alive and
 waiting for free; never poll what can push.)
+
+## Status update (Jan 1, 2027, owner decision)
+
+Reviewed the same day by gpt-6.3-astra against the documented
+current state (full review: research notes, varsity-inverted-builder/
+astra-review.md; grade C+). The owner adopted Astra's alternative
+as the starting point instead of this plan:
+
+**Journaled Pipeline with a GitHub Effects Boundary** — keep the
+current topology (queue transport, credential-free sandbox, gated
+direct inference in the task runtime); extract GitHub effects as a
+typed in-process interface first (no new app, no credential
+migration); make ship and settlement recoverable with durable
+intent records and a fact-driven ship reconciliation; the broker
+becomes a separate service only after the interface and recovery
+semantics are proven. Astra's sequence: slice 0 baseline and
+known-waste removal (redundant harness shell, phase timings,
+stall classification), slice 1 reviewer experiment, slice 2
+effects extraction, slice 3 ship/settlement recovery, slice 4
+selective checkpoints.
+
+This plan is retained as the considered alternative: its broker
+end-state remains the direction the effects boundary can grow
+into, and its two named weaknesses (direct inference demotes the
+dollar gate from authorization to accounting; the loop box makes
+the sandbox less isolated than today's credential-free guarantee)
+stand as constraints on any future version of it.

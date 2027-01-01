@@ -351,6 +351,8 @@ def _skip_env_options(tokens: list[str], i: int) -> int:
             i += 1
         elif token in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
             i += 2
+        elif token.startswith(("-u", "-C")) and token not in {"-u", "-C"}:
+            i += 1  # attached argument to env's unset or chdir option
         elif token.startswith("--") and "=" in token:
             i += 1
         else:
@@ -371,6 +373,61 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
             continue
         name = Path(token).name
         if name == "env":
+            env_index = i + 1
+            while env_index < len(tokens):
+                env_token = tokens[env_index]
+                split_string: str | None = None
+                split_args = 0
+                if env_token in {"-S", "--split-string"}:
+                    if env_index + 1 < len(tokens):
+                        split_string = tokens[env_index + 1]
+                        split_args = 2
+                elif env_token.startswith("--split-string="):
+                    split_string = env_token.partition("=")[2]
+                    split_args = 1
+                elif env_token.startswith("-S") and env_token != "-S":
+                    split_string = env_token[2:]
+                    split_args = 1
+                if split_string is not None:
+                    rest = tokens[env_index + split_args :]
+                    try:
+                        split_tokens = shlex.split(split_string)
+                    except ValueError:
+                        split_tokens = None
+                    if (
+                        split_tokens is None
+                        or "\\" in split_string
+                        or "#" in split_string
+                        or (split_tokens and split_tokens[0].startswith("-"))
+                    ):
+                        # env -S applies its own grammar -- backslash
+                        # escapes (\_, \c), # comments -- that shlex
+                        # does not model, and a split string leading
+                        # with an env option is consumed by env before
+                        # the command. What env would execute cannot
+                        # be proven from shlex's reading, so judge the
+                        # provable worst cases instead: the trailing
+                        # argv standing alone (what runs if env
+                        # discards the string), and a bare pytest if
+                        # pytest appears in the string at all.
+                        trailing = _pytest_arguments(rest)
+                        if trailing is not None:
+                            return trailing
+                        return [] if "pytest" in split_string else None
+                    return _pytest_arguments(split_tokens + rest)
+                if _is_env_assignment(env_token) or env_token in {
+                    "-i", "--ignore-environment", "-0", "--null",
+                    "--default-signal",
+                }:
+                    env_index += 1
+                elif env_token in {"-u", "--unset", "-C", "--chdir"}:
+                    env_index += 2
+                elif env_token.startswith(("-u", "-C")) and env_token not in {"-u", "-C"}:
+                    env_index += 1
+                elif env_token.startswith("--") and "=" in env_token:
+                    env_index += 1
+                else:
+                    break
             i = _skip_env_options(tokens, i + 1)
             continue
         if name == "nice":
@@ -410,8 +467,12 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
 
 def _is_provable_target(argument: str) -> bool:
     """A positional only proves a targeted run if the shell passes it to
-    pytest unchanged: no variable/command expansion and no bare glob."""
-    return "$" not in argument and "`" not in argument and argument not in {"*", "**"}
+    pytest unchanged: no variable/command expansion or glob expansion."""
+    return (
+        "$" not in argument
+        and "`" not in argument
+        and not any(character in argument for character in "*?[]")
+    )
 
 
 def _is_full_suite_target(target: str) -> bool:
@@ -419,13 +480,7 @@ def _is_full_suite_target(target: str) -> bool:
     if "::" in target:
         return False
     normalized = os.path.normpath(target)
-    if normalized in {".", "tests", "/workspace", "/workspace/tests"}:
-        return True
-    # Root-level globs cover the entire tests tree, whether the shell
-    # has expanded them or pytest receives the pattern literally.
-    return normalized in {
-        "tests/*", "tests/**", "/workspace/tests/*", "/workspace/tests/**"
-    }
+    return normalized in {".", "tests", "/workspace", "/workspace/tests"}
 
 
 def _pytest_runs_full_suite(arguments: list[str]) -> bool:
@@ -434,11 +489,9 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
     while i < len(arguments):
         argument = arguments[i]
         if argument == "--":
-            positional = [
-                item
-                for item in arguments[i + 1 :]
-                if _is_provable_target(item)
-            ]
+            positional = arguments[i + 1 :]
+            if any(not _is_provable_target(item) for item in positional):
+                return True
             if any(_is_full_suite_target(item) for item in positional):
                 return True
             return not (has_target or positional)
@@ -467,11 +520,9 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
             # targeted. Fail closed.
             return True
         if not _is_provable_target(argument):
-            # An unresolved expansion ($VAR, `...`, a bare glob) expands
-            # in the shell to something the fence cannot see, so it
-            # cannot prove the invocation is targeted.
-            i += 1
-            continue
+            # Any unresolved expansion may add a full-suite target, so a
+            # proven positional elsewhere cannot make the invocation safe.
+            return True
         has_target = True
         if _is_full_suite_target(argument):
             return True

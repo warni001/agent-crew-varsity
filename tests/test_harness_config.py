@@ -184,6 +184,7 @@ _HARNESS_ENV_DEFAULTS = {
     "VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS": "3",
     "VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS": "0.1",
     "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": "0.1",
+    "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS": "65",
 }
 
 
@@ -220,9 +221,13 @@ def test_harness_defaults_match_pre_config_literals() -> None:
         agent, "_CoderGuidance"
     ).guidance
     retry = _capability(agent, "_LoggingConnectionRetry")
+    # max_delay reaches the rate-limit floor (issue #304): the
+    # base refuses a retry-after longer than max_delay, so the
+    # ceiling must cover window-scale waits.
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
-        3, 0.1, 0.1,
+        3, 0.1, 65.0,
     )
+    assert retry._rate_limit_delay_seconds == 65.0
     assert agent._max_tool_retries == 1
     assert agent._max_output_retries == 1
 
@@ -248,6 +253,7 @@ def test_harness_overrides_reach_capabilities() -> None:
         "VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS": "5",
         "VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS": "0.25",
         "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": "2",
+        "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS": "1.5",
     }
     config = AgentConfig.from_env(env)
     agent = build_builder_agent(TestModel(), harness=config.harness)
@@ -269,6 +275,7 @@ def test_harness_overrides_reach_capabilities() -> None:
     assert (retry.max_attempts, retry.initial_delay, retry.max_delay) == (
         5, 0.25, 2.0,
     )
+    assert retry._rate_limit_delay_seconds == 1.5
     assert agent._max_tool_retries == 2
     assert agent._max_output_retries == 3
     # Role retries / connection retry reach every pipeline role.
@@ -306,6 +313,7 @@ def test_harness_invalid_values_fail_loud() -> None:
         {"VARSITY_BUILDER_WARN_ON_CACHE_BUSTS": "maybe"},
         {"VARSITY_ROLE_TOOL_RETRIES": "-1"},
         {"VARSITY_CONNECTION_RETRY_MAX_ATTEMPTS": "0"},
+        {"VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS": "-1"},
         {"VARSITY_CONNECTION_RETRY_INITIAL_DELAY_SECONDS": "2",
          "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": "1"},
     ]

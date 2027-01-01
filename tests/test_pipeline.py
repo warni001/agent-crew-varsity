@@ -2007,7 +2007,6 @@ async def test_connection_errors_retry_for_each_role(
 @pytest.mark.parametrize(
     "rate_limit_error",
     [
-        ModelRateLimitError("gpt-6.2-sol", "rate limited"),
         ModelHTTPError(429, "gpt-6.2-sol"),
         ModelHTTPError(
             400, "gpt-6.2-sol", provider_error_code="rate_limit_exceeded"
@@ -2319,6 +2318,144 @@ async def test_single_attempt_success_logs_one_record(
     records = _attempt_records(caplog)
     assert len(records) == 1
     assert "attempt=1/3" in records[0] and "outcome=success" in records[0]
+
+
+# --- Issue #304: rate-limit errors retry after the window -----------------
+
+
+def _rate_limit_wait_records(
+    caplog: pytest.LogCaptureFixture,
+) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "rate-limit wait" in record.getMessage()
+    ]
+
+
+async def test_rate_limit_error_retries_after_floor_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # One 429 with no retry-after, then success: the request waits
+    # the configured floor (65s default; the sleep is stubbed and
+    # records the delay) and the stage completes in place.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelRateLimitError("gpt-6.2-sol", "rate limited")],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    with caplog.at_level(logging.INFO, logger="varsity.agents"):
+        result = await agents.planner.run(
+            "retry",
+            deps=AdmissionDeps(
+                admission_id="rate-limit-adm", role=Role.PLANNER
+            ),
+        )
+    assert result.output.approach == "smallest change"
+    assert calls == [1, 2]
+    assert delays == [65.0]
+    waits = _rate_limit_wait_records(caplog)
+    assert len(waits) == 1
+    assert "role=planner" in waits[0] and "delay=65.0" in waits[0]
+    events = await gate.ledger.events()
+    assert len(events) == 1
+    assert events[0].failed_attempt is False
+
+
+async def test_rate_limit_retry_after_is_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A provider-named wait is waited exactly, not floored up.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    models = _retry_test_models(
+        [ModelRateLimitError("gpt-6.2-sol", "rate limited", retry_after=30.0)],
+        PLAN,
+        calls,
+    )
+    gate = SpendGate(
+        InMemorySpendStore(),
+        price_table(),
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+    result = await agents.planner.run(
+        "retry",
+        deps=AdmissionDeps(admission_id="rate-limit-adm", role=Role.PLANNER),
+    )
+    assert result.output.approach == "smallest change"
+    assert calls == [1, 2]
+    assert delays == [30.0]
+
+
+async def test_rate_limit_exhaustion_clears_audit_and_admits_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The #285 contract at the new boundary: a rate limit that
+    # exhausts the retry budget propagates, the unresolved flag
+    # clears with an audit row (429s do not bill), ledger empty.
+    delays = _stub_model_retry_sleep(monkeypatch)
+    calls: list[int] = []
+    spend_store = InMemorySpendStore()
+    unresolved = InMemoryUnresolvedRequestStore()
+    gate = SpendGate(
+        spend_store,
+        price_table(),
+        unresolved=unresolved,
+        total_stop_usd=None,
+        deadline=None,
+        task_cap_usd=Decimal("3"),
+    )
+    error = ModelRateLimitError("gpt-6.2-sol", "rate limited")
+    models = _retry_test_models([error] * 3, PLAN, calls)
+    agents = build_role_agents(
+        gate,
+        AgentConfig(foundry_endpoint="https://example.invalid"),
+        models=models,
+    )
+
+    with pytest.raises(ModelRateLimitError) as raised:
+        await agents.planner.run(
+            "rate limited",
+            deps=AdmissionDeps(
+                admission_id="rate-limit-adm", role=Role.PLANNER
+            ),
+        )
+
+    assert raised.value is error
+    assert calls == [1, 2, 3]
+    assert delays == [65.0, 65.0]
+    assert await unresolved.current() is None
+    assert len(unresolved.audit_rows) == 1
+    audit = unresolved.audit_rows[0]
+    assert audit["PartitionKey"] == "spend-unresolved"
+    assert str(audit["RowKey"]).startswith("clear-")
+    assert audit["request_id"]
+    assert audit["admission_id"] == "rate-limit-adm"
+    assert audit["role"] == Role.PLANNER.value
+    assert isinstance(audit["flag_since"], datetime)
+    assert "no usage billed" in audit["note"]
+    assert await gate.ledger.events() == []
 
 
 # --- Issue #284: scope change on resume -----------------------------------

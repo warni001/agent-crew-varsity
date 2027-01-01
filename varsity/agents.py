@@ -39,7 +39,7 @@ from pydantic_ai.models.openai import (
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.exceptions import ModelConnectionError
+from pydantic_ai.exceptions import ModelConnectionError, ModelRateLimitError
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
@@ -130,6 +130,7 @@ class HarnessConfig:
     connection_retry_max_attempts: int = 3
     connection_retry_initial_delay_seconds: float = 0.1
     connection_retry_max_delay_seconds: float = 0.1
+    connection_retry_rate_limit_delay_seconds: float = 65.0
 
     def __post_init__(self) -> None:
         positive = {
@@ -177,6 +178,9 @@ class HarnessConfig:
             ),
             "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS": (
                 self.connection_retry_max_delay_seconds
+            ),
+            "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS": (
+                self.connection_retry_rate_limit_delay_seconds
             ),
         }.items():
             if (
@@ -302,6 +306,10 @@ class HarnessConfig:
                 "VARSITY_CONNECTION_RETRY_MAX_DELAY_SECONDS",
                 defaults.connection_retry_max_delay_seconds,
             ),
+            connection_retry_rate_limit_delay_seconds=number(
+                "VARSITY_CONNECTION_RETRY_RATE_LIMIT_DELAY_SECONDS",
+                defaults.connection_retry_rate_limit_delay_seconds,
+            ),
         )
 
 
@@ -314,7 +322,34 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
     and an exhausted retry looked like a first-attempt failure:
     attempt-level records at the retry boundary (role=, attempt
     n/max, outcome=) make both visible to CrowsGlass/log review.
+
+    Rate limits (issue #304): the base already waits out the
+    provider's retry-after when the predicate admits the error;
+    Varsity's predicate did not, so a 429 failed the stage on the
+    spot. The one deliberate addition here is a floor for the
+    no-retry-after case: the wait is at least the configured
+    rate-limit delay, and the wait is logged with its delay.
     """
+
+    def __init__(
+        self,
+        *,
+        retry_on: tuple[type[Exception], ...],
+        max_attempts: int,
+        initial_delay: float,
+        max_delay: float,
+        connection_max_delay_seconds: float,
+        rate_limit_delay_seconds: float,
+    ) -> None:
+        super().__init__(
+            retry_on=retry_on,
+            max_attempts=max_attempts,
+            initial_delay=initial_delay,
+            max_delay=max_delay,
+        )
+        self._connection_max_delay_seconds = connection_max_delay_seconds
+        self._rate_limit_delay_seconds = rate_limit_delay_seconds
+        self._pending_rate_limit = False
 
     def _log_attempt(
         self, ctx: RunContext[Any], outcome: str, error: str = ""
@@ -339,6 +374,7 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
         request_context: Any,
         response: Any,
     ) -> Any:
+        self._pending_rate_limit = False
         result = await super().after_model_request(
             ctx, request_context=request_context, response=response
         )
@@ -355,6 +391,7 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
         request_context: Any,
         error: Exception,
     ) -> Any:
+        self._pending_rate_limit = isinstance(error, ModelRateLimitError)
         # Log before super(): it raises (RetryModelRequest for a
         # retry, the error itself when attempts are exhausted).
         final = self._attempt >= self.max_attempts
@@ -367,16 +404,55 @@ class _LoggingConnectionRetry(RetryOnModelErrors[Any]):
             ctx, request_context=request_context, error=error
         )
 
+    def _delay(
+        self, ctx: RunContext[Any], retry_after: float | None
+    ) -> float | None:
+        delay = super()._delay(ctx, retry_after)
+        if delay is None:
+            return delay
+        if not self._pending_rate_limit:
+            # Connection errors keep their pre-#304 envelope: the
+            # raised ceiling exists only to admit window-scale
+            # rate-limit waits, not to grow connection backoff.
+            return min(delay, self._connection_max_delay_seconds)
+        if retry_after is None:
+            # The provider named no wait; the configured floor
+            # stands in for the rate-limit window (issue #304).
+            delay = max(delay, self._rate_limit_delay_seconds)
+        role = getattr(ctx.deps, "role", None)
+        admission_id = getattr(ctx.deps, "admission_id", "")
+        _LOG.info(
+            "model request rate-limit wait role=%s admission=%s "
+            "delay=%.1fs",
+            role.value if role is not None else "unknown",
+            admission_id,
+            delay,
+        )
+        return delay
+
 
 def _connection_retry(
     harness: HarnessConfig | None = None,
 ) -> RetryOnModelErrors[Any]:
     config = harness if harness is not None else HarnessConfig()
     return _LoggingConnectionRetry(
-        retry_on=(ModelConnectionError,),
+        retry_on=(ModelConnectionError, ModelRateLimitError),
         max_attempts=config.connection_retry_max_attempts,
         initial_delay=config.connection_retry_initial_delay_seconds,
-        max_delay=config.connection_retry_max_delay_seconds,
+        # The base refuses a retry-after longer than max_delay, so
+        # the ceiling must reach the rate-limit floor or window
+        # waits are refused (issue #304); the subclass clamps
+        # connection-error waits back to the connection ceiling.
+        max_delay=max(
+            config.connection_retry_max_delay_seconds,
+            config.connection_retry_rate_limit_delay_seconds,
+        ),
+        connection_max_delay_seconds=(
+            config.connection_retry_max_delay_seconds
+        ),
+        rate_limit_delay_seconds=(
+            config.connection_retry_rate_limit_delay_seconds
+        ),
     )
 
 

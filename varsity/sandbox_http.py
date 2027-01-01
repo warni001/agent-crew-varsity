@@ -351,6 +351,8 @@ def _skip_env_options(tokens: list[str], i: int) -> int:
             i += 1
         elif token in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
             i += 2
+        elif token.startswith(("-u", "-C")) and token not in {"-u", "-C"}:
+            i += 1  # attached argument to env's unset or chdir option
         elif token.startswith("--") and "=" in token:
             i += 1
         else:
@@ -403,6 +405,8 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
                     env_index += 1
                 elif env_token in {"-u", "--unset", "-C", "--chdir"}:
                     env_index += 2
+                elif env_token.startswith(("-u", "-C")) and env_token not in {"-u", "-C"}:
+                    env_index += 1
                 elif env_token.startswith("--") and "=" in env_token:
                     env_index += 1
                 else:

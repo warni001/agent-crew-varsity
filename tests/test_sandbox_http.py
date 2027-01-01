@@ -129,6 +129,7 @@ def _run_shell(
         ("time pytest", True),
         ("env FOO=1 pytest", True),
         ("env -S 'pytest tests'", True),
+        ("env -uFOO -S 'pytest tests'", True),
         (["pytest", "tests/test_ledger.py", "$OTHER"], False),
         ("nice -n 5 pytest", True),
         (["pytest", "--frobnicate", "tests/test_ledger.py"], False),
@@ -180,6 +181,8 @@ def test_builder_refuses_full_suite_pytest_before_execution(
     [
         (["pytest", "tests/test_ledger.py"], False),
         ("env -S 'pytest tests/test_ledger.py'", True),
+        ("env -uFOO -S 'pytest tests/test_ledger.py'", True),
+        (["env", "-uFOO", "pytest", "tests/test_ledger.py"], False),
         (["pytest", "tests/unit"], False),
         (["pytest", "tests/test_ledger.py::test_record_spend"], False),
         ("pytest tests/test_ledger.py::test_record_spend", True),

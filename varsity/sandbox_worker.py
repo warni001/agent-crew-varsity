@@ -53,6 +53,9 @@ from varsity.sandbox_rpc import (
     MakeDirResult,
     PingResult,
     ReadBytesResult,
+    ReadManyEntry,
+    ReadManyRequest,
+    ReadManyResult,
     RealpathResult,
     RemoveResult,
     RpcError,
@@ -62,6 +65,8 @@ from varsity.sandbox_rpc import (
     RunRequest,
     RunResult,
     StatResult,
+    TreeRequest,
+    TreeResult,
     WriteBytesResult,
     decode_request,
     encode_response,
@@ -128,6 +133,25 @@ def is_protected_path(path: str) -> bool:
 
 def _is_protected(parts: tuple[str, ...]) -> bool:
     return is_protected_path("/".join(parts))
+
+
+class RunControl:
+    """Out-of-band control for one streamed run (issue #311).
+
+    The WebSocket handler signals interrupt/terminate; a watcher
+    thread inside ``_run`` applies it to the process group. The
+    run's result still arrives through the normal completion path.
+    """
+
+    def __init__(self) -> None:
+        self.interrupt_event = threading.Event()
+        self.terminate_event = threading.Event()
+
+    def interrupt(self) -> None:
+        self.interrupt_event.set()
+
+    def terminate(self) -> None:
+        self.terminate_event.set()
 
 
 class SandboxWorker:
@@ -239,21 +263,33 @@ class SandboxWorker:
 
     # -- dispatch -----------------------------------------------------
 
-    def handle(self, request: RpcRequest) -> RpcResponse:
+    def handle(
+        self,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         with self._cond:
             if self._closed:
                 return self._error(request, "permission", "sandbox session closed")
             self._inflight += 1
         try:
-            return self._handle(request)
+            return self._handle(request, on_chunk=on_chunk, control=control)
         finally:
             with self._cond:
                 self._inflight -= 1
                 self._cond.notify_all()
 
-    def _handle(self, request: RpcRequest) -> RpcResponse:
+    def _handle(
+        self,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResponse:
         try:
-            result = self._dispatch(request)
+            result = self._dispatch(request, on_chunk=on_chunk, control=control)
         except _Refused as refused:
             return RpcResponse(
                 id=request.id,
@@ -286,7 +322,13 @@ class SandboxWorker:
     def _error(request: RpcRequest, kind: ErrorKind, message: str) -> RpcResponse:
         return RpcResponse(id=request.id, error=RpcError(kind=kind, message=message))
 
-    def _dispatch(self, request: RpcRequest) -> RpcResult:
+    def _dispatch(
+        self,
+        request: RpcRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RpcResult:
         match request.op:
             case "ping":
                 return PingResult()
@@ -370,7 +412,7 @@ class SandboxWorker:
                     path=self._virtual_parts(resolved.relative_to(self._root).parts)
                 )
             case "run":
-                return self._run(request)
+                return self._run(request, on_chunk=on_chunk, control=control)
             case "export_tree":
                 archive = export_tree_archive(self._root)
                 if len(archive) > MAX_MESSAGE_BYTES * 3 // 4:
@@ -378,8 +420,18 @@ class SandboxWorker:
                 return ExportTreeResult(
                     archive_b64=base64.b64encode(archive).decode()
                 )
+            case "tree":
+                return self._tree(request)
+            case "read_many":
+                return self._read_many(request)
 
-    def _run(self, request: RunRequest) -> RunResult:
+    def _run(
+        self,
+        request: RunRequest,
+        *,
+        on_chunk: Callable[[str, bytes], None] | None = None,
+        control: RunControl | None = None,
+    ) -> RunResult:
         cwd = self._resolve(request.cwd)
         if not cwd.is_dir():
             raise NotADirectoryError(request.cwd)
@@ -421,9 +473,39 @@ class SandboxWorker:
                     duration_ms=int((time.monotonic() - started) * 1000),
                 )
             self._active.add(proc)
+        finished = threading.Event()
+        watcher: threading.Thread | None = None
+        if control is not None:
+
+            def watch() -> None:
+                # Applies controls until the run completes: an
+                # interrupt is consumed once (the process may catch
+                # SIGINT and keep running, and a later terminate must
+                # still land), a terminate is never overwritten, and
+                # the thread exits with the run instead of waiting
+                # forever on a signal that may never come.
+                while not finished.is_set():
+                    if control.terminate_event.is_set():
+                        _terminate_tree(proc)
+                        return
+                    if control.interrupt_event.is_set():
+                        control.interrupt_event.clear()
+                        try:
+                            os.killpg(proc.pid, signal.SIGINT)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    finished.wait(0.05)
+
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
         try:
-            out, err, overflow, timed_out = _collect_output(proc, request.timeout)
+            out, err, overflow, timed_out = _collect_output(
+                proc, request.timeout, on_chunk=on_chunk
+            )
         finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join(timeout=5)
             with self._active_lock:
                 self._active.discard(proc)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -450,6 +532,78 @@ class SandboxWorker:
             stderr=_decode(err),
             duration_ms=duration_ms,
         )
+
+    def _tree(self, request: TreeRequest) -> TreeResult:
+        parts = self._parts(request.path)
+        target = self._resolve(request.path)
+        if not target.exists() and not target.is_symlink():
+            raise FileNotFoundError(request.path)
+        if not target.is_dir():
+            raise NotADirectoryError(request.path)
+        base = self._virtual_parts(parts)
+        entries: list[FileEntryModel] = []
+        # Generated dirs are pruned with the archive skip set, plus
+        # .git, which never travels either. Symlinked dirs are listed
+        # but not descended: the walk never leaves the workspace.
+        stack: list[tuple[Path, str]] = [(target, base)]
+        while stack:
+            directory, virtual = stack.pop()
+            # Iterated in place, cap checked per entry: a directory
+            # past the cap is refused without materializing or
+            # sorting all of it first. The final sort below orders
+            # the whole response.
+            with os.scandir(directory) as children:
+                for child in children:
+                    if len(entries) >= MAX_LIST_ENTRIES:
+                        # Same bound and refusal as list_dir: one RPC
+                        # message carries the whole tree.
+                        raise _Refused(
+                            "output_limit",
+                            "tree has too many entries for one RPC message",
+                        )
+                    entries.append(
+                        self._entry(Path(child.path), f"{virtual}/{child.name}")
+                    )
+                    if (
+                        child.name not in _ARCHIVE_SKIP_DIRS
+                        and child.name != ".git"
+                        and child.is_dir(follow_symlinks=False)
+                    ):
+                        stack.append((Path(child.path), f"{virtual}/{child.name}"))
+        entries.sort(key=lambda entry: entry.path)
+        return TreeResult(entries=entries)
+
+    def _read_many(self, request: ReadManyRequest) -> ReadManyResult:
+        files: list[ReadManyEntry] = []
+        total = 0
+        for path in request.paths:
+            try:
+                data = _read_file(self._resolve(path))
+            except (_Refused, OSError) as exc:
+                # A bad path is a per-file error, never a failed
+                # call: the rest of the batch still lands.
+                files.append(ReadManyEntry(path=path, error=str(exc)))
+                continue
+            encoded = base64.b64encode(data)
+            # The budget is the serialized response, not the raw
+            # bytes: base64 inflates by a third, and each entry also
+            # carries its path and JSON framing (the fixed slack).
+            cost = len(encoded) + len(path) + 64
+            if total + cost > MAX_MESSAGE_BYTES:
+                # The batch rides one RPC message; past the message
+                # cap the file reports per-file instead of failing
+                # the call, and later smaller files still fit.
+                files.append(
+                    ReadManyEntry(
+                        path=path,
+                        error="read_many batch exceeds one RPC message; "
+                        "read this file on its own",
+                    )
+                )
+                continue
+            total += cost
+            files.append(ReadManyEntry(path=path, data_b64=encoded.decode()))
+        return ReadManyResult(files=files)
 
 
 def _mkdir_parents(path: Path) -> None:
@@ -485,13 +639,18 @@ def _read_file(target: Path) -> bytes:
 
 
 def _collect_output(
-    proc: subprocess.Popen[bytes], timeout: float | None
+    proc: subprocess.Popen[bytes],
+    timeout: float | None,
+    *,
+    on_chunk: Callable[[str, bytes], None] | None = None,
 ) -> tuple[bytes, bytes, bool, bool]:
     """Drain both pipes with bounded memory; kill on overflow/timeout."""
     buffers = [bytearray(), bytearray()]
     overflow = threading.Event()
 
-    def drain(stream: io.BufferedReader | None, buffer: bytearray) -> None:
+    def drain(
+        stream: io.BufferedReader | None, buffer: bytearray, name: str
+    ) -> None:
         if stream is None:
             return
         while True:
@@ -501,13 +660,19 @@ def _collect_output(
             room = MAX_OUTPUT_BYTES + 1 - len(buffer)
             if room > 0:
                 buffer.extend(chunk[:room])
+                if on_chunk is not None:
+                    on_chunk(name, chunk[:room])
             if len(buffer) > MAX_OUTPUT_BYTES and not overflow.is_set():
                 overflow.set()
                 _kill_tree(proc)
 
     threads = [
-        threading.Thread(target=drain, args=(proc.stdout, buffers[0]), daemon=True),
-        threading.Thread(target=drain, args=(proc.stderr, buffers[1]), daemon=True),
+        threading.Thread(
+            target=drain, args=(proc.stdout, buffers[0], "stdout"), daemon=True
+        ),
+        threading.Thread(
+            target=drain, args=(proc.stderr, buffers[1], "stderr"), daemon=True
+        ),
     ]
     for thread in threads:
         thread.start()

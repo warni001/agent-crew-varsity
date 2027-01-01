@@ -54,7 +54,7 @@ class RepoConfig(_Contract):
     # Sole home of the default test command; other defaults derive
     # from this field rather than re-typing the tuple.
     test_command: tuple[str, ...] = Field(
-        default=("uv", "run", "pytest", "-q"), min_length=1
+        default=("uv", "run", "pytest", "-q", "-n", "auto"), min_length=1
     )
     sandbox_app: str = Field(min_length=1, pattern=r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 

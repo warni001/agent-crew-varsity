@@ -242,6 +242,7 @@ async def test_doctored_total_stalls_loud_others_settle() -> None:
     assert by_id["adm-good"].settled is True
     assert by_id["adm-doctored"].settled is False
     assert by_id["adm-doctored"].pending  # stalled loud, retryable
-    # Only the good admission's done-note was posted.
-    assert len(github.comments) == 1
-    assert "adm-good" in github.comments[0].body
+    # Only the good admission's done-note and PR metrics view were posted.
+    assert len(github.comments) == 2
+    assert any("adm-good:comment" in comment.body for comment in github.comments)
+    assert any("adm-good:metrics" in comment.body for comment in github.comments)

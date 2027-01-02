@@ -60,7 +60,9 @@ class FakeGitHub:
     title: str = "Do the thing"
     body: str = "Task body"
     comments: list[Comment] = field(default_factory=list)
+    comment_attempts: list[tuple[int, str]] = field(default_factory=list)
     comment_error_after_post: bool = False
+    metrics_comment_error: bool = False
     pr_armed: bool = False
     pr_merged: bool = False
     revoked: bool = False
@@ -90,6 +92,10 @@ class FakeGitHub:
         return list(self.comments)
 
     async def create_issue_comment(self, repo: str, number: int, body: str) -> Comment:
+        self.comment_attempts.append((number, body))
+        if number == 42 and self.metrics_comment_error:
+            self.metrics_comment_error = False
+            raise RuntimeError("metrics comment unavailable")
         comment = Comment(
             id=len(self.comments) + 1,
             body=body,
@@ -455,7 +461,7 @@ async def test_settlement_success_comment_close_verified_by_read() -> None:
     assert result.settled
     assert rig.github.state == "closed"
     assert "stalled" not in rig.github.labels
-    assert len(rig.github.comments) == 1
+    assert len(rig.github.comments) == 2
     assert "varsity-settlement:adm-1:comment" in rig.github.comments[0].body
     assert "$0.4226" in rig.github.comments[0].body  # exact, unrounded
     effects = await rig.journal.list_effects("adm-1")
@@ -463,7 +469,7 @@ async def test_settlement_success_comment_close_verified_by_read() -> None:
     # Crash-resume: settling again duplicates nothing.
     again = await rig.settlement.reconcile_all()
     assert again == []  # settled outcomes leave the sweep
-    assert len(rig.github.comments) == 1
+    assert len(rig.github.comments) == 2
 
 
 async def test_settlement_lost_comment_response_does_not_duplicate() -> None:
@@ -472,7 +478,70 @@ async def test_settlement_lost_comment_response_does_not_duplicate() -> None:
     rig.github.comment_error_after_post = True
     result = await rig.settlement.record_and_settle(_outcome())
     assert result.settled
-    assert len(rig.github.comments) == 1  # marker read proved it landed
+    assert len(rig.github.comments) == 2  # both marker views landed once
+
+
+async def test_pr_metrics_comment_matches_settled_outcome() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    outcome = _outcome()
+    outcome["estimated_by_role"]["builder"] = True
+    outcome["phase_durations_ms"] = {"build": 5678, "plan": 1234}
+
+    result = await rig.settlement.record_and_settle(outcome)
+
+    record = await rig.journal.get_outcome("adm-1")
+    assert result.settled
+    assert record is not None
+    metrics = next(
+        body for number, body in rig.github.comment_attempts if number == 42
+    )
+    assert "- Status: `merged`" in metrics
+    assert f"- Total cost: ${record.outcome['total_cost_usd']}" in metrics
+    assert (
+        f"  - planner: ${record.outcome['cost_by_role']['planner']} "
+        f"(estimated: false)"
+    ) in metrics
+    assert (
+        f"  - builder: ${record.outcome['cost_by_role']['builder']} "
+        f"(estimated: true)"
+    ) in metrics
+    for phase, duration in record.outcome["phase_durations_ms"].items():
+        assert f"  - {phase}: {duration} ms" in metrics
+
+
+async def test_pr_metrics_comment_failure_does_not_fail_settlement(
+    caplog: Any,
+) -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    rig.github.metrics_comment_error = True
+
+    result = await rig.settlement.record_and_settle(_outcome())
+
+    record = await rig.journal.get_outcome("adm-1")
+    assert result.settled
+    assert record is not None
+    assert any(number == 42 for number, _ in rig.github.comment_attempts)
+    assert "settlement_pr_metrics_comment" in caplog.text
+    assert "metrics comment unavailable" in caplog.text
+
+
+async def test_settlement_without_pr_skips_pr_metrics_comment() -> None:
+    rig = _rig()
+    await _seed_admission(rig)
+    outcome = _outcome("stalled")
+    outcome["pr_number"] = None
+    outcome["pr_url"] = None
+
+    result = await rig.settlement.record_and_settle(outcome)
+
+    record = await rig.journal.get_outcome("adm-1")
+    assert result.settled
+    assert record is not None
+    # The existing issue summary remains; no metrics post is attempted on a PR.
+    assert all(number != 42 for number, _ in rig.github.comment_attempts)
+    assert [number for number, _ in rig.github.comment_attempts] == [7]
 
 
 async def test_settlement_crash_resume_from_journaled_outcome() -> None:
@@ -487,7 +556,7 @@ async def test_settlement_crash_resume_from_journaled_outcome() -> None:
     )
     result = await rig.settlement.settle(record)
     assert result.settled
-    assert len(rig.github.comments) == 1  # check-before-post by marker
+    assert len(rig.github.comments) == 2  # each marker view posted once
     assert rig.github.state == "closed"
 
 
@@ -731,7 +800,7 @@ async def test_every_pipeline_status_settles_by_its_own_effects() -> None:
         assert result.settled, status
         assert rig.github.state == state, status
         assert ("stalled" in rig.github.labels) is stalled, status
-        assert len(rig.github.comments) == 1, status
+        assert len(rig.github.comments) == 2, status
 
 
 async def test_outcome_alias_shape_rejected_loud() -> None:
@@ -1053,7 +1122,7 @@ async def test_mark_settled_one_transaction_and_reconcile_repairs_split() -> Non
     admission = await rig.journal.get_admission("adm-1")
     assert admission is not None
     assert admission.status is AdmissionStatus.SETTLED
-    assert len(rig.github.comments) == 1  # repair duplicates nothing
+    assert len(rig.github.comments) == 2  # repair duplicates nothing
 
 
 async def test_dead_running_held_stalled_fresh_running_untouched() -> None:
@@ -1098,11 +1167,11 @@ async def test_concurrent_settlement_drivers_post_one_comment() -> None:
     first, second = await asyncio.gather(
         rig.settlement.settle(record), rig.settlement.settle(record)
     )
-    assert len(rig.github.comments) == 1
+    assert len(rig.github.comments) == 2
     assert sorted([first.settled, second.settled]) == [False, True]
     # The losing driver left it pending, not duplicated; sweep settles.
     await rig.settlement.reconcile_all()
-    assert len(rig.github.comments) == 1
+    assert len(rig.github.comments) == 2
     admission = await rig.journal.get_admission("adm-1")
     assert admission is not None
     assert admission.status is AdmissionStatus.SETTLED

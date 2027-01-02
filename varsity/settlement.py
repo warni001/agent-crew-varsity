@@ -74,6 +74,51 @@ def _money(value: Any) -> str:
     return format(Decimal(str(value)).normalize(), "f")
 
 
+def _render_pr_metrics_comment(outcome: Mapping[str, Any]) -> str:
+    """Render metrics from the journaled outcome, without recomputing them."""
+    admission_id = str(outcome["admission_id"])
+    lines = [
+        "Run metrics",
+        "",
+        f"- Status: `{outcome['status']}`",
+    ]
+    total = _money(outcome.get("total_cost_usd") or 0)
+    if outcome.get("cost_unknown"):
+        lines.append(f"- Total cost: unknown (recorded subtotal ${total})")
+    else:
+        lines.append(f"- Total cost: ${total}")
+
+    cost_by_role = outcome.get("cost_by_role") or {}
+    estimated_by_role = outcome.get("estimated_by_role") or {}
+    lines.append("- Cost by role:")
+    if cost_by_role:
+        for role in sorted(cost_by_role):
+            estimated = "true" if estimated_by_role.get(role, False) else "false"
+            lines.append(
+                f"  - {role}: ${_money(cost_by_role[role])} "
+                f"(estimated: {estimated})"
+            )
+    else:
+        lines.append("  - none recorded")
+
+    phase_durations = outcome.get("phase_durations_ms") or {}
+    lines.append("- Phase durations:")
+    if phase_durations:
+        lines.extend(
+            f"  - {phase}: {duration} ms"
+            for phase, duration in sorted(phase_durations.items())
+        )
+    else:
+        lines.append("  - none recorded")
+    lines.extend(
+        [
+            "",
+            f"<!-- varsity-settlement:{admission_id}:metrics -->",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def render_outcome_comment(outcome: Mapping[str, Any], marker: str) -> str:
     """The final done-note (or stall summary) for one admission.
 
@@ -566,18 +611,19 @@ class SettlementService:
         repo, number = str(outcome["repo"]), int(outcome["issue_number"])
         match effect.kind:
             case EffectKind.COMMENT:
-                if await self._comment_present(outcome, effect):
-                    return True
-                body = render_outcome_comment(outcome, effect.marker)
-                try:
-                    await self._github.create_issue_comment(repo, number, body)
-                except Exception:
-                    # Lost response after posting looks like failure;
-                    # the marker read decides, never a blind repost.
-                    if await self._comment_present(outcome, effect):
-                        return True
-                    raise
-                return await self._comment_present(outcome, effect)
+                if not await self._comment_present(outcome, effect):
+                    body = render_outcome_comment(outcome, effect.marker)
+                    try:
+                        await self._github.create_issue_comment(repo, number, body)
+                    except Exception:
+                        # Lost response after posting looks like failure;
+                        # the marker read decides, never a blind repost.
+                        if not await self._comment_present(outcome, effect):
+                            raise
+                    if not await self._comment_present(outcome, effect):
+                        return False
+                await self._post_pr_metrics_comment(outcome)
+                return True
             case EffectKind.ADD_STALLED:
                 issue = await self._github.get_issue(repo, number)
                 if "stalled" not in issue.labels:
@@ -596,6 +642,37 @@ class SettlementService:
                     await self._github.close_issue(repo, number)
                     issue = await self._github.get_issue(repo, number)
                 return issue.state == "closed"
+
+    async def _post_pr_metrics_comment(self, outcome: Mapping[str, Any]) -> None:
+        # shortcut: this is one best-effort view attempt, not a journaled
+        # retry; add its own settlement effect if automatic retries become
+        # necessary.
+        pr_number = outcome.get("pr_number")
+        if (
+            not isinstance(pr_number, int)
+            or isinstance(pr_number, bool)
+            or pr_number <= 0
+        ):
+            return
+        admission_id = str(outcome["admission_id"])
+        marker = f"<!-- varsity-settlement:{admission_id}:metrics -->"
+        try:
+            comments = await self._github.list_issue_comments(
+                str(outcome["repo"]), pr_number
+            )
+            if any(marker in comment.body for comment in comments):
+                return
+            await self._github.create_issue_comment(
+                str(outcome["repo"]),
+                pr_number,
+                _render_pr_metrics_comment(outcome),
+            )
+        except Exception as exc:
+            # This comment is a view of the journaled outcome, not a
+            # settlement effect: posting trouble must never undo it.
+            log_failure(
+                "settlement_pr_metrics_comment", exc, admission_id=admission_id
+            )
 
     async def _comment_present(
         self, outcome: Mapping[str, Any], effect: EffectRecord

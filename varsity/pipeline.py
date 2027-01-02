@@ -77,6 +77,20 @@ from varsity.sandbox_worker import (
 _LOG = logging.getLogger(__name__)
 
 
+def _suite_summary(output: str) -> str | None:
+    count = r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected|rerun)"
+    summary_line = re.compile(
+        rf"(?P<counts>{count}(?:,\s*{count})*)"
+        r"(?:\s+in\s+[\d.]+\s*(?:s|seconds?))?"
+    )
+    for line in reversed(output.splitlines()):
+        candidate = line.strip().strip("= ").strip()
+        match = summary_line.fullmatch(candidate)
+        if match is not None:
+            return match.group("counts")
+    return None
+
+
 class PipelineStall(RuntimeError):
     """Deterministic stall; settlement receives it as an outcome."""
 
@@ -831,6 +845,8 @@ class _State:
     tree_sha: str | None = None
     tested_tree_sha: str | None = None
     tested_fingerprint: str | None = None
+    test_gate_exit_code: int | None = None
+    test_summary: str | None = None
     findings: list[str] = field(default_factory=list)
     stage: str = "admission"
     # Phase timing (issue #325): the monotonic instant the current
@@ -1104,6 +1120,8 @@ class Pipeline:
             state.tree_sha = await workspace.tree_sha()
             state.tested_tree_sha = None
             state.tested_fingerprint = None
+            state.test_gate_exit_code = None
+            state.test_summary = None
 
             # Issue #10 ordering: the test gate runs before any
             # push or PR exists for this head. A ready (or draft)
@@ -1136,6 +1154,8 @@ class Pipeline:
                 continue
             state.tested_tree_sha = state.tree_sha
             state.tested_fingerprint = test.tested_fingerprint
+            state.test_gate_exit_code = test.exit_code
+            state.test_summary = _suite_summary(test.output)
 
             await self._check_not_cancelled(state)
             await self._gate_adopted_pr_push(state)
@@ -1588,10 +1608,18 @@ class Pipeline:
             if state.plan is not None
             else "(verify-only: no plan; judge against the issue)"
         )
+        test_gate_line = ""
+        if state.test_gate_exit_code is not None:
+            summary = state.test_summary or "suite summary unavailable"
+            test_gate_line = (
+                f"Test gate: exit {state.test_gate_exit_code} on tree "
+                f"{state.tested_tree_sha} — {summary}\n"
+            )
         prompt = (
             f"Issue #{state.issue.number}: {state.issue.title}\n\n{state.issue.body}\n\n"
             f"Plan:\n{plan_text}\n\nHead: {state.head_sha}\nTree: {state.tree_sha}\n"
             f"Tested tree: {state.tested_tree_sha}\n"
+            f"{test_gate_line}"
             f"Builder summary:\n{state.build_summary}\n\n"
             f"Scope expansions (files outside plan, builder-justified):\n"
             + ("\n".join(

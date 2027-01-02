@@ -125,6 +125,8 @@ def _run_shell(
         ("pytest\npytest tests/test_ledger.py", True),
         (["pytest", "-r", "a"], False),
         ("pytest -r a", True),
+        (["pytest", "-n", "4"], False),
+        (["uv", "run", "pytest", "-q", "--numprocesses", "4"], False),
         ("! pytest", True),
         ("time pytest", True),
         ("env FOO=1 pytest", True),
@@ -175,7 +177,7 @@ def test_builder_refuses_full_suite_pytest_before_execution(
     assert result["exit_code"] == 1
     assert result["stderr"] == (
         "Full-suite pytest is owned by the test gate; "
-        "builder sessions may run targeted tests only."
+        "in a builder session, run it concurrently: uv run pytest -q -n auto."
     )
     assert calls == []
 
@@ -200,6 +202,11 @@ def test_builder_refuses_full_suite_pytest_before_execution(
         ("pytest -k ledger tests/test_ledger.py", True),
         (["pytest", "tests/test_ledger.py", "--"], False),
         ("(pytest tests/test_ledger.py)", True),
+        (["uv", "run", "pytest", "-q", "-n", "auto"], False),
+        ("uv run pytest -q -n auto", True),
+        (["pytest", "--numprocesses=auto"], False),
+        (["pytest", "-nauto"], False),
+        (["pytest", "-n", "auto", "tests"], False),
     ],
 )
 def test_builder_forwards_targeted_pytest_unchanged(

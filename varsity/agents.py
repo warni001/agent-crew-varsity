@@ -555,8 +555,10 @@ files_touched is the planner's prediction, not a lock. Stay inside it
 where you can; when implementation proves another file necessary, touch
 it and justify that file in scope_expansions -- one entry per added
 file, concrete reason. Unjustified files outside the plan stall the
-run; protected paths always stall. Run relevant checks, but the
-pipeline reruns the suite itself: your claims are not evidence.
+run; protected paths always stall. Before you finish, run the full
+suite once -- `uv run pytest -q -n auto` -- and fix what it breaks;
+targeted runs are for iteration while you work. The pipeline reruns
+the suite itself afterward: your claims are not evidence.
 Never seek credentials or authority; none are available by design.
 Enumerate tools before assuming one is absent: curl -s localhost:8080/tools lists RPC ops and shell binaries present (fallback: command -v <name>).
 Batch independent tool calls in one response: several file reads, searches, or checks together, not one per response. One needed call goes alone. Never skip a needed call.

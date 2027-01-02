@@ -89,7 +89,7 @@ KEEPALIVE_INTERVAL_SECONDS = 60
 RPC_TIMEOUT_SECONDS = 120
 _FULL_SUITE_PYTEST_REFUSAL = (
     "Full-suite pytest is owned by the test gate; "
-    "builder sessions may run targeted tests only."
+    "in a builder session, run it concurrently: uv run pytest -q -n auto."
 )
 _PYTEST_OPTIONS_WITH_VALUES = {
     "-c", "--config-file", "--rootdir", "--confcutdir", "--basetemp",
@@ -534,6 +534,22 @@ def _pytest_runs_full_suite(arguments: list[str]) -> bool:
     return not has_target
 
 
+def _pytest_concurrent_auto(arguments: list[str]) -> bool:
+    """True when the invocation sets xdist workers to `auto` -- the one
+    concurrent form a builder session may run the full suite in. A scan
+    false positive can only come from `-n`/`--numprocesses` appearing
+    where pytest itself would not read it as the option (a value or a
+    post-`--` positional), and those invocations are never a serial
+    full suite, so the scan is safe against the refusal's purpose."""
+    for index, argument in enumerate(arguments):
+        if argument in {"-n=auto", "--numprocesses=auto", "-nauto"}:
+            return True
+        if argument in {"-n", "--numprocesses"}:
+            if index + 1 < len(arguments) and arguments[index + 1] == "auto":
+                return True
+    return False
+
+
 def _shell_command_tokens(command: str) -> list[list[str]]:
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>()")
     lexer.whitespace = " \t\r"
@@ -583,7 +599,9 @@ def _refuses_full_suite_pytest(command: str | list[str], *, shell: bool) -> bool
         segments = [command]
 
     return any(
-        arguments is not None and _pytest_runs_full_suite(arguments)
+        arguments is not None
+        and _pytest_runs_full_suite(arguments)
+        and not _pytest_concurrent_auto(arguments)
         for segment in segments
         if (
             arguments := _pytest_arguments(

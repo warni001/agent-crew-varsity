@@ -57,6 +57,7 @@ __all__ = [
     "Comment",
     "GitHubAppConfig",
     "GitHubClient",
+    "GitHubEffects",
     "GitHubError",
     "Issue",
     "MergeResult",
@@ -718,6 +719,99 @@ def _split_repo(repo: str) -> tuple[str, str]:
     ):
         raise ValueError(f"repo must be 'owner/name', got {repo!r}")
     return owner, name
+
+
+class GitHubEffects(Protocol):
+    """Canonical typed effects surface implemented by ``GitHubClient``."""
+
+    async def revoke_token(self) -> None: ...
+
+    async def installation_token(self) -> str: ...
+
+    async def get_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def list_issues(
+        self, repo: str, *, label: str, state: str = "open"
+    ) -> list[Issue]: ...
+
+    async def list_issue_comments(self, repo: str, number: int) -> list[Comment]: ...
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: str
+    ) -> Comment: ...
+
+    async def add_labels(
+        self, repo: str, number: int, labels: list[str]
+    ) -> list[str]: ...
+
+    async def remove_label(self, repo: str, number: int, label: str) -> None: ...
+
+    async def close_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def repository_dispatch(self, repo: str, *, event_type: str) -> None: ...
+
+    async def create_pull_request(
+        self,
+        repo: str,
+        *,
+        title: str,
+        head: str,
+        base: str,
+        body: str,
+        draft: bool = True,
+    ) -> PullRequest: ...
+
+    async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def list_pull_requests_by_head(
+        self, repo: str, head_branch: str
+    ) -> list[PullRequest]: ...
+
+    async def mark_pull_request_ready(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def convert_pull_request_to_draft(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def list_reviews(self, repo: str, number: int) -> list[Review]: ...
+
+    async def collaborator_permission(self, repo: str, login: str) -> str: ...
+
+    async def submit_review(
+        self,
+        repo: str,
+        number: int,
+        *,
+        event: ReviewEvent,
+        body: str,
+        commit_id: str | None = None,
+    ) -> Review: ...
+
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str
+    ) -> MergeResult: ...
+
+    async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]: ...
+
+    async def get_branch(self, repo: str, branch: str) -> Branch: ...
+
+    async def branch_exists(self, repo: str, branch: str) -> bool: ...
+
+    async def close_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def delete_branch(self, repo: str, branch: str) -> None: ...
+
+    async def get_pull_request(
+        self, repo: str, pr_number: int
+    ) -> PullRequestState: ...
+
+    async def arm_auto_merge(
+        self, repo: str, pr_number: int, head_sha: str
+    ) -> None: ...
+
+    async def disarm_auto_merge(self, repo: str, pr_number: int) -> None: ...
 
 
 class GitHubClient:

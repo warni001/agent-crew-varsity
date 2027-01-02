@@ -13,6 +13,7 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
@@ -33,7 +34,7 @@ from varsity.entrypoints import (
 )
 from varsity.fence import InMemoryFenceStore, KillFence
 from varsity.gate import SpendGate
-from varsity.github import Issue
+from varsity.github import GitHubEffects, Issue
 from varsity.prices import PriceTable
 from varsity.task_queue import (
     QueueMessage,
@@ -505,7 +506,7 @@ async def test_receiver_queue_mode_stays_starting_until_claim() -> None:
     receiver = ReceiverService(
         journal,
         KillFence(InMemoryFenceStore(), github),  # type: ignore[arg-type]
-        github,
+        cast(GitHubEffects, github),
         QueueTaskStarter(queue),
         gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         repo=REPO,

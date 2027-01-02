@@ -46,9 +46,9 @@ from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
 from varsity.logsetup import admission_log_context
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
-from varsity.fence import AdmissionRefusedError, CancelOutcome, FenceState, KillFence, PullRequestState
+from varsity.fence import AdmissionRefusedError, CancelOutcome, FenceState, KillFence
 from varsity.gate import AdmissionsBlockedError, SpendGate
-from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
+from varsity.github import Comment, GitHubEffects, Issue, PullRequest, Review
 from varsity.models import (
     Admission,
     AdmissionDeps,
@@ -178,57 +178,6 @@ class PipelineConfig:
             ),
             auto_merge_arming=values.get("VARSITY_AUTO_MERGE_ARMING") == "on",
         )
-
-
-class GitHubPipelineClient(Protocol):
-    async def get_issue(self, repo: str, number: int) -> Issue: ...
-
-    async def list_issue_comments(
-        self, repo: str, number: int
-    ) -> list[Comment]: ...
-
-    async def create_issue_comment(
-        self, repo: str, number: int, body: str
-    ) -> Comment: ...
-
-    async def list_pull_requests_by_head(
-        self, repo: str, head_branch: str
-    ) -> list[PullRequest]: ...
-
-    async def create_pull_request(
-        self,
-        repo: str,
-        *,
-        title: str,
-        head: str,
-        base: str,
-        body: str,
-        draft: bool = True,
-    ) -> PullRequest: ...
-
-    async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
-
-    async def mark_pull_request_ready(
-        self, repo: str, number: int
-    ) -> PullRequest: ...
-
-    async def convert_pull_request_to_draft(
-        self, repo: str, number: int
-    ) -> PullRequest: ...
-
-    async def list_reviews(self, repo: str, number: int) -> list[Review]: ...
-
-    async def collaborator_permission(self, repo: str, login: str) -> str: ...
-
-    async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]: ...
-
-    async def merge_pull_request(
-        self, repo: str, number: int, *, head_sha: str
-    ) -> MergeResult: ...
-
-    async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState: ...
-
-    async def installation_token(self) -> str: ...
 
 
 class GitWorkspace(Protocol):
@@ -908,7 +857,7 @@ class _State:
 
 @dataclass(frozen=True, kw_only=True)
 class Pipeline:
-    github: GitHubPipelineClient
+    github: GitHubEffects
     gate: SpendGate
     fence: KillFence
     agents: RoleAgents

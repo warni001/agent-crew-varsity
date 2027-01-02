@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any
 
 from varsity.control import (
     CLAIM_STALE_AFTER,
@@ -36,7 +36,7 @@ from varsity.control import (
     validate_outcome_aggregate,
 )
 from varsity.failures import log_failure
-from varsity.github import Comment, Issue
+from varsity.github import GitHubEffects
 from varsity.logsetup import admission_log_context
 from varsity.models import (
     EVIDENCE_ERROR_MAX_CHARS,
@@ -48,7 +48,6 @@ from varsity.models import (
 )
 
 __all__ = [
-    "SettlementGitHub",
     "SettlementResult",
     "SettlementService",
     "render_outcome_comment",
@@ -60,22 +59,6 @@ _LOG = logging.getLogger(__name__)
 # over (the post is one 30s-timeout GitHub request, never retried);
 # upgrade to a heartbeat if comment posting ever grows multi-step.
 _COMMENT_CLAIM_STALE_AFTER = timedelta(minutes=5)
-
-
-class SettlementGitHub(Protocol):
-    """The GitHub slice settlement needs; GitHubClient satisfies it."""
-
-    async def get_issue(self, repo: str, number: int) -> Issue: ...
-
-    async def list_issue_comments(self, repo: str, number: int) -> list[Comment]: ...
-
-    async def create_issue_comment(self, repo: str, number: int, body: str) -> Comment: ...
-
-    async def add_labels(self, repo: str, number: int, labels: list[str]) -> list[str]: ...
-
-    async def remove_label(self, repo: str, number: int, label: str) -> None: ...
-
-    async def close_issue(self, repo: str, number: int) -> Issue: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -249,7 +232,7 @@ class SettlementService:
     def __init__(
         self,
         journal: ControlJournal,
-        github: SettlementGitHub,
+        github: GitHubEffects,
         *,
         now: Callable[[], datetime] | None = None,
         auto_reconcile_unresolved: (

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from http import HTTPStatus
-from typing import Any
+from typing import Any, cast
 
 from pydantic_ai_harness.spend_limits import InMemorySpendStore, SpendEntry
 
@@ -43,7 +43,7 @@ from varsity.gate import SpendGate
 from varsity.ledger import AdmissionCost, CostBucket, CostReport, SpendEvent
 from varsity.models import RepoConfig, Role
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
-from varsity.github import Comment, Issue
+from varsity.github import Comment, GitHubEffects, Issue
 from varsity.prices import PriceTable
 from varsity.settlement import SettlementService, render_outcome_comment
 from price_fixture import price_table
@@ -183,7 +183,7 @@ def _rig(
     receiver = ReceiverService(
         journal,
         fence,
-        gh,
+        cast(GitHubEffects, gh),
         starter,
         gate=gate,
         repo=REPO,
@@ -198,7 +198,7 @@ def _rig(
         starter=starter,
         stopper=stopper,
         receiver=receiver,
-        settlement=SettlementService(journal, gh),
+        settlement=SettlementService(journal, cast(GitHubEffects, gh)),
         gate=gate,
     )
 
@@ -247,7 +247,7 @@ async def test_unconfigured_repo_is_rejected_and_configured_repo_is_snapshotted(
     rig.receiver = ReceiverService(
         rig.journal,
         rig.fence,
-        rig.github,
+        cast(GitHubEffects, rig.github),
         rig.starter,
         gate=rig.gate,
         repo_configs={"other/project": config},
@@ -772,7 +772,7 @@ async def test_fresh_starting_not_redriven_stale_starting_retried() -> None:
     later = ReceiverService(
         rig.journal,
         rig.fence,
-        rig.github,
+        cast(GitHubEffects, rig.github),
         rig.starter,
         gate=rig.gate,
         repo=REPO,
@@ -961,7 +961,7 @@ async def test_mark_settled_one_transaction_and_reconcile_repairs_split() -> Non
     store = CountingStore()
     journal = ControlJournal(store)
     github = FakeGitHub()
-    settlement = SettlementService(journal, github)
+    settlement = SettlementService(journal, cast(GitHubEffects, github))
     await journal.claim_admission(
         AdmissionRecord(
             admission_id="adm-1",
@@ -1244,7 +1244,7 @@ async def test_drive_rechecks_fence_for_stale_starting() -> None:
     later = ReceiverService(
         rig.journal,
         rig.fence,
-        rig.github,
+        cast(GitHubEffects, rig.github),
         rig.starter,
         gate=rig.gate,
         repo=REPO,
@@ -1453,7 +1453,7 @@ async def test_queue_cancel_not_terminal_until_termination_verified() -> None:
     queue_receiver = ReceiverService(
         rig.journal,
         rig.fence,
-        rig.github,
+        cast(GitHubEffects, rig.github),
         rig.starter,
         gate=rig.gate,
         repo=REPO,

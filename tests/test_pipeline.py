@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pydantic_ai.capabilities.retry_on_model_errors as retry_on_model_errors
@@ -49,7 +49,15 @@ from varsity.fence import (
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
-from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
+from varsity.github import (
+    CheckRun,
+    Comment,
+    GitHubEffects,
+    Issue,
+    MergeResult,
+    PullRequest,
+    Review,
+)
 from varsity.models import Admission, AdmissionDeps, BuildReport, FaultTarget, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
@@ -516,7 +524,7 @@ def make_pipeline(
         return sandbox
 
     pipeline = Pipeline(
-        github=github,
+        github=cast(GitHubEffects, github),
         gate=gate,
         fence=KillFence(InMemoryFenceStore(), github),
         agents=agents,

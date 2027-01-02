@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic_ai.models.function import FunctionModel
@@ -45,7 +45,7 @@ from varsity.control import (
 )
 from varsity.fence import InMemoryFenceStore, KillFence
 from varsity.gate import SpendGate
-from varsity.github import Comment, Issue, PullRequest
+from varsity.github import Comment, GitHubEffects, Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, Role, TaskOutcome, TaskStatus
 from varsity.pipeline import Pipeline, PipelineConfig, RemoteSandboxSession, SuiteResult
 from varsity.prices import PriceTable
@@ -362,7 +362,7 @@ def _pipeline(
         return FakeSession(root, events, transport)
 
     pipeline = Pipeline(
-        github=github, gate=gate,
+        github=cast(GitHubEffects, github), gate=gate,
         fence=KillFence(InMemoryFenceStore(), github),
         agents=agents, workspace_factory=workspace_factory,
         sandbox_factory=sandbox_factory,

@@ -43,6 +43,7 @@ from varsity.agents import NO_USAGE_LIMITS, RoleAgents, run_role
 from varsity.canary_issue import format_marker, is_canonical_issue
 from varsity.control import generation_digest
 from varsity.durations import TASK_LIMIT, TEST_TIMEOUT_SECONDS
+from varsity.logsetup import admission_log_context
 from varsity.deployment import sandbox_app_name
 from varsity.failures import log_failure, redact
 from varsity.fence import AdmissionRefusedError, CancelOutcome, FenceState, KillFence, PullRequestState
@@ -883,6 +884,12 @@ class _State:
     tested_fingerprint: str | None = None
     findings: list[str] = field(default_factory=list)
     stage: str = "admission"
+    # Phase timing (issue #325): the monotonic instant the current
+    # stage began, and the accumulated per-stage durations the
+    # outcome record carries. _stage closes each phase as the
+    # next opens; repeated stages accumulate.
+    stage_started: float = field(default_factory=time.monotonic)
+    phase_durations_ms: dict[str, int] = field(default_factory=dict)
     build_summary: str = ""
     scope_expansions: list[ScopeExpansion] = field(default_factory=list)
     test_output: str = ""
@@ -919,7 +926,18 @@ class Pipeline:
     }
 
     @staticmethod
+    def _close_phase(state: _State) -> None:
+        """Bank the current stage's elapsed time (issue #325)."""
+        now = time.monotonic()
+        elapsed_ms = int((now - state.stage_started) * 1000)
+        state.phase_durations_ms[state.stage] = (
+            state.phase_durations_ms.get(state.stage, 0) + elapsed_ms
+        )
+        state.stage_started = now
+
+    @staticmethod
     def _stage(state: _State, name: str, detail: str = "") -> None:
+        Pipeline._close_phase(state)
         state.stage = name
         _LOG.info(
             "stage=%s role=%s admission=%s issue=%s#%d %s",
@@ -945,6 +963,11 @@ class Pipeline:
         await self.fence.check_not_cancelled(state.admission.admission_id)
 
     async def run_task(self, admission: Admission) -> TaskOutcome:
+        # Every line this run emits carries admission=<id> (#326).
+        with admission_log_context(admission.admission_id):
+            return await self._run_task(admission)
+
+    async def _run_task(self, admission: Admission) -> TaskOutcome:
         state = _State(admission=admission)
         self._stage(state, "admission", "start")
         workspace: GitWorkspace | None = None
@@ -2210,12 +2233,14 @@ class Pipeline:
             cost_unknown,
             state.stage,
         )
+        Pipeline._close_phase(state)
         return TaskOutcome(
             status=status,
             admission_id=state.admission.admission_id,
             repo=state.admission.repo,
             issue_number=state.admission.issue_number,
             task_branch=state.admission.branch,
+            phase_durations_ms=dict(state.phase_durations_ms),
             pr_number=state.pr.number if state.pr else None,
             pr_url=state.pr.html_url if state.pr else None,
             head_sha=state.head_sha,

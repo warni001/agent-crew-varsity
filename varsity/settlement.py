@@ -37,6 +37,7 @@ from varsity.control import (
 )
 from varsity.failures import log_failure
 from varsity.github import Comment, Issue
+from varsity.logsetup import admission_log_context
 from varsity.models import (
     EVIDENCE_ERROR_MAX_CHARS,
     EVIDENCE_REPORT_MAX_CHARS,
@@ -272,6 +273,12 @@ class SettlementService:
         return await self.settle(record)
 
     async def settle(self, record: SettlementRecord) -> SettlementResult:
+        # Every line this settlement emits carries admission=<id>
+        # (issue #326).
+        with admission_log_context(record.admission_id):
+            return await self._settle(record)
+
+    async def _settle(self, record: SettlementRecord) -> SettlementResult:
         """Apply+verify every effect; safe to re-run after any crash.
 
         Reported verified/pending are the journaled effect statuses,
@@ -356,95 +363,96 @@ class SettlementService:
             else {}
         )
         for record in outcomes:
-            if record.status is SettlementStatus.SETTLED:
-                # A settled flag with pending effects is inconsistent;
-                # repair it instead of skipping it forever.
-                effects = effects_by_admission.get(record.admission_id, [])
-                verified = {
-                    effect.kind
-                    for effect in effects
-                    if effect.status is EffectStatus.VERIFIED
-                }
-                if set(desired_effects(record.outcome)) <= verified:
-                    # Effects verified but admission left behind by
-                    # a crash between the old two final writes:
-                    # repair the disagreement, don't skip it forever.
-                    admission = await self._journal.get_admission(
-                        record.admission_id
-                    )
-                    if (
-                        admission is not None
-                        and admission.status is not AdmissionStatus.SETTLED
-                    ):
-                        try:
-                            await self._journal.mark_settled(record)
-                        except Exception as _exc:
-                            # Repair failure must not block the sweep;
-                            # next pass retries the disagreement.
-                            log_failure(
-                                "settlement_repair",
-                                _exc,
-                                admission_id=record.admission_id,
-                            )
-                            results.append(
-                                SettlementResult(
-                                    admission_id=record.admission_id,
-                                    settled=False,
-                                    verified=tuple(
-                                        desired_effects(record.outcome)
-                                    ),
-                                    pending=(),
-                                )
-                            )
-                        else:
-                            results.append(
-                                SettlementResult(
-                                    admission_id=record.admission_id,
-                                    settled=True,
-                                    verified=tuple(
-                                        desired_effects(record.outcome)
-                                    ),
-                                    pending=(),
-                                )
-                            )
-                    continue
-            try:
-                results.append(await self.settle(record))
-            except Exception as _exc:
-                # One poisoned outcome must not block the sweep; its
-                # effects stay journaled pending for the next pass.
-                log_failure(
-                    "settlement_reconcile", _exc, admission_id=record.admission_id
-                )
-                try:
-                    effects = await self._journal.list_effects(
-                        record.admission_id
-                    )
-                    pending = tuple(
+            with admission_log_context(record.admission_id):
+                if record.status is SettlementStatus.SETTLED:
+                    # A settled flag with pending effects is inconsistent;
+                    # repair it instead of skipping it forever.
+                    effects = effects_by_admission.get(record.admission_id, [])
+                    verified = {
                         effect.kind
                         for effect in effects
-                        if effect.status is not EffectStatus.VERIFIED
+                        if effect.status is EffectStatus.VERIFIED
+                    }
+                    if set(desired_effects(record.outcome)) <= verified:
+                        # Effects verified but admission left behind by
+                        # a crash between the old two final writes:
+                        # repair the disagreement, don't skip it forever.
+                        admission = await self._journal.get_admission(
+                            record.admission_id
+                        )
+                        if (
+                            admission is not None
+                            and admission.status is not AdmissionStatus.SETTLED
+                        ):
+                            try:
+                                await self._journal.mark_settled(record)
+                            except Exception as _exc:
+                                # Repair failure must not block the sweep;
+                                # next pass retries the disagreement.
+                                log_failure(
+                                    "settlement_repair",
+                                    _exc,
+                                    admission_id=record.admission_id,
+                                )
+                                results.append(
+                                    SettlementResult(
+                                        admission_id=record.admission_id,
+                                        settled=False,
+                                        verified=tuple(
+                                            desired_effects(record.outcome)
+                                        ),
+                                        pending=(),
+                                    )
+                                )
+                            else:
+                                results.append(
+                                    SettlementResult(
+                                        admission_id=record.admission_id,
+                                        settled=True,
+                                        verified=tuple(
+                                            desired_effects(record.outcome)
+                                        ),
+                                        pending=(),
+                                    )
+                                )
+                        continue
+                try:
+                    results.append(await self.settle(record))
+                except Exception as _exc:
+                    # One poisoned outcome must not block the sweep; its
+                    # effects stay journaled pending for the next pass.
+                    log_failure(
+                        "settlement_reconcile", _exc, admission_id=record.admission_id
                     )
-                    if not effects:
-                        # Settle failed before effects were ensured
-                        # (e.g. aggregate validation, #229): the
-                        # whole desired set is still pending.
-                        pending = tuple(desired_effects(record.outcome))
-                except Exception:
-                    _LOG.exception(
-                        "settlement effect list failed for %s", record.admission_id
+                    try:
+                        effects = await self._journal.list_effects(
+                            record.admission_id
+                        )
+                        pending = tuple(
+                            effect.kind
+                            for effect in effects
+                            if effect.status is not EffectStatus.VERIFIED
+                        )
+                        if not effects:
+                            # Settle failed before effects were ensured
+                            # (e.g. aggregate validation, #229): the
+                            # whole desired set is still pending.
+                            pending = tuple(desired_effects(record.outcome))
+                    except Exception:
+                        _LOG.exception(
+                            "settlement effect list failed for %s", record.admission_id
+                        )
+                        pending = tuple(
+                            kind for kind in desired_effects(record.outcome)
+                        )
+                    results.append(
+                        SettlementResult(
+                            admission_id=record.admission_id,
+                            settled=False,
+                            verified=(),
+                            pending=pending,
+                        )
                     )
-                    pending = tuple(
-                        kind for kind in desired_effects(record.outcome)
-                    )
-                results.append(
-                    SettlementResult(
-                        admission_id=record.admission_id,
-                        settled=False,
-                        verified=(),
-                        pending=pending,
-                    )
-                )
         results.extend(await self._settle_dead_running())
         return results
 
@@ -457,49 +465,50 @@ class SettlementService:
     async def _settle_dead_running(self) -> list[SettlementResult]:
         results: list[SettlementResult] = []
         for admission in await self._journal.list_admissions():
-            if not self._is_dead_running(admission):
-                continue
-            if await self._journal.get_outcome(admission.admission_id) is not None:
-                continue  # outcome sweep above owns it
-            outcome = TaskOutcome(
-                status=TaskStatus.STALLED,
-                admission_id=admission.admission_id,
-                repo=admission.repo,
-                issue_number=admission.issue_number,
-                task_branch=f"crew/task-{admission.issue_number}",
-                cost_unknown=True,
-                stall_reason=(
-                    "task execution died without journaling an outcome "
-                    f"(RUNNING past the {CLAIM_STALE_AFTER} claim window); "
-                    "held for explicit re-admission, not replayed"
-                ),
-            ).model_dump(mode="json")
-            try:
-                # Condition re-checked on the fresh row inside
-                # record_outcome: a task that recorded (or refreshed
-                # its claim) in the meantime is left alone.
-                record = await self._journal.record_outcome(
-                    outcome, admission_condition=self._is_dead_running
-                )
-                results.append(await self.settle(record))
-            except JournalConflictError:
-                _LOG.warning(
-                    "dead-RUNNING sweep lost admission %s to a live writer",
-                    admission.admission_id,
-                )
-            except Exception:
-                _LOG.exception(
-                    "dead-RUNNING settlement failed for %s",
-                    admission.admission_id,
-                )
-                results.append(
-                    SettlementResult(
-                        admission_id=admission.admission_id,
-                        settled=False,
-                        verified=(),
-                        pending=tuple(desired_effects(outcome)),
+            with admission_log_context(admission.admission_id):
+                if not self._is_dead_running(admission):
+                    continue
+                if await self._journal.get_outcome(admission.admission_id) is not None:
+                    continue  # outcome sweep above owns it
+                outcome = TaskOutcome(
+                    status=TaskStatus.STALLED,
+                    admission_id=admission.admission_id,
+                    repo=admission.repo,
+                    issue_number=admission.issue_number,
+                    task_branch=f"crew/task-{admission.issue_number}",
+                    cost_unknown=True,
+                    stall_reason=(
+                        "task execution died without journaling an outcome "
+                        f"(RUNNING past the {CLAIM_STALE_AFTER} claim window); "
+                        "held for explicit re-admission, not replayed"
+                    ),
+                ).model_dump(mode="json")
+                try:
+                    # Condition re-checked on the fresh row inside
+                    # record_outcome: a task that recorded (or refreshed
+                    # its claim) in the meantime is left alone.
+                    record = await self._journal.record_outcome(
+                        outcome, admission_condition=self._is_dead_running
                     )
-                )
+                    results.append(await self.settle(record))
+                except JournalConflictError:
+                    _LOG.warning(
+                        "dead-RUNNING sweep lost admission %s to a live writer",
+                        admission.admission_id,
+                    )
+                except Exception:
+                    _LOG.exception(
+                        "dead-RUNNING settlement failed for %s",
+                        admission.admission_id,
+                    )
+                    results.append(
+                        SettlementResult(
+                            admission_id=admission.admission_id,
+                            settled=False,
+                            verified=(),
+                            pending=tuple(desired_effects(outcome)),
+                        )
+                    )
         return results
 
     async def _drive_effect(

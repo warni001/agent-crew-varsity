@@ -51,6 +51,7 @@ def _outcome(admission_id: str = "adm-1") -> dict[str, Any]:
         "cost_by_role": {"planner": "0.4226", "builder": "0.5569"},
         "estimated_by_role": {"planner": False, "builder": False},
         "malformed_events": 0,
+        "phase_durations_ms": {},
         "cost_unknown": False,
         "total_cost_usd": "0.9795",
         "findings": [],

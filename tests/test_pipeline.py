@@ -558,6 +558,68 @@ async def test_pipeline_streams_each_configured_role(
     ]
 
 
+async def test_outcome_records_phase_durations(tmp_path: Path) -> None:
+    # Issue #325: phase timing rides the outcome record, keyed by
+    # stage, instead of being dug out of traces after the fact.
+    import time
+
+    pipeline, _events, _calls, _ = make_pipeline(tmp_path)
+    started = time.monotonic()
+    outcome = await pipeline.run_task(ADMISSION)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    assert outcome.status is TaskStatus.MERGED
+    assert {"plan", "build", "test_gate", "review"} <= set(
+        outcome.phase_durations_ms
+    )
+    assert all(
+        isinstance(value, int) and value >= 0
+        for value in outcome.phase_durations_ms.values()
+    )
+    # Phases are sequential and disjoint: their sum cannot exceed
+    # the run's wall clock (1s of slack for clock granularity).
+    assert sum(outcome.phase_durations_ms.values()) <= elapsed_ms + 1000
+
+
+async def test_pipeline_lines_carry_the_admission_id(
+    tmp_path: Path,
+) -> None:
+    # Issue #326: run_task scopes the log correlation context, so
+    # the run's stage lines are stamped admission=<id> by the
+    # logsetup filter without threading the id through call sites.
+    import io
+    import logging
+
+    from varsity.logsetup import _AdmissionStamp
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(
+        logging.Formatter("%(name)s admission=%(admission_id)s %(message)s")
+    )
+    handler.addFilter(_AdmissionStamp())
+    pipeline_logger = logging.getLogger("varsity.pipeline")
+    old_level = pipeline_logger.level
+    pipeline_logger.setLevel(logging.INFO)
+    logging.getLogger().addHandler(handler)
+    try:
+        pipeline, _events, _calls, _ = make_pipeline(tmp_path)
+        outcome = await pipeline.run_task(ADMISSION)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        pipeline_logger.setLevel(old_level)
+    assert outcome.status is TaskStatus.MERGED
+    stage_lines = [
+        line for line in stream.getvalue().splitlines() if "stage=" in line
+    ]
+    assert stage_lines
+    # The formatter's admission field specifically, not the whole
+    # line: the stage message itself names admission=adm-1, so a
+    # substring check would pass even with the stamp broken.
+    assert all(
+        line.split(" ", 2)[1] == "admission=adm-1" for line in stage_lines
+    )
+
+
 async def test_happy_path_ships_after_sync_test_review(tmp_path: Path) -> None:
     pipeline, events, calls, _ = make_pipeline(tmp_path)
     outcome = await pipeline.run_task(ADMISSION)

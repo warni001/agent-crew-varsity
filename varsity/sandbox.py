@@ -70,6 +70,12 @@ from varsity.sandbox_rpc import (
 
 _LOG = logging.getLogger("varsity.sandbox.shell")
 
+# The deadline raise's message, shared so callers can tell it
+# apart from a worker-reported command timeout: both surface as
+# WorkspaceTimeoutError, but the deadline is fatal while a
+# command timeout returns as a failed result (issue #324).
+DEADLINE_EXCEEDED_MESSAGE = "admission deadline exceeded before sandbox call"
+
 # TASK_LIMIT (hang/liveness safety, not spend enforcement) is
 # configured/derived in varsity/durations.py (issue #243).
 READY_LIMIT = timedelta(minutes=5)
@@ -174,9 +180,7 @@ class RemoteSandboxBackend(
             return None
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise WorkspaceTimeoutError(
-                "admission deadline exceeded before sandbox call"
-            )
+            raise WorkspaceTimeoutError(DEADLINE_EXCEEDED_MESSAGE)
         return remaining
 
     @property

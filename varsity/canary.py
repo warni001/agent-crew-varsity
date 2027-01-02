@@ -259,7 +259,7 @@ def _output_model(
 def _expect_met(content: str, expect: str) -> bool:
     """True only when ``expect`` is present and no shell exit failed.
 
-    Tool returns carry the shell exit as text (``Exit code: N``);
+    Command returns carry the exit as text (``Exit code: N``);
     output alone is not proof -- a failing pytest run still prints
     "passed" for the tests that passed (issue #272). A return with
     no exit-code marker (the file tools) is judged on ``expect``
@@ -283,7 +283,7 @@ def _builder_model(
     """Scripted builder: full tool workflow, or the queue-canary minimum.
 
     ``full=True`` is the live canary's every-tool proof (orient,
-    grep, write/edit/read, shell rg/git/pytest/mypy). ``full=False``
+    grep, write/edit/read, run rg/git/pytest/mypy). ``full=False``
     is the queue canary's builder: write the canonical file and
     read it back through the sandbox -- the pipeline's own test
     gate then runs the suite in a second sandbox session, so
@@ -294,7 +294,7 @@ def _builder_model(
     if full:
         steps: list[tuple[str, dict[str, Any], str]] = [
             *(
-                [("shell", {"command": "curl -sf localhost:8080/tools"}, "rpc_ops")]
+                [("run", {"command": "curl -sf localhost:8080/tools"}, "rpc_ops")]
                 if discovery
                 else []
             ),
@@ -313,20 +313,20 @@ def _builder_model(
                 filename,
             ),
             ("read_file", {"path": filename}, f"varsity canary {cid} v2"),
-            ("shell", {"command": f"rg -n 'canary {cid} v2' {filename}"}, "v2"),
-            ("shell", {"command": "git status --short"}, filename),
+            ("run", {"command": f"rg -n 'canary {cid} v2' {filename}"}, "v2"),
+            ("run", {"command": "git status --short"}, filename),
             (
-                "shell",
+                "run",
                 {"command": f"git diff --no-index /dev/null {filename} || true"},
                 "v2",
             ),
             (
-                "shell",
+                "run",
                 {"command": "uv sync --frozen && .venv/bin/pytest -q", "timeout": 270},
                 "passed",
             ),
             (
-                "shell",
+                "run",
                 {
                     "command": ".venv/bin/mypy --strict --cache-dir=/app/.mypy_cache varsity",
                     "timeout": 270,
@@ -336,7 +336,7 @@ def _builder_model(
         ]
         summary = (
             f"Canary builder workflow {cid}: orient, grep, "
-            "write/edit/read, shell rg/git/pytest/mypy all "
+            "write/edit/read, run rg/git/pytest/mypy all "
             "through deployed sandbox tools.\n\n"
             "Not checked: live model judgement. "
             "Risk: scripted steps only."

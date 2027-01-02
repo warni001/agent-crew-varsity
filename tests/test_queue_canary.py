@@ -335,6 +335,41 @@ class FakeGitHub:
     async def installation_token(self) -> str:
         return "fake"
 
+    # The canary uses only part of GitHubEffects; all other effects fail
+    # loudly if a test accidentally starts relying on them.
+    async def revoke_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def add_labels(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def remove_label(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def close_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
 
 def _pipeline(
     tmp_path: Path, *, canonical: bool = True, queue_canary: bool = True,
@@ -596,7 +631,7 @@ async def test_enqueued_and_claimed_markers(
 
     github.get_issue = get_issue  # type: ignore[method-assign]
     receiver = ReceiverService(
-        journal, KillFence(InMemoryFenceStore(), github), github,  # type: ignore[arg-type]
+        journal, KillFence(InMemoryFenceStore(), github), github,
         QueueTaskStarter(_FakeQueue()),
         gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         repo=REPO, webhook_secret="s", defer_running_to_claim=True,

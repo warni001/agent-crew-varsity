@@ -22,8 +22,8 @@ the caller's decision, not a hidden sleep in the client.
 shortcut: rate-limit wait left to caller, upgrade when a caller
 actually schedules retries around secondary limits.
 
-This module implements the fence's ``GitHubMergeClient`` protocol
-(``get_pull_request`` / ``arm_auto_merge`` / ``disarm_auto_merge``):
+This module implements the canonical ``GitHubEffects`` protocol, including
+``get_pull_request`` / ``arm_auto_merge`` / ``disarm_auto_merge``:
 auto-merge arm/disarm are GraphQL mutations pinned to the approved
 head SHA via ``expectedHeadOid``, and PR state is read back over REST
 (``auto_merge`` non-null means armed). Fake-tested offline; no live
@@ -815,7 +815,7 @@ class GitHubEffects(Protocol):
 
 
 class GitHubClient:
-    """Typed GitHub surface for the pipeline; fence protocol included.
+    """Concrete implementation of the canonical ``GitHubEffects`` surface.
 
     shortcut: pagination not followed for list_pull_requests_by_head
     and list_check_runs (per_page=100; truncation raises instead of
@@ -1333,7 +1333,7 @@ class GitHubClient:
         except GitHubNotFoundError:
             return
 
-    # -- fence protocol (GitHubMergeClient) --------------------------------
+    # -- GitHubEffects implementation: auto-merge ---------------------------
 
     async def get_pull_request(
         self, repo: str, pr_number: int

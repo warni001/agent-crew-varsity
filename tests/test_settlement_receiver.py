@@ -134,6 +134,56 @@ class FakeGitHub:
     async def revoke_token(self) -> None:
         self.revoked = True
 
+    async def installation_token(self) -> str:
+        return "fake-token"
+
+    # Fence tests use only the auto-merge effects; keep the wider
+    # canonical interface explicit and inert on this fake.
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def create_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def read_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def list_pull_requests_by_head(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def mark_pull_request_ready(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def convert_pull_request_to_draft(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def list_reviews(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def collaborator_permission(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def merge_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def list_check_runs(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in receiver test")
+
 
 @dataclass
 class FakeStarter:

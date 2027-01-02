@@ -455,6 +455,40 @@ class FakeGitHub:
     async def installation_token(self) -> str:
         return "fake-token"
 
+    # Pipeline and fence tests call only a subset of GitHubEffects.
+    async def revoke_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def add_labels(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def remove_label(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def close_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
 
 def make_pipeline(
     tmp_path: Path,

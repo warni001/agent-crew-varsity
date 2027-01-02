@@ -10,7 +10,7 @@ clear-unresolved path is untouched.
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
@@ -22,6 +22,7 @@ from varsity.control import (
     InMemoryControlStore,
 )
 from varsity.gate import SpendGate
+from varsity.github import GitHubEffects
 from varsity.settlement import SettlementService
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
 from price_fixture import price_table
@@ -74,7 +75,7 @@ def _service(
         await gate.reconcile_unresolved_for_settled(_is_settled)
 
     return SettlementService(
-        journal, github, auto_reconcile_unresolved=_reconcile
+        journal, cast(GitHubEffects, github), auto_reconcile_unresolved=_reconcile
     )
 
 
@@ -160,7 +161,7 @@ async def test_reconcile_hook_failure_never_unsettles() -> None:
         raise RuntimeError("flag store unreachable")
 
     service = SettlementService(
-        journal, github, auto_reconcile_unresolved=_boom
+        journal, cast(GitHubEffects, github), auto_reconcile_unresolved=_boom
     )
     await _claim(journal, "adm-1", "d-1")
     result = await service.record_and_settle(_outcome())

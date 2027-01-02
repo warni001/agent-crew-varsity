@@ -51,15 +51,20 @@ cannot silently overwrite each other. ``InMemoryFenceStore`` carries
 the same CAS semantics for offline tests.
 """
 
+from __future__ import annotations
+
 import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from azure.data.tables import TableEntity
 
 from varsity.store import entity_int
+
+if TYPE_CHECKING:
+    from varsity.github import GitHubEffects
 
 __all__ = [
     "GLOBAL_STOP_ID",
@@ -69,7 +74,6 @@ __all__ = [
     "FenceRecord",
     "FenceState",
     "FenceStore",
-    "GitHubMergeClient",
     "InMemoryFenceStore",
     "KillFence",
     "PullRequestState",
@@ -153,23 +157,6 @@ class FenceStore(Protocol):
         ...
 
     async def list_records(self) -> list[FenceRecord]: ...
-
-
-class GitHubMergeClient(Protocol):
-    """The slice of GitHub the fence needs.
-
-    Real implementation: GraphQL ``enablePullRequestAutoMerge`` with
-    ``expectedHeadOid`` pinning the approved head, and
-    ``disablePullRequestAutoMerge``. Both are idempotent from the
-    fence's point of view because terminal state comes from
-    ``get_pull_request``, never from these calls' responses.
-    """
-
-    async def get_pull_request(self, repo: str, pr_number: int) -> PullRequestState: ...
-
-    async def arm_auto_merge(self, repo: str, pr_number: int, head_sha: str) -> None: ...
-
-    async def disarm_auto_merge(self, repo: str, pr_number: int) -> None: ...
 
 
 class InMemoryFenceStore:
@@ -342,7 +329,7 @@ class KillFence:
     ``reconcile``. Same class, different processes, shared store.
     """
 
-    def __init__(self, store: FenceStore, github: GitHubMergeClient) -> None:
+    def __init__(self, store: FenceStore, github: GitHubEffects) -> None:
         self._store = store
         self._github = github
 

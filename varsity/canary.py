@@ -21,7 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
@@ -38,32 +38,11 @@ from varsity.agents import build_builder_agent
 from varsity.canary_issue import QUEUE_CANARY_CONTENT, QUEUE_CANARY_PATH
 from varsity.durations import CANARY_TIMEOUT_SECONDS, TASK_LIMIT
 from varsity.failures import redact
-from varsity.github import PullRequest
+from varsity.github import GitHubEffects
 from varsity.models import Admission, AdmissionDeps, Role
 from varsity.pipeline import GitWorkspace, SandboxFactory, WorkspaceFactory
 
 _LOG = logging.getLogger("varsity.canary")
-
-
-class CanaryGitHub(Protocol):
-    async def create_pull_request(
-        self,
-        repo: str,
-        *,
-        title: str,
-        head: str,
-        base: str,
-        body: str,
-        draft: bool = True,
-    ) -> PullRequest: ...
-
-    async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
-
-    async def close_pull_request(self, repo: str, number: int) -> PullRequest: ...
-
-    async def list_pull_requests_by_head(self, repo: str, head_branch: str) -> list[PullRequest]: ...
-
-    async def delete_branch(self, repo: str, branch: str) -> None: ...
 
 
 def _stage(name: str, detail: str = "") -> None:
@@ -74,7 +53,7 @@ def _stage(name: str, detail: str = "") -> None:
 async def run_canary(
     *,
     repo: str,
-    github: CanaryGitHub,
+    github: GitHubEffects,
     workspace_factory: WorkspaceFactory,
     sandbox_factory: SandboxFactory,
     canary_id: str | None = None,
@@ -157,7 +136,7 @@ async def run_canary(
 
 
 async def _cleanup(
-    github: CanaryGitHub,
+    github: GitHubEffects,
     repo: str,
     branch: str,
     pr_number: int | None,

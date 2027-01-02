@@ -9,7 +9,7 @@ journal aggregate validation.
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from test_control_store import FakeControlTable
@@ -23,7 +23,7 @@ from varsity.control import (
     validate_outcome_aggregate,
     validate_outcome_payload,
 )
-from varsity.github import Comment, Issue
+from varsity.github import Comment, GitHubEffects, Issue
 from varsity.models import (
     EVIDENCE_ERROR_MAX_CHARS,
     EVIDENCE_REPORT_MAX_CHARS,
@@ -165,7 +165,9 @@ async def test_malformed_record_isolated_others_settle(
     )
 
     with caplog.at_level(logging.WARNING):
-        results = await SettlementService(journal, FakeGitHub()).reconcile_all()
+        results = await SettlementService(
+            journal, cast(GitHubEffects, FakeGitHub())
+        ).reconcile_all()
         admissions = await journal.list_admissions()
 
     assert [(r.admission_id, r.settled) for r in results] == [("adm-good", True)]
@@ -231,7 +233,7 @@ async def test_doctored_total_stalls_loud_others_settle() -> None:
         ]
     )
     github = FakeGitHub()
-    service = SettlementService(journal, github)
+    service = SettlementService(journal, cast(GitHubEffects, github))
     with pytest.raises(ValueError, match="does not reconcile"):
         await service.settle(record)
 

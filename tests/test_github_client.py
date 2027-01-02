@@ -9,6 +9,7 @@ auto-merge semantics (armed + requirements met => merged).
 import base64
 import json
 from collections.abc import Callable, Mapping
+from inspect import signature
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,6 +25,7 @@ from varsity.github import (
     GitHubAuthError,
     GitHubClient,
     GitHubConfigError,
+    GitHubEffects,
     GitHubError,
     GitHubGraphQLError,
     GitHubNotFoundError,
@@ -120,6 +122,22 @@ def _client(
         _config(), transport, now=now or (lambda: NOW), sleep=no_sleep
     )
     return GitHubClient(auth, transport, sleep=no_sleep), transport
+
+
+def test_github_effects_contract_matches_client() -> None:
+    interface_methods = {
+        name: method
+        for name, method in vars(GitHubEffects).items()
+        if not name.startswith("_") and callable(method)
+    }
+    client_methods = {
+        name: method
+        for name, method in vars(GitHubClient).items()
+        if not name.startswith("_") and callable(method)
+    }
+    assert interface_methods.keys() == client_methods.keys()
+    for name, interface_method in interface_methods.items():
+        assert signature(interface_method) == signature(client_methods[name])
 
 
 def _with_mint(handler: Handler) -> Handler:

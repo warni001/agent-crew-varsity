@@ -8,7 +8,7 @@ import pytest
 
 import varsity.canary as canary
 from varsity.canary import _expect_met, run_canary
-from varsity.github import PullRequest
+from varsity.github import GitHubEffects, PullRequest
 
 HEAD = "a" * 40
 
@@ -224,7 +224,7 @@ async def test_canary_proves_and_cleans_up(monkeypatch: Any) -> None:
 
     code = await run_canary(
         repo="o/r",
-        github=github,
+        github=cast(GitHubEffects, github),
         workspace_factory=ws_factory,
         sandbox_factory=sb_factory,
         canary_id="test123",
@@ -256,7 +256,7 @@ async def test_canary_failure_still_cleans_up() -> None:
 
     code = await run_canary(
         repo="o/r",
-        github=github,
+        github=cast(GitHubEffects, github),
         workspace_factory=ws_factory,
         sandbox_factory=sb_factory,
         canary_id="test123",
@@ -285,7 +285,12 @@ async def test_canary_cleanup_reconciles_lost_create_response(monkeypatch: Any) 
     ) -> Any:
         assert session_role == "builder"
         return session
-    code = await run_canary(repo="o/r", github=github, workspace_factory=ws_factory,
-                            sandbox_factory=sb_factory, canary_id="test123")
+    code = await run_canary(
+        repo="o/r",
+        github=cast(GitHubEffects, github),
+        workspace_factory=ws_factory,
+        sandbox_factory=sb_factory,
+        canary_id="test123",
+    )
     assert code == 1
     assert "list:canary/test123" in github.calls and "close" in github.calls

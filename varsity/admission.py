@@ -53,7 +53,7 @@ from varsity.gate import (
     AdmissionsBlockedError,
     SpendGate,
 )
-from varsity.github import Issue
+from varsity.github import GitHubEffects, Issue
 from varsity.models import (
     RepoConfig,
     TaskOutcome,
@@ -164,16 +164,6 @@ class WebhookResult:
     admission_id: str | None = None
 
 
-class ReceiverGitHub(Protocol):
-    async def get_issue(self, repo: str, number: int) -> Issue: ...
-
-    async def list_issues(
-        self, repo: str, *, label: str, state: str = "open"
-    ) -> list[Issue]: ...
-
-    async def remove_label(self, repo: str, number: int, label: str) -> None: ...
-
-
 class TaskStarter(Protocol):
     async def start_task(self, admission: AdmissionRecord) -> str:
         """Start one task execution; return the ARM execution name."""
@@ -221,7 +211,7 @@ class ReceiverService:
         self,
         journal: ControlJournal,
         fence: KillFence,
-        github: ReceiverGitHub,
+        github: GitHubEffects,
         starter: TaskStarter,
         *,
         gate: SpendGate,

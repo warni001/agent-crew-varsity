@@ -22,8 +22,8 @@ the caller's decision, not a hidden sleep in the client.
 shortcut: rate-limit wait left to caller, upgrade when a caller
 actually schedules retries around secondary limits.
 
-This module implements the fence's ``GitHubMergeClient`` protocol
-(``get_pull_request`` / ``arm_auto_merge`` / ``disarm_auto_merge``):
+This module implements the canonical ``GitHubEffects`` protocol, including
+``get_pull_request`` / ``arm_auto_merge`` / ``disarm_auto_merge``:
 auto-merge arm/disarm are GraphQL mutations pinned to the approved
 head SHA via ``expectedHeadOid``, and PR state is read back over REST
 (``auto_merge`` non-null means armed). Fake-tested offline; no live
@@ -57,6 +57,7 @@ __all__ = [
     "Comment",
     "GitHubAppConfig",
     "GitHubClient",
+    "GitHubEffects",
     "GitHubError",
     "Issue",
     "MergeResult",
@@ -720,8 +721,101 @@ def _split_repo(repo: str) -> tuple[str, str]:
     return owner, name
 
 
+class GitHubEffects(Protocol):
+    """Canonical typed effects surface implemented by ``GitHubClient``."""
+
+    async def revoke_token(self) -> None: ...
+
+    async def installation_token(self) -> str: ...
+
+    async def get_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def list_issues(
+        self, repo: str, *, label: str, state: str = "open"
+    ) -> list[Issue]: ...
+
+    async def list_issue_comments(self, repo: str, number: int) -> list[Comment]: ...
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: str
+    ) -> Comment: ...
+
+    async def add_labels(
+        self, repo: str, number: int, labels: list[str]
+    ) -> list[str]: ...
+
+    async def remove_label(self, repo: str, number: int, label: str) -> None: ...
+
+    async def close_issue(self, repo: str, number: int) -> Issue: ...
+
+    async def repository_dispatch(self, repo: str, *, event_type: str) -> None: ...
+
+    async def create_pull_request(
+        self,
+        repo: str,
+        *,
+        title: str,
+        head: str,
+        base: str,
+        body: str,
+        draft: bool = True,
+    ) -> PullRequest: ...
+
+    async def read_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def list_pull_requests_by_head(
+        self, repo: str, head_branch: str
+    ) -> list[PullRequest]: ...
+
+    async def mark_pull_request_ready(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def convert_pull_request_to_draft(
+        self, repo: str, number: int
+    ) -> PullRequest: ...
+
+    async def list_reviews(self, repo: str, number: int) -> list[Review]: ...
+
+    async def collaborator_permission(self, repo: str, login: str) -> str: ...
+
+    async def submit_review(
+        self,
+        repo: str,
+        number: int,
+        *,
+        event: ReviewEvent,
+        body: str,
+        commit_id: str | None = None,
+    ) -> Review: ...
+
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str
+    ) -> MergeResult: ...
+
+    async def list_check_runs(self, repo: str, sha: str) -> list[CheckRun]: ...
+
+    async def get_branch(self, repo: str, branch: str) -> Branch: ...
+
+    async def branch_exists(self, repo: str, branch: str) -> bool: ...
+
+    async def close_pull_request(self, repo: str, number: int) -> PullRequest: ...
+
+    async def delete_branch(self, repo: str, branch: str) -> None: ...
+
+    async def get_pull_request(
+        self, repo: str, pr_number: int
+    ) -> PullRequestState: ...
+
+    async def arm_auto_merge(
+        self, repo: str, pr_number: int, head_sha: str
+    ) -> None: ...
+
+    async def disarm_auto_merge(self, repo: str, pr_number: int) -> None: ...
+
+
 class GitHubClient:
-    """Typed GitHub surface for the pipeline; fence protocol included.
+    """Concrete implementation of the canonical ``GitHubEffects`` surface.
 
     shortcut: pagination not followed for list_pull_requests_by_head
     and list_check_runs (per_page=100; truncation raises instead of
@@ -1239,7 +1333,7 @@ class GitHubClient:
         except GitHubNotFoundError:
             return
 
-    # -- fence protocol (GitHubMergeClient) --------------------------------
+    # -- GitHubEffects implementation: auto-merge ---------------------------
 
     async def get_pull_request(
         self, repo: str, pr_number: int

@@ -96,6 +96,80 @@ class FakeGitHub:
         if self.lose_disarm_response:
             raise RuntimeError("response lost after GitHub applied the disarm")
 
+    # The canonical GitHubEffects surface is intentionally wider than
+    # what the fence uses; these effects are inert in this test double.
+    async def revoke_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def installation_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def get_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def list_issue_comments(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def create_issue_comment(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def add_labels(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def remove_label(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def close_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def create_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def read_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def list_pull_requests_by_head(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def mark_pull_request_ready(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def convert_pull_request_to_draft(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def list_reviews(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def collaborator_permission(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def merge_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def list_check_runs(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in fence test")
+
 
 def make_fences() -> tuple[InMemoryFenceStore, FakeGitHub, KillFence, KillFence]:
     """(store, github, job-side fence, external fence) sharing durable state."""

@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic_ai.models.function import FunctionModel
@@ -45,7 +45,7 @@ from varsity.control import (
 )
 from varsity.fence import InMemoryFenceStore, KillFence
 from varsity.gate import SpendGate
-from varsity.github import Comment, Issue, PullRequest
+from varsity.github import Comment, GitHubEffects, Issue, PullRequest
 from varsity.models import Admission, AdmissionDeps, Role, TaskOutcome, TaskStatus
 from varsity.pipeline import Pipeline, PipelineConfig, RemoteSandboxSession, SuiteResult
 from varsity.prices import PriceTable
@@ -335,6 +335,41 @@ class FakeGitHub:
     async def installation_token(self) -> str:
         return "fake"
 
+    # The canary uses only part of GitHubEffects; all other effects fail
+    # loudly if a test accidentally starts relying on them.
+    async def revoke_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def add_labels(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def remove_label(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def close_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in canary test")
+
 
 def _pipeline(
     tmp_path: Path, *, canonical: bool = True, queue_canary: bool = True,
@@ -362,7 +397,7 @@ def _pipeline(
         return FakeSession(root, events, transport)
 
     pipeline = Pipeline(
-        github=github, gate=gate,
+        github=cast(GitHubEffects, github), gate=gate,
         fence=KillFence(InMemoryFenceStore(), github),
         agents=agents, workspace_factory=workspace_factory,
         sandbox_factory=sandbox_factory,
@@ -596,7 +631,7 @@ async def test_enqueued_and_claimed_markers(
 
     github.get_issue = get_issue  # type: ignore[method-assign]
     receiver = ReceiverService(
-        journal, KillFence(InMemoryFenceStore(), github), github,  # type: ignore[arg-type]
+        journal, KillFence(InMemoryFenceStore(), github), github,
         QueueTaskStarter(_FakeQueue()),
         gate=SpendGate(InMemorySpendStore(), price_table(), task_cap_usd=Decimal("3")),
         repo=REPO, webhook_secret="s", defer_running_to_claim=True,

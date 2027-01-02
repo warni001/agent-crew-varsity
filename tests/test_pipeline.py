@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pydantic_ai.capabilities.retry_on_model_errors as retry_on_model_errors
@@ -49,7 +49,15 @@ from varsity.fence import (
 from varsity.gate import AdmissionsBlockedError, SpendGate
 from varsity.ledger import InMemorySpendLedger, SpendEvent
 from varsity.store import InMemoryUnresolvedRequestStore, UnresolvedRequest
-from varsity.github import CheckRun, Comment, Issue, MergeResult, PullRequest, Review
+from varsity.github import (
+    CheckRun,
+    Comment,
+    GitHubEffects,
+    Issue,
+    MergeResult,
+    PullRequest,
+    Review,
+)
 from varsity.models import Admission, AdmissionDeps, BuildReport, FaultTarget, Plan, Prescription, RepoConfig, Role, TaskStatus, Verdict
 from varsity.pipeline import (
     LocalGitWorkspace,
@@ -447,6 +455,40 @@ class FakeGitHub:
     async def installation_token(self) -> str:
         return "fake-token"
 
+    # Pipeline and fence tests call only a subset of GitHubEffects.
+    async def revoke_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def add_labels(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def remove_label(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def close_issue(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def repository_dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def get_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def branch_exists(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def close_pull_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def delete_branch(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
+    async def submit_review(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected GitHub effect in pipeline test")
+
 
 def make_pipeline(
     tmp_path: Path,
@@ -516,7 +558,7 @@ def make_pipeline(
         return sandbox
 
     pipeline = Pipeline(
-        github=github,
+        github=cast(GitHubEffects, github),
         gate=gate,
         fence=KillFence(InMemoryFenceStore(), github),
         agents=agents,

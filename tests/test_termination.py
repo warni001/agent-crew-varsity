@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -48,6 +48,7 @@ from varsity.sandbox_rpc import (
     RunResult,
 )
 from varsity.sandbox_worker import SandboxWorker, make_checkout_archive
+from varsity.github import GitHubEffects
 from varsity.settlement import SettlementService
 
 
@@ -380,7 +381,9 @@ async def test_stale_recovery_loses_to_interleaved_claim_refresh() -> None:
 
     store.refresh = refresh
     store.armed = True
-    settlement = SettlementService(journal, _UnusedGitHub())
+    settlement = SettlementService(
+        journal, cast(GitHubEffects, _UnusedGitHub())
+    )
     results = await settlement.reconcile_all()
     # Recovery and refresh cannot both win: refresh landed inside
     # the outcome transaction, so no outcome was journaled and the

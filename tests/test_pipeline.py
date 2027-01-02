@@ -525,7 +525,9 @@ def make_pipeline(
             gate,
             prompts,
         ),
-        reviewer=fake_agent(Verdict, verdicts or [APPROVE], calls, "reviewer", gate),
+        reviewer=fake_agent(
+            Verdict, verdicts or [APPROVE], calls, "reviewer", gate, prompts
+        ),
         auditor=fake_agent(
             Prescription | None,
             audits
@@ -997,6 +999,28 @@ async def test_test_gate_failure_repairs_then_passes(tmp_path: Path) -> None:
     assert outcome.status is TaskStatus.MERGED
     assert calls == ["planner", "builder", "builder", "reviewer"]
     assert events.count("test") == 2
+
+
+async def test_reviewer_sees_successful_test_gate_result_for_tested_tree(
+    tmp_path: Path,
+) -> None:
+    prompts: list[tuple[str, str]] = []
+    pipeline, _, _, _ = make_pipeline(
+        tmp_path,
+        tests=[SuiteResult(0, "=== 831 passed, 15 skipped in 1.23s ===")],
+        prompts=prompts,
+    )
+
+    outcome = await pipeline.run_task(ADMISSION)
+
+    assert outcome.status is TaskStatus.MERGED
+    assert outcome.tested_tree_sha is not None
+    reviewer_prompt = next(text for role, text in prompts if role == "reviewer")
+    assert (
+        f"Tested tree: {outcome.tested_tree_sha}\n"
+        f"Test gate: exit 0 on tree {outcome.tested_tree_sha} — "
+        "831 passed, 15 skipped\n"
+    ) in reviewer_prompt
 
 
 async def test_budget_refuses_before_any_model_call(tmp_path: Path) -> None:

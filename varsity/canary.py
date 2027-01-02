@@ -283,7 +283,7 @@ def _builder_model(
     """Scripted builder: full tool workflow, or the queue-canary minimum.
 
     ``full=True`` is the live canary's every-tool proof (orient,
-    grep, write/edit/read, shell rg/git/pytest/mypy). ``full=False``
+    grep, write/edit/read, run rg/git/pytest/mypy). ``full=False``
     is the queue canary's builder: write the canonical file and
     read it back through the sandbox -- the pipeline's own test
     gate then runs the suite in a second sandbox session, so
@@ -336,7 +336,7 @@ def _builder_model(
         ]
         summary = (
             f"Canary builder workflow {cid}: orient, grep, "
-            "write/edit/read, shell rg/git/pytest/mypy all "
+            "write/edit/read, run rg/git/pytest/mypy all "
             "through deployed sandbox tools.\n\n"
             "Not checked: live model judgement. "
             "Risk: scripted steps only."
